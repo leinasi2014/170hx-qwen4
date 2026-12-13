@@ -641,7 +641,7 @@ void test_anthropic_messages_and_count_tokens() {
         const auto res = cli.Post("/v1/messages", req_tr.dump(), "application/json");
         SEPPIA_TEST_CHECK(res != nullptr);
         SEPPIA_TEST_EQ(res->status, 200);
-        const auto& rec = engine.records().back();
+        const auto rec = engine.records().back();
         SEPPIA_TEST_EQ(rec.image_count, 1);
         const std::string decoded = fmt.tokenizer().decode(rec.prompt_ids);
         const std::size_t tool_pos = decoded.find("<|im_start|>tool\nTool error: timeout");

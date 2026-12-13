@@ -175,7 +175,8 @@ mkdir -p /data/seppia-kv/gpu0
   --append-system-file ./configs/qwen4-cognitive-patch.txt \
   --max-batch 4 \
   --max-queue 7 \
-  --request-timeout 600 \
+  --request-timeout 0 \
+  --decode-idle-timeout 120 \
   --host 0.0.0.0 \
   --port 18090
 ```
@@ -222,7 +223,8 @@ ExecStart=/usr/local/bin/seppia serve /data/models/qwen4/Qwen4-35B-A3B-Uncensore
   --append-system-file /etc/seppia/qwen4-cognitive-patch.txt \
   --max-batch 1 \
   --max-queue 7 \
-  --request-timeout 600 \
+  --request-timeout 0 \
+  --decode-idle-timeout 120 \
   --host 127.0.0.1 \
   --port 1809%i
 Restart=always
@@ -308,7 +310,8 @@ curl -s http://127.0.0.1:8099/v1/stats | jq '{router: .router, gpu0_parking: .wo
 | `--model-id NAME` | — | 自动推导 | **`qwen4-35b-a3b`**：`/v1/models` 与响应体对外暴露的标准模型 ID |
 | `--max-batch N` | `SEPPIA_MAX_BATCH` | `1` | **`1`（多卡路由每卡单流）或 `4..8`（单卡多 Agent 批处理）**：并发驻留 GPU 槽位数 `[1..8]` |
 | `--max-queue N` | — | `4` | **`7`**：GPU 活跃槽位满载后允许排队的等待 HTTP 请求数（3 卡集群合计 `3 × 7 = 21` 队列深度） |
-| `--request-timeout SEC` | — | `0` (无限制) | **`600`**：含排队等待在内的单请求超时秒数（`0` 表示不限时） |
+| `--request-timeout SEC` | — | `0` (无限制) | **`0`** 适合长任务。正数限制从提交开始的总时长，包含排队和预填充，生成 token 不会续期 |
+| `--decode-idle-timeout SEC` | — | `0` (无限制) | **`120`** 从首个生成 token 起计时，每次收到生成 token（含推理 token）重新计时。排队、预填充不计入，SSE 心跳不会续期 |
 | `--embed-host` / `--ple-path` | `SEPPIA_EMBED_HOST` / `SEPPIA_PLE_PATH` | 自动按需 | `24GB/32GB` 小显存卡可用 `--embed-host` 将 `BF16` Embedding 放主机内存；分片 PLE 可显式指定 `--ple-path` |
 
 #### B. 引擎内部自动生效的精度保护与零显存/零页缓存污染机制（无需额外传参）
@@ -386,6 +389,28 @@ fast = client.chat.completions.create(
 )
 print(fast.choices[0].message.content)
 ```
+
+### 4.4 长任务与推理用量
+
+Chat Completions 的 `usage.completion_tokens_details.reasoning_tokens` 给出解析器计入推理的 token 数，已包含在 `completion_tokens` 内。流式请求请设置 `stream_options.include_usage=true`，从末尾的用量块读取。
+
+`--request-timeout` 和 `--decode-idle-timeout` 适用于 Chat Completions、Messages 和 Responses 接口。总时长、解码空闲和客户端断连在日志中分别记为 `request_timeout`、`decode_idle_timeout` 和 `client_disconnected`。关闭总时限后，首个 token 前没有服务端计时上限，仍可由客户端取消。上下文长度和请求的 token 上限仍然生效。
+
+服务按 4096 个推理 token 分块检查周期为 1～128 的完全重复序列，每个请求最多告警一次。仅当输出至今全是推理，且同一 token 连续出现 4352 次时，服务取消该请求，向客户端返回 `reasoning_loop` 错误。多 token 周期只告警。重复检测日志不保存 token 内容。
+
+### 4.5 Qwen4 短预填充重复输出修复
+
+从 `245cab5` 起，Qwen4 的 INT8 HC 算子可在预填充时处理最多 64 行。旧版按解码槽数分配缓冲区，单槽实例只为 8 行预留空间。一次处理 9～64 个 token 时可能越界写入，导致模型重复输出同一 token，直至耗尽生成额度。短追加和长提示的最后一小块都可能触发，即使关闭思考也会发生。
+
+修复后按算子上限分配分块累加缓冲区和计数器，保留 `extend` 缓存复用。升级不会修复旧版已保存的异常状态。若仅恢复旧缓存时复现，请用相同输入冷启动对照，确认损坏后再重建对应缓存。
+
+在空闲的单槽实例上运行[四轮回归测试](scripts/check_qwen4_short_prefill.py)，将地址替换为直连的推理服务地址。脚本会发送合成请求，校验每轮的数字列表和结束原因，并检查后三轮各自只预填充 9～64 个 token。
+
+```bash
+python3 scripts/check_qwen4_short_prefill.py http://127.0.0.1:18090
+```
+
+同一张 CMP 170HX 上，初始合成提示为 37,156 个 token，关闭思考并设定温度为 0。旧版两次在追加 33 个 token 后重复输出，均达到 200 个 token 的上限。修复后连续两组共 8 轮全部答对并以 `stop` 结束，后三轮的 `prefilled` 分别为 33、36、39。追加 33 个 token 时，草稿接受量从每轮 0 恢复到 6.77。
 
 ---
 

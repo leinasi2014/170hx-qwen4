@@ -5,6 +5,17 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+- Sized Qwen4 INT8 Hyper-Connection split accumulators and counters for all 64 rows supported by the kernel. Since `245cab5`, a single decode slot reserved only eight rows. Short prefills and the last chunk of a long prompt could overwrite adjacent GPU memory and trigger repeated output. The fix preserves prefix reuse.
+- Corrected the lifetime of a recorded request in the Anthropic protocol test.
+
+### Added
+- Added a [four-turn GPU regression check](scripts/check_qwen4_short_prefill.py) for single-slot Qwen4 workers. It checks the answer, finish reason and number of newly prefilled tokens.
+- Added `--decode-idle-timeout` to limit silence after the first generated token independently of the total request deadline. Both limits default to zero.
+- Exposed reasoning token counts in Chat Completions usage and added repetition diagnostics. A request fails with `reasoning_loop` only when all output so far is reasoning and the same token occurs 4,352 times consecutively. Longer repeating patterns only trigger a warning.
+
 ## [0.3.0] - 2026-12-08
 
 ### Added
@@ -53,6 +64,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Native `DFlash2`, `DSpark`, and zero-VRAM suffix-tree speculative decoding with CUDA Graph decode/verify replay.
 - Built-in OpenAI-compatible HTTP server, web chat UI, `[seppia:perf]` fast-path telemetry, and zero-exemption `scripts/perf_lint.py --strict` CI gate.
 
+[Unreleased]: https://github.com/leinasi2014/170hx-seppia-mflashkv-qwen4/compare/v0.3.0...main
 [0.3.0]: https://github.com/leinasi2014/170hx-seppia-mflashkv-qwen4/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/leinasi2014/170hx-seppia-mflashkv-qwen4/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/leinasi2014/170hx-seppia-mflashkv-qwen4/releases/tag/v0.1.0

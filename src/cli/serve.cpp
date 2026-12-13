@@ -101,6 +101,7 @@ int serve(int argc, char** argv) {
     int max_queue = 4;
     int max_model_len = 0;
     double request_timeout_s = 0.0;
+    double decode_idle_timeout_s = 0.0;
     int image_max_tokens = 4096;
     int max_images = 16;
     int max_image_tokens = 32768;
@@ -116,6 +117,8 @@ int serve(int argc, char** argv) {
     ap.option("--port", "PORT", "port to listen on (default: 8003)", &port);
     ap.option("--max-queue", "N", "waiting requests allowed behind active job (default: 4)", &max_queue);
     ap.option("--request-timeout", "SEC", "max seconds per request including queue wait (0 = unlimited)", &request_timeout_s);
+    ap.option("--decode-idle-timeout", "SEC", "max silence between generated tokens (0 = unlimited)",
+              &decode_idle_timeout_s);
     ap.option("--max-model-len", "N", "override API context limit", &max_model_len);
     ap.option("--model-id", "NAME", "model name reported by API", &model_id);
     ap.option("--append-system-file", "PATH",
@@ -153,6 +156,11 @@ int serve(int argc, char** argv) {
     }
     if (!std::isfinite(request_timeout_s) || request_timeout_s < 0.0) {
         std::cerr << "seppia serve: error: --request-timeout must be >= 0\n";
+        return 2;
+    }
+
+    if (!std::isfinite(decode_idle_timeout_s) || decode_idle_timeout_s < 0.0) {
+        std::cerr << "seppia serve: error: --decode-idle-timeout must be >= 0\n";
         return 2;
     }
 
@@ -194,6 +202,7 @@ int serve(int argc, char** argv) {
         srv_opts.max_queue = max_queue;
         srv_opts.max_model_len = max_model_len;
         srv_opts.request_timeout_s = request_timeout_s;
+        srv_opts.decode_idle_timeout_s = decode_idle_timeout_s;
         srv_opts.model_id = model_id;
         srv_opts.append_system_prompt = std::move(append_system_prompt);
         serve::SamplingDefaults sampling_defaults =

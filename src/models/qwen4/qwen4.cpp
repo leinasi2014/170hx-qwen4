@@ -454,10 +454,6 @@ std::size_t Qwen4Runtime::multi_slot_overhead_bytes(int slots) const noexcept {
         io_delta_b += delta_m * static_cast<std::size_t>(num_taps_) *
                       static_cast<std::size_t>(model_.hidden) * sizeof(uint16_t);
     }
-    io_delta_b += kernels_q4::hc_split_partial_bytes(m_max) -
-                  kernels_q4::hc_split_partial_bytes(k_max_decode_m);
-    io_delta_b += kernels_q4::hc_split_done_bytes(m_max) -
-                  kernels_q4::hc_split_done_bytes(k_max_decode_m);
     const int idx_budget = model_.indexer_budget > 0 ? model_.indexer_budget : k_idx_budget;
     const int top_blocks = std::max(k_idx_top_blocks, idx_budget / ratio);
     const std::size_t union_max = kernels::attn::gqa_batch_sparse_union_scratch_bytes(
@@ -1306,10 +1302,11 @@ void Qwen4Runtime::allocate_stage_state(StageState& st, int ctx_tokens) {
                 : 0;
         const std::size_t first_log_stride =
             math::align_up(static_cast<std::size_t>(model_.vocab_size) * sizeof(float), k_align);
-        const std::size_t hc_split_partial_b = kernels_q4::hc_split_partial_bytes(m_max);
-        const std::size_t hc_split_done_b =
-            std::max<std::size_t>(std::size_t{32} * sizeof(uint32_t),
-                                  kernels_q4::hc_split_done_bytes(m_max));
+        constexpr int hc_rows = kernels_q4::k_hc_int8_max_m;
+        constexpr std::size_t hc_split_partial_b = kernels_q4::hc_split_partial_bytes(hc_rows);
+        constexpr std::size_t hc_split_done_b = kernels_q4::hc_split_done_bytes(hc_rows);
+        static_assert(hc_rows >= kernels_q4::k_max_batch * k_max_decode_m);
+        static_assert(hc_split_done_b >= 32 * sizeof(uint32_t));
         const int idx_budget = model_.indexer_budget > 0 ? model_.indexer_budget : k_idx_budget;
         const int top_blocks = std::max(k_idx_top_blocks, idx_budget / ratio);
         const std::size_t qsa_union_b = std::max<std::size_t>(

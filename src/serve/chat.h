@@ -27,6 +27,7 @@ struct ServerOptions {
     Sampling sampling{};
     std::optional<Sampling> non_thinking_sampling;
     ImageOptions images{};
+    double decode_idle_timeout_s = 0.0;
 };
 
 bool should_skip_system_patch(const httplib::Request& req);
@@ -72,6 +73,7 @@ class ChatService {
     const std::string append_system_prompt_;
     const int max_model_len_;
     const double request_timeout_s_;
+    const double decode_idle_timeout_s_;
     const SamplingDefaults sampling_defaults_;
     const ImageOptions image_options_;
     const int64_t created_;
