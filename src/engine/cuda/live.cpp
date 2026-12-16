@@ -532,8 +532,8 @@ class LiveEngine final : public Engine {
             }
         }
 
-        const int prefill_slot = pick_srpf_prefill_slot(slot_handles, slot_to_out);
-        if (prefill_slot >= 0) {
+        const PrefillSlicePlan prefill_plan = build_prefill_plan(slot_handles, slot_to_out);
+        if (prefill_plan.slot >= 0) {
             for (std::size_t i = 0; i < slot_handles.size(); ++i) {
                 const int h = slot_handles[i];
                 if (h < 0 || h >= max_batch() ||
@@ -542,19 +542,20 @@ class LiveEngine final : public Engine {
                 }
                 ActiveRequest& other = active_requests_[static_cast<std::size_t>(h)];
                 if (other.phase == RequestPhase::prefill) {
-                    if (h == prefill_slot) {
+                    if (h == prefill_plan.slot) {
                         other.age_slices = 0;
-                    } else {
+                    } else if (!prefill_plan.age_shielded[static_cast<std::size_t>(h)]) {
                         ++other.age_slices;
                     }
                 }
             }
 
-            ActiveRequest& req = active_requests_[static_cast<std::size_t>(prefill_slot)];
+            ActiveRequest& req = active_requests_[static_cast<std::size_t>(prefill_plan.slot)];
             EngineSlotStep& step_out = out[static_cast<std::size_t>(
-                slot_to_out[static_cast<std::size_t>(prefill_slot)])];
+                slot_to_out[static_cast<std::size_t>(prefill_plan.slot)])];
             const int batch_now = std::max(1, count_active_handles(slot_handles, slot_to_out));
-            run_one_prefill_slice(req, step_out, batch_now);
+            run_one_prefill_slice(req, step_out, batch_now, prefill_plan.target_fork_pos,
+                                  slot_handles, slot_to_out, out);
         }
 
         sync_live_slot_counts();
@@ -792,37 +793,12 @@ class LiveEngine final : public Engine {
         return count;
     }
 
-    int pick_srpf_prefill_slot(
+    PrefillSlicePlan build_prefill_plan(
         std::span<const int> slot_handles,
         const std::array<int, k_max_batch_limit>& slot_to_out) const noexcept {
-        int best_aged = -1;
-        for (std::size_t i = 0; i < slot_handles.size(); ++i) {
-            const int h = slot_handles[i];
-            if (h < 0 || h >= max_batch() ||
-                slot_to_out[static_cast<std::size_t>(h)] != static_cast<int>(i)) {
-                continue;
-            }
-            const ActiveRequest& req = active_requests_[static_cast<std::size_t>(h)];
-            if (req.phase != RequestPhase::prefill || req.age_slices < k_srpf_starvation_slices) {
-                continue;
-            }
-            if (best_aged < 0) {
-                best_aged = h;
-                continue;
-            }
-            const ActiveRequest& cur = active_requests_[static_cast<std::size_t>(best_aged)];
-            if (req.age_slices > cur.age_slices ||
-                (req.age_slices == cur.age_slices &&
-                 req.remaining_prefill_tokens < cur.remaining_prefill_tokens) ||
-                (req.age_slices == cur.age_slices &&
-                 req.remaining_prefill_tokens == cur.remaining_prefill_tokens &&
-                 req.t_start < cur.t_start)) {
-                best_aged = h;
-            }
-        }
-        if (best_aged >= 0) return best_aged;
-
-        int best_srpf = -1;
+        std::array<PrefillSlotView, k_max_batch_limit> views{};
+        int count = 0;
+        const bool multi_slot = runtime_->num_slots() > 1;
         for (std::size_t i = 0; i < slot_handles.size(); ++i) {
             const int h = slot_handles[i];
             if (h < 0 || h >= max_batch() ||
@@ -831,20 +807,21 @@ class LiveEngine final : public Engine {
             }
             const ActiveRequest& req = active_requests_[static_cast<std::size_t>(h)];
             if (req.phase != RequestPhase::prefill) continue;
-            if (best_srpf < 0) {
-                best_srpf = h;
-                continue;
-            }
-            const ActiveRequest& cur = active_requests_[static_cast<std::size_t>(best_srpf)];
-            if (req.remaining_prefill_tokens < cur.remaining_prefill_tokens ||
-                (req.remaining_prefill_tokens == cur.remaining_prefill_tokens &&
-                 req.age_slices > cur.age_slices) ||
-                (req.remaining_prefill_tokens == cur.remaining_prefill_tokens &&
-                 req.age_slices == cur.age_slices && req.t_start < cur.t_start)) {
-                best_srpf = h;
-            }
+            const int prompt_len = static_cast<int>(req.prompt_ids.size());
+            const int cur_pos = std::clamp(prompt_len - req.remaining_prefill_tokens, 0, prompt_len);
+            views[static_cast<std::size_t>(count++)] = PrefillSlotView{
+                .slot = h,
+                .prompt_ids = req.prompt_ids,
+                .cur_pos = cur_pos,
+                .remaining_prefill_tokens = req.remaining_prefill_tokens,
+                .age_slices = req.age_slices,
+                .start_order = static_cast<int64_t>(req.t_start.time_since_epoch().count()),
+                .fork_eligible = multi_slot && req.prompt_images.empty(),
+            };
         }
-        return best_srpf;
+        return plan_cooperative_prefill(
+            std::span<const PrefillSlotView>(views.data(), static_cast<std::size_t>(count)),
+            k_srpf_starvation_slices);
     }
 
     void fail_slot(int slot, EngineSlotStep& step_out, std::string message) noexcept {
@@ -1003,10 +980,88 @@ class LiveEngine final : public Engine {
         }
     }
 
-    void run_one_prefill_slice(ActiveRequest& req, EngineSlotStep& step_out, int batch_now) {
+    void fork_shared_prefix_to_peers(
+        const ActiveRequest& leader, int target_fork_pos, std::span<const int> slot_handles,
+        const std::array<int, k_max_batch_limit>& slot_to_out,
+        std::vector<EngineSlotStep>& out) {
+        if (target_fork_pos < k_min_shared_prefix_fork_tokens ||
+            target_fork_pos >= static_cast<int>(leader.prompt_ids.size()) ||
+            !leader.prompt_images.empty() || runtime_->num_slots() <= 1) {
+            return;
+        }
+        const std::span<const int32_t> prefix(leader.prompt_ids.data(),
+                                              static_cast<std::size_t>(target_fork_pos));
+
+        std::array<int, k_max_batch_limit> peers{};
+        int peer_count = 0;
+        for (std::size_t i = 0; i < slot_handles.size(); ++i) {
+            const int h = slot_handles[i];
+            if (h < 0 || h >= max_batch() || h == leader.slot ||
+                slot_to_out[static_cast<std::size_t>(h)] != static_cast<int>(i)) {
+                continue;
+            }
+            const ActiveRequest& other = active_requests_[static_cast<std::size_t>(h)];
+            if (other.phase != RequestPhase::prefill || !other.prompt_images.empty() ||
+                other.cancel.is_requested()) {
+                continue;
+            }
+            const int other_len = static_cast<int>(other.prompt_ids.size());
+            const int other_cur_pos =
+                std::clamp(other_len - other.remaining_prefill_tokens, 0, other_len);
+            if (other_cur_pos >= target_fork_pos || other_len <= target_fork_pos) continue;
+            if (!std::equal(prefix.begin(), prefix.end(), other.prompt_ids.begin())) continue;
+            peers[static_cast<std::size_t>(peer_count++)] = h;
+        }
+        if (peer_count == 0) return;
+
+        slot_pool_->save_shared_prefix_checkpoint(leader.slot, prefix);
+
+        for (int k = 0; k < peer_count; ++k) {
+            const int peer_slot = peers[static_cast<std::size_t>(k)];
+            ActiveRequest& peer = active_requests_[static_cast<std::size_t>(peer_slot)];
+            EngineSlotStep& peer_out =
+                out[static_cast<std::size_t>(slot_to_out[static_cast<std::size_t>(peer_slot)])];
+            if (peer.cancel.is_requested()) continue;
+            try {
+                slot_pool_->clone_shared_prefix_to_slot(leader.slot, peer_slot, target_fork_pos);
+                const models::PrefillRequest suffix_req{
+                    .tokens = std::span<const int32_t>(peer.prompt_ids)
+                                  .subspan(static_cast<std::size_t>(target_fork_pos)),
+                    .images = peer.prompt_images,
+                    .start_pos = target_fork_pos,
+                    .record_taps = drafter_ != nullptr && drafter_->has_taps(),
+                    .cancel = peer.cancel,
+                };
+                runtime_->begin_slot_prefill(peer_slot, suffix_req, drafter_.get());
+                peer.committed_pos = target_fork_pos;
+                peer.remaining_prefill_tokens =
+                    static_cast<int>(peer.prompt_ids.size()) - target_fork_pos;
+                peer.stats.reused_tokens = target_fork_pos;
+                peer.stats.reuse = ReuseMode::checkpoint;
+                peer.age_slices = 0;
+            } catch (const std::exception& e) {
+                fail_slot(peer_slot, peer_out, e.what());
+                refresh_vram_cache();
+            }
+        }
+    }
+
+    void run_one_prefill_slice(ActiveRequest& req, EngineSlotStep& step_out, int batch_now,
+                               int target_fork_pos, std::span<const int> slot_handles,
+                               const std::array<int, k_max_batch_limit>& slot_to_out,
+                               std::vector<EngineSlotStep>& out) {
         try {
+            const int prompt_len = static_cast<int>(req.prompt_ids.size());
+            const int leader_cur_pos =
+                std::clamp(prompt_len - req.remaining_prefill_tokens, 0, prompt_len);
+            int slice_tokens = prefill_slice_tokens_;
+            if (target_fork_pos > leader_cur_pos && target_fork_pos < prompt_len) {
+                const int to_fork = target_fork_pos - leader_cur_pos;
+                slice_tokens = slice_tokens > 0 ? std::min(slice_tokens, to_fork) : to_fork;
+            }
+
             const models::PrefillSliceStatus st =
-                runtime_->advance_slot_prefill(req.slot, prefill_slice_tokens_, req.cancel);
+                runtime_->advance_slot_prefill(req.slot, slice_tokens, req.cancel);
             req.batch_width_sum += static_cast<uint64_t>(batch_now);
             ++req.batch_step_count;
 
@@ -1027,6 +1082,14 @@ class LiveEngine final : public Engine {
                 req.committed_pos = req.stats.prompt_tokens;
                 slot_pool_->note_prefill_complete(req.slot, req.prompt_ids);
                 transition_slot_to_decode(req, step_out, batch_now);
+                return;
+            }
+
+            const int leader_new_pos =
+                std::clamp(prompt_len - req.remaining_prefill_tokens, 0, prompt_len);
+            req.committed_pos = leader_new_pos;
+            if (target_fork_pos > leader_cur_pos && leader_new_pos == target_fork_pos) {
+                fork_shared_prefix_to_peers(req, target_fork_pos, slot_handles, slot_to_out, out);
             }
         } catch (const std::exception& e) {
             fail_slot(req.slot, step_out, e.what());

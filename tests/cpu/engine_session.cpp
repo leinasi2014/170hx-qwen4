@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <cstring>
 #include <functional>
+#include <initializer_list>
 #include <memory>
 #include <optional>
 #include <span>
@@ -187,7 +188,12 @@ class ContractDrafter final : public draft::Drafter {
 class ContractRuntime final : public models::ModelRuntime {
   public:
     explicit ContractRuntime(int max_ctx = 128, int slots = 1)
-        : max_ctx_(max_ctx), slots_(static_cast<std::size_t>(std::max(1, slots))) {}
+        : max_ctx_(max_ctx), slots_(static_cast<std::size_t>(std::max(1, slots))) {
+        const std::size_t blob_len = static_cast<std::size_t>(std::max(max_ctx_, 64)) + 1;
+        for (SlotState& st : slots_) {
+            st.ckpt_blob.assign(blob_len, 0);
+        }
+    }
 
     const ModelConfig& config() const noexcept override { return cfg_; }
     const gpu::Facts& facts() const noexcept override { return facts_; }
@@ -209,7 +215,13 @@ class ContractRuntime final : public models::ModelRuntime {
 
     draft::SharedWeights shared_drafter_weights() const noexcept override { return {}; }
     void bind_drafter(draft::Drafter* d) override { drafter_ = d; }
-    void finalize_ctx_and_graphs(int ctx) override { max_ctx_ = ctx; }
+    void finalize_ctx_and_graphs(int ctx) override {
+        max_ctx_ = ctx;
+        const std::size_t blob_len = static_cast<std::size_t>(std::max(max_ctx_, 64)) + 1;
+        for (SlotState& st : slots_) {
+            st.ckpt_blob.assign(blob_len, 0);
+        }
+    }
 
     void reset_state() override { reset_slot(0); }
 
@@ -217,8 +229,13 @@ class ContractRuntime final : public models::ModelRuntime {
         SlotState& st = at(slot);
         st.live_tokens.clear();
         st.ckpt_tokens.clear();
-        st.ckpt_blob.fill(0);
+        std::fill(st.ckpt_blob.begin(), st.ckpt_blob.end(), 0);
         st.has_ckpt = false;
+        st.prefill_active = false;
+        st.prefill_tokens.clear();
+        st.prefill_start_pos = 0;
+        st.prefill_cursor = 0;
+        st.prefill_drafter = nullptr;
     }
 
     void set_inputs(std::span<const int32_t>, int) override {}
@@ -261,12 +278,64 @@ class ContractRuntime final : public models::ModelRuntime {
         last_prefill_slot_ = slot;
         last_prefill_start_ = req.start_pos;
         last_prefill_len_ = static_cast<int>(req.tokens.size());
+        total_prefill_tokens_ += static_cast<int>(req.tokens.size());
         st.live_tokens.insert(st.live_tokens.end(), req.tokens.begin(), req.tokens.end());
         if (drafter != nullptr) {
             drafter->note_prompt_slot(slot, req.tokens, nullptr, req.start_pos, nullptr);
         }
         st.logits = static_cast<float>(st.live_tokens.back());
         return models::PrefillResult{&st.logits, static_cast<int>(req.tokens.size()), false};
+    }
+
+    void begin_slot_prefill(int slot, const models::PrefillRequest& req,
+                            draft::Drafter* drafter = nullptr) override {
+        SlotState& st = at(slot);
+        if (req.start_pos != static_cast<int>(st.live_tokens.size())) {
+            throw std::runtime_error(
+                "ContractRuntime::begin_slot_prefill: start_pos does not match live state");
+        }
+        st.prefill_tokens.assign(req.tokens.begin(), req.tokens.end());
+        st.prefill_start_pos = req.start_pos;
+        st.prefill_cursor = 0;
+        st.prefill_drafter = drafter != nullptr ? drafter : drafter_;
+        st.prefill_active = !st.prefill_tokens.empty();
+    }
+
+    models::PrefillSliceStatus advance_slot_prefill(int slot, int max_slice_tokens,
+                                                    CancelToken cancel = {}) override {
+        SlotState& st = at(slot);
+        const int total = static_cast<int>(st.prefill_tokens.size());
+        if (!st.prefill_active || st.prefill_cursor >= total) {
+            st.prefill_active = false;
+            return models::PrefillSliceStatus{0, total, total, true, false};
+        }
+        if (cancel.is_requested()) {
+            return models::PrefillSliceStatus{0, st.prefill_cursor, total, false, true};
+        }
+        const int rem = total - st.prefill_cursor;
+        const int take = max_slice_tokens > 0 ? std::min(max_slice_tokens, rem) : rem;
+        const int pos0 = st.prefill_start_pos + st.prefill_cursor;
+        if (pos0 != static_cast<int>(st.live_tokens.size())) {
+            throw std::runtime_error("ContractRuntime::advance_slot_prefill: live state desync");
+        }
+        const std::span<const int32_t> slice(
+            st.prefill_tokens.data() + static_cast<std::size_t>(st.prefill_cursor),
+            static_cast<std::size_t>(take));
+        st.live_tokens.insert(st.live_tokens.end(), slice.begin(), slice.end());
+        if (st.prefill_drafter != nullptr) {
+            st.prefill_drafter->note_prompt_slot(slot, slice, nullptr, pos0, nullptr);
+        }
+        st.prefill_cursor += take;
+        total_prefill_tokens_ += take;
+        last_prefill_slot_ = slot;
+        last_prefill_start_ = pos0;
+        last_prefill_len_ = take;
+        const bool done = st.prefill_cursor >= total;
+        if (done) {
+            st.logits = static_cast<float>(st.live_tokens.back());
+            st.prefill_active = false;
+        }
+        return models::PrefillSliceStatus{take, st.prefill_cursor, total, done, false};
     }
 
     models::SpecStats run_plain_decode(const float*, int, int, const Sampling&,
@@ -283,7 +352,9 @@ class ContractRuntime final : public models::ModelRuntime {
         return {};
     }
 
-    std::size_t checkpoint_bytes() const noexcept override { return sizeof(int32_t) * 64; }
+    std::size_t checkpoint_bytes() const noexcept override {
+        return slots_.empty() ? 0 : slots_[0].ckpt_blob.size() * sizeof(int32_t);
+    }
     std::size_t full_rows_bytes(int) const noexcept override { return 0; }
 
     void save_device_checkpoint() override { save_slot_checkpoint(0); }
@@ -294,7 +365,7 @@ class ContractRuntime final : public models::ModelRuntime {
             throw std::runtime_error("ContractRuntime::save_slot_checkpoint: exceeds test cap");
         }
         st.ckpt_tokens = st.live_tokens;
-        st.ckpt_blob.fill(0);
+        std::fill(st.ckpt_blob.begin(), st.ckpt_blob.end(), 0);
         st.ckpt_blob[0] = static_cast<int32_t>(st.ckpt_tokens.size());
         for (std::size_t i = 0; i < st.ckpt_tokens.size(); ++i) {
             st.ckpt_blob[i + 1] = st.ckpt_tokens[i];
@@ -310,6 +381,7 @@ class ContractRuntime final : public models::ModelRuntime {
         if (!st.has_ckpt) throw std::runtime_error("ContractRuntime::restore: no checkpoint");
         st.live_tokens = st.ckpt_tokens;
         st.logits = st.ckpt_logits;
+        st.prefill_active = false;
     }
 
     void clone_slot_checkpoint(int src_slot, int dst_slot, int prefix_tokens) override {
@@ -332,6 +404,7 @@ class ContractRuntime final : public models::ModelRuntime {
         dst.ckpt_logits = src.ckpt_logits;
         dst.logits = src.ckpt_logits;
         dst.has_ckpt = true;
+        dst.prefill_active = false;
     }
 
     std::vector<ConstDeviceSpan> park_read_spans(int tokens) const override {
@@ -344,7 +417,7 @@ class ContractRuntime final : public models::ModelRuntime {
         if (!st.has_ckpt || prefix_tokens != static_cast<int>(st.ckpt_tokens.size())) {
             throw std::runtime_error("ContractRuntime::slot_checkpoint_read_spans: length mismatch");
         }
-        return {ConstDeviceSpan{st.ckpt_blob.data(), sizeof(st.ckpt_blob), 0, 1}};
+        return {ConstDeviceSpan{st.ckpt_blob.data(), st.ckpt_blob.size() * sizeof(int32_t), 0, 1}};
     }
 
     std::vector<DeviceSpan> park_write_spans(int tokens) override {
@@ -357,7 +430,7 @@ class ContractRuntime final : public models::ModelRuntime {
             throw std::runtime_error("ContractRuntime::slot_checkpoint_write_spans: invalid len");
         }
         SlotState& st = at(slot);
-        return {DeviceSpan{st.ckpt_blob.data(), sizeof(st.ckpt_blob), 0, 1}};
+        return {DeviceSpan{st.ckpt_blob.data(), st.ckpt_blob.size() * sizeof(int32_t), 0, 1}};
     }
 
     void adopt_slot_checkpoint(int slot, int prefix_tokens) override {
@@ -372,6 +445,7 @@ class ContractRuntime final : public models::ModelRuntime {
         st.ckpt_logits = st.ckpt_tokens.empty() ? 0.0f : static_cast<float>(st.ckpt_tokens.back());
         st.logits = st.ckpt_logits;
         st.has_ckpt = true;
+        st.prefill_active = false;
     }
 
     const float* checkpoint_logits_dev() const noexcept override {
@@ -395,6 +469,7 @@ class ContractRuntime final : public models::ModelRuntime {
     int last_prefill_slot() const noexcept { return last_prefill_slot_; }
     int last_prefill_start() const noexcept { return last_prefill_start_; }
     int last_prefill_len() const noexcept { return last_prefill_len_; }
+    int total_prefill_tokens() const noexcept { return total_prefill_tokens_; }
     int clone_checkpoint_calls() const noexcept { return clone_checkpoint_calls_; }
     int abort_slot_calls() const noexcept { return abort_slot_calls_; }
 
@@ -402,10 +477,15 @@ class ContractRuntime final : public models::ModelRuntime {
     struct SlotState {
         std::vector<int32_t> live_tokens;
         std::vector<int32_t> ckpt_tokens;
-        std::array<int32_t, 65> ckpt_blob{};
+        std::vector<int32_t> ckpt_blob;
         float logits = 0.0f;
         float ckpt_logits = 0.0f;
         bool has_ckpt = false;
+        bool prefill_active = false;
+        std::vector<int32_t> prefill_tokens;
+        int prefill_start_pos = 0;
+        int prefill_cursor = 0;
+        draft::Drafter* prefill_drafter = nullptr;
     };
 
     SlotState& at(int slot) {
@@ -435,6 +515,7 @@ class ContractRuntime final : public models::ModelRuntime {
     int last_prefill_slot_ = -1;
     int last_prefill_start_ = -1;
     int last_prefill_len_ = -1;
+    int total_prefill_tokens_ = 0;
     int clone_checkpoint_calls_ = 0;
     int abort_slot_calls_ = 0;
 };
@@ -1011,6 +1092,488 @@ void test_multi_slot_vram_fit_and_fixed_oom_guard() {
     SEPPIA_TEST_EQ(rcfg.prefill_slice_tokens, 2048);
 }
 
+std::vector<int32_t> make_seq_tokens(int32_t base, int count) {
+    std::vector<int32_t> out(static_cast<std::size_t>(count));
+    for (int i = 0; i < count; ++i) {
+        out[static_cast<std::size_t>(i)] = base + i;
+    }
+    return out;
+}
+
+std::vector<int32_t> concat_tokens(std::initializer_list<std::span<const int32_t>> parts) {
+    std::vector<int32_t> out;
+    std::size_t total = 0;
+    for (const auto p : parts) total += p.size();
+    out.reserve(total);
+    for (const auto p : parts) out.insert(out.end(), p.begin(), p.end());
+    return out;
+}
+
+struct CoopSlotJob {
+    int slot = -1;
+    std::vector<int32_t> prompt;
+    int remaining = 0;
+    int age_slices = 0;
+    int reused_tokens = 0;
+    ReuseMode reuse = ReuseMode::none;
+    int64_t start_order = 0;
+    bool done = false;
+    bool cancelled = false;
+    std::atomic<bool> cancel_flag{false};
+};
+
+void step_cooperative_prefill_once(ContractRuntime& rt, ContractDrafter* drafter, SlotPool& pool,
+                                   std::vector<std::unique_ptr<CoopSlotJob>>& jobs,
+                                   int slice_tokens, int starvation_slices = 4) {
+    std::vector<PrefillSlotView> views;
+    std::array<CoopSlotJob*, k_max_batch_limit> by_slot{};
+    for (auto& j : jobs) {
+        if (j->done || j->cancelled) continue;
+        by_slot[static_cast<std::size_t>(j->slot)] = j.get();
+        const int prompt_len = static_cast<int>(j->prompt.size());
+        views.push_back(PrefillSlotView{
+            .slot = j->slot,
+            .prompt_ids = j->prompt,
+            .cur_pos = prompt_len - j->remaining,
+            .remaining_prefill_tokens = j->remaining,
+            .age_slices = j->age_slices,
+            .start_order = j->start_order,
+            .fork_eligible = rt.num_slots() > 1,
+        });
+    }
+    const PrefillSlicePlan plan = plan_cooperative_prefill(views, starvation_slices);
+    if (plan.slot < 0) return;
+
+    for (auto& j : jobs) {
+        if (j->done || j->cancelled) continue;
+        if (j->slot == plan.slot) {
+            j->age_slices = 0;
+        } else if (!plan.age_shielded[static_cast<std::size_t>(j->slot)]) {
+            ++j->age_slices;
+        }
+    }
+
+    CoopSlotJob& leader = *by_slot[static_cast<std::size_t>(plan.slot)];
+    const int prompt_len = static_cast<int>(leader.prompt.size());
+    const int leader_cur = prompt_len - leader.remaining;
+    int step_cap = slice_tokens;
+    if (plan.target_fork_pos > leader_cur && plan.target_fork_pos < prompt_len) {
+        const int to_fork = plan.target_fork_pos - leader_cur;
+        step_cap = step_cap > 0 ? std::min(step_cap, to_fork) : to_fork;
+    }
+
+    const models::PrefillSliceStatus st =
+        rt.advance_slot_prefill(leader.slot, step_cap, CancelToken{&leader.cancel_flag});
+    if (st.cancelled || leader.cancel_flag.load(std::memory_order_relaxed)) {
+        leader.cancelled = true;
+        pool.release_slot(leader.slot, true);
+        return;
+    }
+
+    leader.remaining = std::max(0, st.total_tokens - st.cursor);
+    if (st.done) {
+        leader.remaining = 0;
+        pool.note_prefill_complete(leader.slot, leader.prompt);
+        leader.done = true;
+        return;
+    }
+
+    const int leader_new = prompt_len - leader.remaining;
+    if (plan.target_fork_pos > leader_cur && leader_new == plan.target_fork_pos) {
+        const std::span<const int32_t> prefix(leader.prompt.data(),
+                                              static_cast<std::size_t>(plan.target_fork_pos));
+        std::vector<CoopSlotJob*> peers;
+        for (auto& j : jobs) {
+            if (j->done || j->cancelled || j->slot == leader.slot ||
+                j->cancel_flag.load(std::memory_order_relaxed)) {
+                continue;
+            }
+            const int j_len = static_cast<int>(j->prompt.size());
+            const int j_cur = j_len - j->remaining;
+            if (j_cur >= plan.target_fork_pos || j_len <= plan.target_fork_pos) continue;
+            if (!std::equal(prefix.begin(), prefix.end(), j->prompt.begin())) continue;
+            peers.push_back(j.get());
+        }
+        if (peers.empty()) return;
+
+        pool.save_shared_prefix_checkpoint(leader.slot, prefix);
+        for (CoopSlotJob* peer : peers) {
+            pool.clone_shared_prefix_to_slot(leader.slot, peer->slot, plan.target_fork_pos);
+            const models::PrefillRequest suffix_req{
+                .tokens = std::span<const int32_t>(peer->prompt)
+                              .subspan(static_cast<std::size_t>(plan.target_fork_pos)),
+                .images = {},
+                .start_pos = plan.target_fork_pos,
+                .record_taps = drafter != nullptr,
+                .cancel = CancelToken{&peer->cancel_flag},
+            };
+            rt.begin_slot_prefill(peer->slot, suffix_req, drafter);
+            peer->remaining = static_cast<int>(peer->prompt.size()) - plan.target_fork_pos;
+            peer->reused_tokens = plan.target_fork_pos;
+            peer->reuse = ReuseMode::checkpoint;
+            peer->age_slices = 0;
+        }
+    }
+}
+
+void test_shared_prefix_fork_checkpoint_preservation_and_no_logits_guard() {
+    static_assert(align_fork_prefix(0) == 0);
+    static_assert(align_fork_prefix(511) == 0);
+    static_assert(align_fork_prefix(512) == 512);
+    static_assert(align_fork_prefix(527) == 512);
+    static_assert(align_fork_prefix(1039) == 1024);
+
+    ContractRuntime rt(4096, 2);
+    ContractDrafter drafter(2);
+    ContractStore store;
+    rt.bind_drafter(&drafter);
+    SlotPool pool(rt, &drafter, &store, 512);
+
+    const std::vector<int32_t> prefix = make_seq_tokens(1000, 1024);
+    const std::vector<int32_t> suf0 = make_seq_tokens(50000, 64);
+    const std::vector<int32_t> suf1 = make_seq_tokens(60000, 80);
+    const std::vector<int32_t> p0 = concat_tokens({prefix, suf0});
+    const std::vector<int32_t> p1 = concat_tokens({prefix, suf1});
+
+    const SlotPool::AcquiredSlot a0 = pool.acquire(p0);
+    const SlotPool::AcquiredSlot a1 = pool.acquire(p1);
+    SEPPIA_TEST_EQ(a0.slot, 0);
+    SEPPIA_TEST_EQ(a1.slot, 1);
+
+    (void)rt.prefill_slot(0, {prefix, {}, 0, true, {}}, &drafter);
+    pool.save_shared_prefix_checkpoint(0, prefix);
+    pool.clone_shared_prefix_to_slot(0, 1, 1024);
+    SEPPIA_TEST_CHECK(rt.live_tokens(1) == prefix);
+    SEPPIA_TEST_CHECK(drafter.live_tokens(1) == prefix);
+
+    (void)rt.prefill_slot(0, {suf0, {}, 1024, true, {}}, &drafter);
+    pool.note_prefill_complete(0, p0);
+    (void)rt.prefill_slot(1, {suf1, {}, 1024, true, {}}, &drafter);
+    pool.note_prefill_complete(1, p1);
+
+    SEPPIA_TEST_CHECK(std::equal(pool.slot_checkpoint_tokens(0).begin(),
+                                 pool.slot_checkpoint_tokens(0).end(), prefix.begin(),
+                                 prefix.end()));
+    SEPPIA_TEST_EQ(pool.slot_tokens(0).size(), p0.size());
+    SEPPIA_TEST_EQ(pool.slot_checkpoint_tokens(1).size(), p1.size());
+
+    const std::array<int32_t, 2> dec0{9001, 9002};
+    rt.decode_logits_slot(0, dec0[0], static_cast<int>(p0.size()));
+    rt.decode_logits_slot(0, dec0[1], static_cast<int>(p0.size()) + 1);
+    drafter.advance_live_slot(0, dec0);
+    pool.note_decoded(0, dec0, true);
+    pool.release_slot(0, false);
+    pool.release_slot(1, false);
+
+    const SlotPool::AcquiredSlot exact = pool.acquire(prefix);
+    SEPPIA_TEST_CHECK(exact.reuse == ReuseMode::none);
+    SEPPIA_TEST_EQ(exact.reused_tokens, 0);
+    SEPPIA_TEST_CHECK(exact.last_logits_dev == nullptr);
+    SEPPIA_TEST_EQ(exact.slot, 1);
+    pool.release_slot(exact.slot, true);
+
+    const std::vector<int32_t> turn2_extra{9010, 9011};
+    const std::vector<int32_t> p0_turn2 = concat_tokens({p0, dec0, turn2_extra});
+    const SlotPool::AcquiredSlot ext0 = pool.acquire(p0_turn2);
+    SEPPIA_TEST_EQ(ext0.slot, 0);
+    SEPPIA_TEST_CHECK(ext0.reuse == ReuseMode::extend);
+    SEPPIA_TEST_EQ(ext0.reused_tokens, static_cast<int>(p0.size()) + 2);
+    (void)rt.prefill_slot(0, {turn2_extra, {}, ext0.reused_tokens, true, {}}, &drafter);
+    pool.note_prefill_complete(0, p0_turn2);
+    SEPPIA_TEST_EQ(pool.slot_checkpoint_tokens(0).size(), prefix.size());
+    pool.release_slot(0, false);
+
+    const std::vector<int32_t> w2_s0 = make_seq_tokens(70000, 48);
+    const std::vector<int32_t> w2_s1 = make_seq_tokens(75000, 56);
+    const std::vector<int32_t> w2_p0 = concat_tokens({prefix, w2_s0});
+    const std::vector<int32_t> w2_p1 = concat_tokens({prefix, w2_s1});
+
+    const SlotPool::AcquiredSlot w2_a0 = pool.acquire(w2_p0);
+    SEPPIA_TEST_CHECK(w2_a0.reuse == ReuseMode::checkpoint);
+    SEPPIA_TEST_EQ(w2_a0.reused_tokens, 1024);
+    SEPPIA_TEST_CHECK(w2_a0.last_logits_dev == nullptr);
+
+    const SlotPool::AcquiredSlot w2_a1 = pool.acquire(w2_p1);
+    SEPPIA_TEST_CHECK(w2_a1.slot != w2_a0.slot);
+    SEPPIA_TEST_CHECK(w2_a1.reuse == ReuseMode::checkpoint);
+    SEPPIA_TEST_EQ(w2_a1.reused_tokens, 1024);
+    SEPPIA_TEST_CHECK(w2_a1.last_logits_dev == nullptr);
+
+    (void)rt.prefill_slot(w2_a0.slot, {w2_s0, {}, 1024, true, {}}, &drafter);
+    pool.note_prefill_complete(w2_a0.slot, w2_p0);
+    (void)rt.prefill_slot(w2_a1.slot, {w2_s1, {}, 1024, true, {}}, &drafter);
+    pool.note_prefill_complete(w2_a1.slot, w2_p1);
+    pool.release_slot(w2_a0.slot, false);
+    pool.release_slot(w2_a1.slot, false);
+
+    const std::vector<int32_t> cold1 = make_seq_tokens(80000, 32);
+    const std::vector<int32_t> cold2 = make_seq_tokens(85000, 32);
+    const SlotPool::AcquiredSlot c1 = pool.acquire(cold1);
+    SEPPIA_TEST_EQ(c1.slot, 1);
+    SEPPIA_TEST_CHECK(c1.reuse == ReuseMode::none);
+    const SlotPool::AcquiredSlot c2 = pool.acquire(cold2);
+    SEPPIA_TEST_EQ(c2.slot, 0);
+    SEPPIA_TEST_CHECK(c2.reuse == ReuseMode::none);
+    SEPPIA_TEST_CHECK(store.park_ops() >= uint64_t{1});
+    pool.release_slot(c1.slot, true);
+    pool.release_slot(c2.slot, true);
+
+    const std::vector<int32_t> w3_p = concat_tokens({prefix, make_seq_tokens(90000, 24)});
+    const SlotPool::AcquiredSlot parked_acq = pool.acquire(w3_p);
+    SEPPIA_TEST_CHECK(parked_acq.reuse == ReuseMode::parked);
+    SEPPIA_TEST_EQ(parked_acq.reused_tokens, 1024);
+    SEPPIA_TEST_CHECK(parked_acq.last_logits_dev == nullptr);
+    pool.release_slot(parked_acq.slot, true);
+
+    const SlotPool::AcquiredSlot exact_after_park = pool.acquire(prefix);
+    SEPPIA_TEST_CHECK(exact_after_park.reuse == ReuseMode::none);
+    SEPPIA_TEST_EQ(exact_after_park.reused_tokens, 0);
+    SEPPIA_TEST_CHECK(exact_after_park.last_logits_dev == nullptr);
+    pool.release_slot(exact_after_park.slot, true);
+}
+
+void test_cooperative_hierarchical_prefix_tree_forking() {
+    ContractRuntime rt(4096, 4);
+    ContractDrafter drafter(4);
+    rt.bind_drafter(&drafter);
+    SlotPool pool(rt, &drafter, nullptr, 4096);
+
+    const std::vector<int32_t> part_a = make_seq_tokens(1000, 1024);
+    const std::vector<int32_t> part_b = make_seq_tokens(10000, 1024);
+    const std::vector<int32_t> part_c = make_seq_tokens(20000, 1024);
+    const std::vector<int32_t> s1 = make_seq_tokens(30000, 128);
+    const std::vector<int32_t> s2 = make_seq_tokens(40000, 192);
+    const std::vector<int32_t> s3 = make_seq_tokens(50000, 144);
+    const std::vector<int32_t> s4 = make_seq_tokens(60000, 208);
+
+    const std::array<std::vector<int32_t>, 4> prompts = {
+        concat_tokens({part_a, part_b, s1}),
+        concat_tokens({part_a, part_b, s2}),
+        concat_tokens({part_a, part_c, s3}),
+        concat_tokens({part_a, part_c, s4}),
+    };
+
+    std::vector<std::unique_ptr<CoopSlotJob>> jobs;
+    for (int i = 0; i < 4; ++i) {
+        const SlotPool::AcquiredSlot acq = pool.acquire(prompts[static_cast<std::size_t>(i)]);
+        SEPPIA_TEST_CHECK(acq.reuse == ReuseMode::none);
+        auto j = std::make_unique<CoopSlotJob>();
+        j->slot = acq.slot;
+        j->prompt = prompts[static_cast<std::size_t>(i)];
+        j->remaining = static_cast<int>(j->prompt.size());
+        j->start_order = i;
+        rt.begin_slot_prefill(j->slot, {j->prompt, {}, 0, true, {}}, &drafter);
+        jobs.push_back(std::move(j));
+    }
+
+    int guard = 0;
+    while (std::any_of(jobs.begin(), jobs.end(), [](const auto& j) { return !j->done; })) {
+        SEPPIA_TEST_CHECK(++guard < 64);
+        step_cooperative_prefill_once(rt, &drafter, pool, jobs, 512);
+    }
+
+    SEPPIA_TEST_EQ(rt.total_prefill_tokens(), 1024 + 1024 + 1024 + 128 + 192 + 144 + 208);
+    int forked_at_2048 = 0;
+    for (const auto& j : jobs) {
+        SEPPIA_TEST_CHECK(rt.live_tokens(j->slot) == j->prompt);
+        SEPPIA_TEST_CHECK(drafter.live_tokens(j->slot) == j->prompt);
+        if (j->reused_tokens == 2048 && j->reuse == ReuseMode::checkpoint) ++forked_at_2048;
+        pool.release_slot(j->slot, false);
+    }
+    SEPPIA_TEST_EQ(forked_at_2048, 2);
+
+    const std::vector<int32_t> w2_ab = concat_tokens({part_a, part_b, make_seq_tokens(70000, 64)});
+    const std::vector<int32_t> w2_ac = concat_tokens({part_a, part_c, make_seq_tokens(80000, 64)});
+    const SlotPool::AcquiredSlot hit_ab = pool.acquire(w2_ab);
+    const SlotPool::AcquiredSlot hit_ac = pool.acquire(w2_ac);
+    SEPPIA_TEST_CHECK(hit_ab.reuse == ReuseMode::checkpoint);
+    SEPPIA_TEST_EQ(hit_ab.reused_tokens, 2048);
+    SEPPIA_TEST_CHECK(hit_ac.reuse == ReuseMode::checkpoint);
+    SEPPIA_TEST_EQ(hit_ac.reused_tokens, 2048);
+    pool.release_slot(hit_ab.slot, true);
+    pool.release_slot(hit_ac.slot, true);
+}
+
+void test_cooperative_prefill_cancellation_and_fairness() {
+    {
+        ContractRuntime rt(4096, 3);
+        ContractDrafter drafter(3);
+        rt.bind_drafter(&drafter);
+        SlotPool pool(rt, &drafter, nullptr, 4096);
+
+        const std::vector<int32_t> shared = make_seq_tokens(1000, 1536);
+        const std::array<std::vector<int32_t>, 3> prompts = {
+            concat_tokens({shared, make_seq_tokens(20000, 64)}),
+            concat_tokens({shared, make_seq_tokens(30000, 96)}),
+            concat_tokens({shared, make_seq_tokens(40000, 128)}),
+        };
+
+        std::vector<std::unique_ptr<CoopSlotJob>> jobs;
+        for (int i = 0; i < 3; ++i) {
+            const SlotPool::AcquiredSlot acq = pool.acquire(prompts[static_cast<std::size_t>(i)]);
+            auto j = std::make_unique<CoopSlotJob>();
+            j->slot = acq.slot;
+            j->prompt = prompts[static_cast<std::size_t>(i)];
+            j->remaining = static_cast<int>(j->prompt.size());
+            j->start_order = i;
+            rt.begin_slot_prefill(j->slot, {j->prompt, {}, 0, true, {}}, &drafter);
+            jobs.push_back(std::move(j));
+        }
+
+        step_cooperative_prefill_once(rt, &drafter, pool, jobs, 512);
+        SEPPIA_TEST_EQ(rt.total_prefill_tokens(), 512);
+        jobs[0]->cancel_flag.store(true, std::memory_order_relaxed);
+        step_cooperative_prefill_once(rt, &drafter, pool, jobs, 512);
+        SEPPIA_TEST_CHECK(jobs[0]->cancelled);
+        SEPPIA_TEST_CHECK(!pool.is_slot_busy(jobs[0]->slot));
+        SEPPIA_TEST_CHECK(!pool.has_checkpoint(jobs[0]->slot));
+
+        int guard = 0;
+        while (std::any_of(jobs.begin(), jobs.end(),
+                           [](const auto& j) { return !j->done && !j->cancelled; })) {
+            SEPPIA_TEST_CHECK(++guard < 32);
+            step_cooperative_prefill_once(rt, &drafter, pool, jobs, 512);
+        }
+        SEPPIA_TEST_EQ(rt.total_prefill_tokens(), 512 + 1536 + 96 + 128);
+        SEPPIA_TEST_EQ(jobs[2]->reused_tokens, 1536);
+        SEPPIA_TEST_CHECK(rt.live_tokens(jobs[1]->slot) == prompts[1]);
+        SEPPIA_TEST_CHECK(rt.live_tokens(jobs[2]->slot) == prompts[2]);
+        pool.release_slot(jobs[1]->slot, false);
+        pool.release_slot(jobs[2]->slot, false);
+    }
+
+    {
+        ContractRuntime rt(4096, 3);
+        ContractDrafter drafter(3);
+        rt.bind_drafter(&drafter);
+        SlotPool pool(rt, &drafter, nullptr, 4096);
+
+        const std::vector<int32_t> shared = make_seq_tokens(5000, 1536);
+        const std::array<std::vector<int32_t>, 3> prompts = {
+            concat_tokens({shared, make_seq_tokens(50000, 64)}),
+            concat_tokens({shared, make_seq_tokens(60000, 96)}),
+            concat_tokens({shared, make_seq_tokens(70000, 128)}),
+        };
+
+        std::vector<std::unique_ptr<CoopSlotJob>> jobs;
+        for (int i = 0; i < 3; ++i) {
+            const SlotPool::AcquiredSlot acq = pool.acquire(prompts[static_cast<std::size_t>(i)]);
+            auto j = std::make_unique<CoopSlotJob>();
+            j->slot = acq.slot;
+            j->prompt = prompts[static_cast<std::size_t>(i)];
+            j->remaining = static_cast<int>(j->prompt.size());
+            j->start_order = i;
+            rt.begin_slot_prefill(j->slot, {j->prompt, {}, 0, true, {}}, &drafter);
+            jobs.push_back(std::move(j));
+        }
+
+        jobs[2]->cancel_flag.store(true, std::memory_order_relaxed);
+        for (int s = 0; s < 3; ++s) {
+            step_cooperative_prefill_once(rt, &drafter, pool, jobs, 512);
+        }
+        SEPPIA_TEST_EQ(jobs[1]->reused_tokens, 1536);
+        SEPPIA_TEST_EQ(jobs[2]->reused_tokens, 0);
+
+        jobs[0]->cancel_flag.store(true, std::memory_order_relaxed);
+        step_cooperative_prefill_once(rt, &drafter, pool, jobs, 512);
+        SEPPIA_TEST_CHECK(jobs[0]->cancelled);
+        SEPPIA_TEST_CHECK(rt.live_tokens(jobs[0]->slot) == shared);
+        SEPPIA_TEST_CHECK(drafter.live_tokens(jobs[0]->slot) == shared);
+
+        pool.release_slot(jobs[1]->slot, true);
+        pool.release_slot(jobs[2]->slot, true);
+
+        const std::vector<int32_t> w2 = concat_tokens({shared, make_seq_tokens(80000, 32)});
+        const SlotPool::AcquiredSlot hit = pool.acquire(w2);
+        SEPPIA_TEST_CHECK(hit.reuse == ReuseMode::extend);
+        SEPPIA_TEST_EQ(hit.reused_tokens, 1536);
+        const std::vector<int32_t> w2_b = concat_tokens({shared, make_seq_tokens(81000, 32)});
+        const SlotPool::AcquiredSlot hit_b = pool.acquire(w2_b);
+        SEPPIA_TEST_CHECK(hit_b.reuse == ReuseMode::extend);
+        SEPPIA_TEST_EQ(hit_b.reused_tokens, 1536);
+        const std::vector<int32_t> w2_c = concat_tokens({shared, make_seq_tokens(82000, 32)});
+        const SlotPool::AcquiredSlot hit_c = pool.acquire(w2_c);
+        SEPPIA_TEST_CHECK(hit_c.reuse == ReuseMode::checkpoint);
+        SEPPIA_TEST_EQ(hit_c.reused_tokens, 1536);
+        pool.release_slot(hit_c.slot, true);
+        pool.release_slot(hit_b.slot, true);
+        pool.release_slot(hit.slot, true);
+    }
+
+    {
+        ContractRuntime rt(4096, 4);
+        SlotPool pool(rt, nullptr, nullptr, 4096);
+
+        const std::vector<int32_t> shared = make_seq_tokens(1000, 3072);
+        const std::vector<int32_t> unrelated = make_seq_tokens(90000, 256);
+        const std::array<std::vector<int32_t>, 4> prompts = {
+            concat_tokens({shared, make_seq_tokens(20000, 64)}),
+            concat_tokens({shared, make_seq_tokens(30000, 80)}),
+            concat_tokens({shared, make_seq_tokens(40000, 96)}),
+            unrelated,
+        };
+
+        std::vector<std::unique_ptr<CoopSlotJob>> jobs;
+        for (int i = 0; i < 4; ++i) {
+            const SlotPool::AcquiredSlot acq = pool.acquire(prompts[static_cast<std::size_t>(i)]);
+            auto j = std::make_unique<CoopSlotJob>();
+            j->slot = acq.slot;
+            j->prompt = prompts[static_cast<std::size_t>(i)];
+            j->remaining = static_cast<int>(j->prompt.size());
+            j->start_order = i;
+            rt.begin_slot_prefill(j->slot, {j->prompt, {}, 0, false, {}}, nullptr);
+            jobs.push_back(std::move(j));
+        }
+
+        for (int slice = 0; slice < 5; ++slice) {
+            step_cooperative_prefill_once(rt, nullptr, pool, jobs, 512, 4);
+        }
+        SEPPIA_TEST_CHECK(jobs[3]->done);
+        SEPPIA_TEST_EQ(jobs[1]->age_slices, 0);
+        SEPPIA_TEST_EQ(jobs[2]->age_slices, 0);
+        SEPPIA_TEST_EQ(jobs[1]->remaining, static_cast<int>(prompts[1].size()));
+        SEPPIA_TEST_EQ(jobs[2]->remaining, static_cast<int>(prompts[2].size()));
+
+        int guard = 0;
+        while (std::any_of(jobs.begin(), jobs.end(), [](const auto& j) { return !j->done; })) {
+            SEPPIA_TEST_CHECK(++guard < 32);
+            step_cooperative_prefill_once(rt, nullptr, pool, jobs, 512, 4);
+        }
+        SEPPIA_TEST_EQ(rt.total_prefill_tokens(), 3072 + 256 + 64 + 80 + 96);
+        for (const auto& j : jobs) pool.release_slot(j->slot, false);
+    }
+
+    {
+        ContractRuntime rt(4096, 2);
+        SlotPool pool(rt, nullptr, nullptr, 4096);
+        const std::vector<int32_t> identical = make_seq_tokens(1234, 1024);
+        SEPPIA_TEST_EQ(shared_fork_prefix_tokens(identical, identical), 1008);
+
+        std::vector<std::unique_ptr<CoopSlotJob>> jobs;
+        for (int i = 0; i < 2; ++i) {
+            const SlotPool::AcquiredSlot acq = pool.acquire(identical);
+            auto j = std::make_unique<CoopSlotJob>();
+            j->slot = acq.slot;
+            j->prompt = identical;
+            j->remaining = static_cast<int>(j->prompt.size());
+            j->start_order = i;
+            rt.begin_slot_prefill(j->slot, {j->prompt, {}, 0, false, {}}, nullptr);
+            jobs.push_back(std::move(j));
+        }
+        int guard = 0;
+        while (std::any_of(jobs.begin(), jobs.end(), [](const auto& j) { return !j->done; })) {
+            SEPPIA_TEST_CHECK(++guard < 16);
+            step_cooperative_prefill_once(rt, nullptr, pool, jobs, 512, 4);
+        }
+        SEPPIA_TEST_EQ(rt.total_prefill_tokens(), 1008 + 16 + 16);
+        SEPPIA_TEST_EQ(jobs[1]->reused_tokens, 1008);
+        for (const auto& j : jobs) {
+            SEPPIA_TEST_CHECK(rt.live_tokens(j->slot) == identical);
+            pool.release_slot(j->slot, false);
+        }
+    }
+}
+
 }
 
 int main() {
@@ -1022,5 +1585,8 @@ int main() {
         test_busy_slot_exact_checkpoint_fork_clone();
         test_slot_isolated_cancellation_and_forget();
         test_multi_slot_vram_fit_and_fixed_oom_guard();
+        test_shared_prefix_fork_checkpoint_preservation_and_no_logits_guard();
+        test_cooperative_hierarchical_prefix_tree_forking();
+        test_cooperative_prefill_cancellation_and_fairness();
     });
 }

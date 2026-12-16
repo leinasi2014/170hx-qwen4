@@ -10,6 +10,8 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
+#include <compare>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -29,6 +31,149 @@ bool starts_with_tokens(std::span<const int32_t> full, std::span<const int32_t> 
            std::equal(prefix.begin(), prefix.end(), full.begin());
 }
 
+struct AgedKey {
+    int neg_age;
+    int remaining;
+    int64_t start_order;
+    auto operator<=>(const AgedKey&) const noexcept = default;
+};
+
+struct LeaderKey {
+    int neg_cur_pos;
+    int fork_dist;
+    int neg_peers;
+    int remaining;
+    int neg_age;
+    int64_t start_order;
+    auto operator<=>(const LeaderKey&) const noexcept = default;
+};
+
+struct SrpfKey {
+    int remaining;
+    int neg_age;
+    int64_t start_order;
+    auto operator<=>(const SrpfKey&) const noexcept = default;
+};
+
+}
+
+int shared_fork_prefix_tokens(std::span<const int32_t> a, std::span<const int32_t> b) noexcept {
+    const std::size_t limit = std::min(a.size(), b.size());
+    if (limit <= static_cast<std::size_t>(k_min_shared_prefix_fork_tokens)) return 0;
+    const std::size_t cap = limit - 1;
+    const auto mm =
+        std::mismatch(a.begin(), a.begin() + static_cast<std::ptrdiff_t>(cap), b.begin());
+    return align_fork_prefix(static_cast<int>(mm.first - a.begin()));
+}
+
+PrefillSlicePlan plan_cooperative_prefill(std::span<const PrefillSlotView> candidates,
+                                          int starvation_slices) noexcept {
+    PrefillSlicePlan plan{};
+    const int n = static_cast<int>(
+        std::min<std::size_t>(candidates.size(), static_cast<std::size_t>(k_max_batch_limit)));
+    if (n <= 0) return plan;
+
+    std::array<std::array<int, k_max_batch_limit>, k_max_batch_limit> shared_fork{};
+    for (int i = 0; i < n; ++i) {
+        if (!candidates[static_cast<std::size_t>(i)].fork_eligible) continue;
+        for (int j = i + 1; j < n; ++j) {
+            if (!candidates[static_cast<std::size_t>(j)].fork_eligible) continue;
+            const int l = shared_fork_prefix_tokens(
+                candidates[static_cast<std::size_t>(i)].prompt_ids,
+                candidates[static_cast<std::size_t>(j)].prompt_ids);
+            shared_fork[static_cast<std::size_t>(i)][static_cast<std::size_t>(j)] = l;
+            shared_fork[static_cast<std::size_t>(j)][static_cast<std::size_t>(i)] = l;
+        }
+    }
+
+    std::array<bool, k_max_batch_limit> behind_leader{};
+    std::array<int, k_max_batch_limit> next_fork_pos{};
+    std::array<int, k_max_batch_limit> peer_count{};
+
+    for (int i = 0; i < n; ++i) {
+        const PrefillSlotView& a = candidates[static_cast<std::size_t>(i)];
+        if (!a.fork_eligible) continue;
+        for (int j = 0; j < n; ++j) {
+            if (i == j) continue;
+            const int l = shared_fork[static_cast<std::size_t>(i)][static_cast<std::size_t>(j)];
+            if (l < k_min_shared_prefix_fork_tokens) continue;
+            const PrefillSlotView& b = candidates[static_cast<std::size_t>(j)];
+            if (a.cur_pos >= l || b.cur_pos >= l) continue;
+            if (b.cur_pos > a.cur_pos) {
+                behind_leader[static_cast<std::size_t>(i)] = true;
+            } else {
+                ++peer_count[static_cast<std::size_t>(i)];
+                int& nf = next_fork_pos[static_cast<std::size_t>(i)];
+                nf = (nf == 0) ? l : std::min(nf, l);
+            }
+        }
+    }
+
+    const auto aged_key = [&](int idx) noexcept {
+        const PrefillSlotView& v = candidates[static_cast<std::size_t>(idx)];
+        return AgedKey{-v.age_slices, v.remaining_prefill_tokens, v.start_order};
+    };
+    const auto leader_key = [&](int idx) noexcept {
+        const PrefillSlotView& v = candidates[static_cast<std::size_t>(idx)];
+        return LeaderKey{-v.cur_pos,
+                         next_fork_pos[static_cast<std::size_t>(idx)] - v.cur_pos,
+                         -peer_count[static_cast<std::size_t>(idx)],
+                         v.remaining_prefill_tokens,
+                         -v.age_slices,
+                         v.start_order};
+    };
+    const auto srpf_key = [&](int idx) noexcept {
+        const PrefillSlotView& v = candidates[static_cast<std::size_t>(idx)];
+        return SrpfKey{v.remaining_prefill_tokens, -v.age_slices, v.start_order};
+    };
+
+    int chosen_idx = -1;
+    for (int i = 0; i < n; ++i) {
+        if (behind_leader[static_cast<std::size_t>(i)] ||
+            candidates[static_cast<std::size_t>(i)].age_slices < starvation_slices) {
+            continue;
+        }
+        if (chosen_idx < 0 || aged_key(i) < aged_key(chosen_idx)) chosen_idx = i;
+    }
+
+    if (chosen_idx < 0) {
+        for (int i = 0; i < n; ++i) {
+            if (behind_leader[static_cast<std::size_t>(i)] ||
+                peer_count[static_cast<std::size_t>(i)] <= 0) {
+                continue;
+            }
+            if (chosen_idx < 0 || leader_key(i) < leader_key(chosen_idx)) chosen_idx = i;
+        }
+    }
+
+    if (chosen_idx < 0) {
+        for (int i = 0; i < n; ++i) {
+            if (behind_leader[static_cast<std::size_t>(i)]) continue;
+            if (chosen_idx < 0 || srpf_key(i) < srpf_key(chosen_idx)) chosen_idx = i;
+        }
+    }
+
+    if (chosen_idx < 0) return plan;
+
+    const PrefillSlotView& leader = candidates[static_cast<std::size_t>(chosen_idx)];
+    plan.slot = leader.slot;
+    plan.target_fork_pos = next_fork_pos[static_cast<std::size_t>(chosen_idx)];
+    for (int i = 0; i < n; ++i) {
+        if (i == chosen_idx) continue;
+        const PrefillSlotView& other = candidates[static_cast<std::size_t>(i)];
+        if (other.slot < 0 || other.slot >= k_max_batch_limit) continue;
+        bool shielded = behind_leader[static_cast<std::size_t>(i)];
+        if (!shielded) {
+            const int l =
+                shared_fork[static_cast<std::size_t>(chosen_idx)][static_cast<std::size_t>(i)];
+            if (l >= k_min_shared_prefix_fork_tokens && leader.cur_pos < l && other.cur_pos < l &&
+                other.cur_pos <= leader.cur_pos) {
+                shielded = true;
+            }
+        }
+        plan.age_shielded[static_cast<std::size_t>(other.slot)] = shielded;
+    }
+    return plan;
 }
 
 void register_builtin_models() {
@@ -237,9 +382,36 @@ void SlotPool::reset_slot_cold(int slot) {
     s.tokens_in_state.clear();
     s.checkpoint_ids.clear();
     s.has_checkpoint = false;
+    s.checkpoint_has_logits = true;
+    s.preserve_fork_checkpoint = false;
     s.checkpoint_dirty = false;
     s.drafter_in_step = true;
     s.prefill_completed = false;
+}
+
+SlotPool::AcquiredSlot SlotPool::clone_checkpoint_into(int src_slot, int dst_slot, int matched,
+                                                       std::size_t prompt_len) {
+    const SlotEntry& src = slots_[static_cast<std::size_t>(src_slot)];
+    const std::vector<int32_t> cloned_ids = src.checkpoint_ids;
+    const bool src_has_logits = src.checkpoint_has_logits;
+    runtime_.clone_slot_checkpoint(src_slot, dst_slot, matched);
+    if (drafter_ != nullptr) {
+        drafter_->clone_checkpoint_slot(src_slot, dst_slot, runtime_.stream());
+        drafter_->restore_checkpoint_slot(dst_slot, runtime_.stream());
+    }
+    SlotEntry& ds = slots_[static_cast<std::size_t>(dst_slot)];
+    ds.checkpoint_ids = cloned_ids;
+    ds.tokens_in_state = ds.checkpoint_ids;
+    ds.has_checkpoint = true;
+    ds.checkpoint_has_logits = src_has_logits;
+    ds.preserve_fork_checkpoint = false;
+    ds.checkpoint_dirty = false;
+    ds.drafter_in_step = true;
+    ds.prefill_completed = src_has_logits && (static_cast<std::size_t>(matched) == prompt_len);
+    ds.busy = true;
+    ds.last_used_tick = ++tick_;
+    return AcquiredSlot{dst_slot, matched, ReuseMode::checkpoint,
+                        src_has_logits ? runtime_.slot_checkpoint_logits_dev(dst_slot) : nullptr};
 }
 
 SlotPool::AcquiredSlot SlotPool::acquire(std::span<const int32_t> prompt_ids) {
@@ -265,7 +437,12 @@ SlotPool::AcquiredSlot SlotPool::acquire(std::span<const int32_t> prompt_ids) {
             if (empty_idle_slot < 0 && s.tokens_in_state.empty() && !s.has_checkpoint) {
                 empty_idle_slot = idx;
             }
-            if (lru_idle_slot < 0 || s.last_used_tick < lru_idle_tick) {
+            const bool lru_is_preserved =
+                lru_idle_slot >= 0 &&
+                slots_[static_cast<std::size_t>(lru_idle_slot)].preserve_fork_checkpoint;
+            if (lru_idle_slot < 0 || (!s.preserve_fork_checkpoint && lru_is_preserved) ||
+                (s.preserve_fork_checkpoint == lru_is_preserved &&
+                 s.last_used_tick < lru_idle_tick)) {
                 lru_idle_slot = idx;
                 lru_idle_tick = s.last_used_tick;
             }
@@ -273,8 +450,9 @@ SlotPool::AcquiredSlot SlotPool::acquire(std::span<const int32_t> prompt_ids) {
             const bool can_ext = (drafter_ == nullptr || s.drafter_in_step) &&
                                  s.tokens_in_state.size() < n &&
                                  starts_with_tokens(prompt_ids, s.tokens_in_state);
-            const bool can_ckpt =
-                !can_ext && s.has_checkpoint && starts_with_tokens(prompt_ids, s.checkpoint_ids);
+            const bool can_ckpt = !can_ext && s.has_checkpoint &&
+                                  (s.checkpoint_has_logits || s.checkpoint_ids.size() < n) &&
+                                  starts_with_tokens(prompt_ids, s.checkpoint_ids);
             if (can_ext || can_ckpt) {
                 const int matched = static_cast<int>(can_ext ? s.tokens_in_state.size()
                                                              : s.checkpoint_ids.size());
@@ -290,7 +468,8 @@ SlotPool::AcquiredSlot SlotPool::acquire(std::span<const int32_t> prompt_ids) {
                     best_idle_tick = s.last_used_tick;
                 }
             }
-        } else if (s.has_checkpoint && starts_with_tokens(prompt_ids, s.checkpoint_ids)) {
+        } else if (s.has_checkpoint && (s.checkpoint_has_logits || s.checkpoint_ids.size() < n) &&
+                   starts_with_tokens(prompt_ids, s.checkpoint_ids)) {
             const int matched = static_cast<int>(s.checkpoint_ids.size());
             if (matched > best_busy_matched) {
                 best_busy_src = idx;
@@ -338,13 +517,14 @@ SlotPool::AcquiredSlot SlotPool::acquire(std::span<const int32_t> prompt_ids) {
                 ds.checkpoint_ids = meta->entry.tokens;
                 ds.tokens_in_state = ds.checkpoint_ids;
                 ds.has_checkpoint = true;
+                ds.checkpoint_has_logits = false;
+                ds.preserve_fork_checkpoint = false;
                 ds.checkpoint_dirty = false;
                 ds.drafter_in_step = true;
-                ds.prefill_completed = (static_cast<std::size_t>(matched) == n);
+                ds.prefill_completed = false;
                 ds.busy = true;
                 ds.last_used_tick = ++tick_;
-                return AcquiredSlot{dst_slot, matched, ReuseMode::parked,
-                                    runtime_.slot_checkpoint_logits_dev(dst_slot)};
+                return AcquiredSlot{dst_slot, matched, ReuseMode::parked, nullptr};
             }
         }
         perf::state().note(
@@ -360,24 +540,7 @@ SlotPool::AcquiredSlot SlotPool::acquire(std::span<const int32_t> prompt_ids) {
     if (best_busy_matched > best_idle_matched) {
         const int dst_slot = lru_idle_slot;
         park_slot_if_dirty(dst_slot);
-        const std::vector<int32_t> cloned_ids =
-            slots_[static_cast<std::size_t>(best_busy_src)].checkpoint_ids;
-        runtime_.clone_slot_checkpoint(best_busy_src, dst_slot, best_busy_matched);
-        if (drafter_ != nullptr) {
-            drafter_->clone_checkpoint_slot(best_busy_src, dst_slot, runtime_.stream());
-            drafter_->restore_checkpoint_slot(dst_slot, runtime_.stream());
-        }
-        SlotEntry& ds = slots_[static_cast<std::size_t>(dst_slot)];
-        ds.checkpoint_ids = cloned_ids;
-        ds.tokens_in_state = ds.checkpoint_ids;
-        ds.has_checkpoint = true;
-        ds.checkpoint_dirty = false;
-        ds.drafter_in_step = true;
-        ds.prefill_completed = (static_cast<std::size_t>(best_busy_matched) == n);
-        ds.busy = true;
-        ds.last_used_tick = ++tick_;
-        return AcquiredSlot{dst_slot, best_busy_matched, ReuseMode::checkpoint,
-                            runtime_.slot_checkpoint_logits_dev(dst_slot)};
+        return clone_checkpoint_into(best_busy_src, dst_slot, best_busy_matched, n);
     }
 
     if (best_idle_matched > 0) {
@@ -392,24 +555,7 @@ SlotPool::AcquiredSlot SlotPool::acquire(std::span<const int32_t> prompt_ids) {
         const SlotEntry& src = slots_[static_cast<std::size_t>(best_idle_slot)];
         if (slots_.size() > 1 && empty_idle_slot >= 0 && empty_idle_slot != best_idle_slot &&
             src.tokens_in_state.size() > src.checkpoint_ids.size()) {
-            const int dst_slot = empty_idle_slot;
-            const std::vector<int32_t> cloned_ids = src.checkpoint_ids;
-            runtime_.clone_slot_checkpoint(best_idle_slot, dst_slot, best_idle_matched);
-            if (drafter_ != nullptr) {
-                drafter_->clone_checkpoint_slot(best_idle_slot, dst_slot, runtime_.stream());
-                drafter_->restore_checkpoint_slot(dst_slot, runtime_.stream());
-            }
-            SlotEntry& ds = slots_[static_cast<std::size_t>(dst_slot)];
-            ds.checkpoint_ids = cloned_ids;
-            ds.tokens_in_state = ds.checkpoint_ids;
-            ds.has_checkpoint = true;
-            ds.checkpoint_dirty = false;
-            ds.drafter_in_step = true;
-            ds.prefill_completed = (static_cast<std::size_t>(best_idle_matched) == n);
-            ds.busy = true;
-            ds.last_used_tick = ++tick_;
-            return AcquiredSlot{dst_slot, best_idle_matched, ReuseMode::checkpoint,
-                                runtime_.slot_checkpoint_logits_dev(dst_slot)};
+            return clone_checkpoint_into(best_idle_slot, empty_idle_slot, best_idle_matched, n);
         }
 
         runtime_.restore_slot_checkpoint(best_idle_slot);
@@ -419,11 +565,14 @@ SlotPool::AcquiredSlot SlotPool::acquire(std::span<const int32_t> prompt_ids) {
         SlotEntry& s = slots_[static_cast<std::size_t>(best_idle_slot)];
         s.tokens_in_state = s.checkpoint_ids;
         s.drafter_in_step = true;
-        s.prefill_completed = (static_cast<std::size_t>(best_idle_matched) == n);
+        s.prefill_completed =
+            s.checkpoint_has_logits && (static_cast<std::size_t>(best_idle_matched) == n);
         s.busy = true;
         s.last_used_tick = ++tick_;
-        return AcquiredSlot{best_idle_slot, best_idle_matched, ReuseMode::checkpoint,
-                            runtime_.slot_checkpoint_logits_dev(best_idle_slot)};
+        return AcquiredSlot{
+            best_idle_slot, best_idle_matched, ReuseMode::checkpoint,
+            s.checkpoint_has_logits ? runtime_.slot_checkpoint_logits_dev(best_idle_slot)
+                                    : nullptr};
     }
 
     const int dst_slot = lru_idle_slot;
@@ -435,15 +584,91 @@ SlotPool::AcquiredSlot SlotPool::acquire(std::span<const int32_t> prompt_ids) {
     return AcquiredSlot{dst_slot, 0, ReuseMode::none, nullptr};
 }
 
-void SlotPool::note_prefill_complete(int slot, std::span<const int32_t> prompt_ids) {
+void SlotPool::save_shared_prefix_checkpoint(int slot, std::span<const int32_t> prefix_ids) {
     check_slot(slot);
+    SEPPIA_CHECK(!prefix_ids.empty(), "SlotPool::save_shared_prefix_checkpoint: empty prefix");
+    SlotEntry& s = slots_[static_cast<std::size_t>(slot)];
+    SEPPIA_CHECK(s.busy, "SlotPool::save_shared_prefix_checkpoint: slot is not busy");
+
     runtime_.save_slot_checkpoint(slot);
     if (drafter_ != nullptr) drafter_->save_checkpoint_slot(slot, runtime_.stream());
 
+    s.checkpoint_ids.assign(prefix_ids.begin(), prefix_ids.end());
+    s.tokens_in_state = s.checkpoint_ids;
+    s.has_checkpoint = true;
+    s.checkpoint_has_logits = false;
+    s.preserve_fork_checkpoint = true;
+    s.checkpoint_dirty = true;
+    s.drafter_in_step = true;
+    s.last_used_tick = ++tick_;
+}
+
+void SlotPool::clone_shared_prefix_to_slot(int src_slot, int dst_slot, int prefix_tokens) {
+    check_slot(src_slot);
+    check_slot(dst_slot);
+    SEPPIA_CHECK(src_slot != dst_slot, "SlotPool::clone_shared_prefix_to_slot: identical slots");
+    const SlotEntry& src = slots_[static_cast<std::size_t>(src_slot)];
+    SlotEntry& dst = slots_[static_cast<std::size_t>(dst_slot)];
+    SEPPIA_CHECK(src.has_checkpoint && static_cast<int>(src.checkpoint_ids.size()) == prefix_tokens,
+                 "SlotPool::clone_shared_prefix_to_slot: checkpoint length mismatch");
+    SEPPIA_CHECK(dst.busy, "SlotPool::clone_shared_prefix_to_slot: dst slot is not busy");
+
+    if (dst.has_checkpoint && dst.checkpoint_dirty &&
+        static_cast<int>(dst.checkpoint_ids.size()) >= min_park_tokens_) {
+        park_slot_if_dirty(dst_slot);
+    }
+
+    const std::vector<int32_t> prefix_ids = src.checkpoint_ids;
+    runtime_.clone_slot_checkpoint(src_slot, dst_slot, prefix_tokens);
+    if (drafter_ != nullptr) {
+        drafter_->clone_checkpoint_slot(src_slot, dst_slot, runtime_.stream());
+        drafter_->restore_checkpoint_slot(dst_slot, runtime_.stream());
+    }
+
+    dst.checkpoint_ids = prefix_ids;
+    dst.tokens_in_state = dst.checkpoint_ids;
+    dst.has_checkpoint = true;
+    dst.checkpoint_has_logits = false;
+    dst.preserve_fork_checkpoint = false;
+    dst.checkpoint_dirty = false;
+    dst.drafter_in_step = true;
+    dst.prefill_completed = false;
+    dst.last_used_tick = ++tick_;
+}
+
+void SlotPool::note_prefill_complete(int slot, std::span<const int32_t> prompt_ids) {
+    check_slot(slot);
     SlotEntry& s = slots_[static_cast<std::size_t>(slot)];
+    if (s.preserve_fork_checkpoint && s.has_checkpoint &&
+        s.checkpoint_ids.size() < prompt_ids.size() &&
+        starts_with_tokens(prompt_ids, s.checkpoint_ids)) {
+        bool other_preserves = false;
+        for (std::size_t i = 0; i < slots_.size(); ++i) {
+            if (static_cast<int>(i) == slot) continue;
+            const SlotEntry& other = slots_[i];
+            if (other.preserve_fork_checkpoint && other.has_checkpoint &&
+                other.checkpoint_ids == s.checkpoint_ids) {
+                other_preserves = true;
+                break;
+            }
+        }
+        if (!other_preserves) {
+            s.tokens_in_state.assign(prompt_ids.begin(), prompt_ids.end());
+            s.drafter_in_step = true;
+            s.prefill_completed = true;
+            s.last_used_tick = ++tick_;
+            return;
+        }
+    }
+
+    runtime_.save_slot_checkpoint(slot);
+    if (drafter_ != nullptr) drafter_->save_checkpoint_slot(slot, runtime_.stream());
+
     s.tokens_in_state.assign(prompt_ids.begin(), prompt_ids.end());
     s.checkpoint_ids = s.tokens_in_state;
     s.has_checkpoint = true;
+    s.checkpoint_has_logits = true;
+    s.preserve_fork_checkpoint = false;
     s.checkpoint_dirty = true;
     s.drafter_in_step = true;
     s.prefill_completed = true;
@@ -489,6 +714,8 @@ void SlotPool::forget_slot(int slot) noexcept {
     s.tokens_in_state.clear();
     s.checkpoint_ids.clear();
     s.has_checkpoint = false;
+    s.checkpoint_has_logits = true;
+    s.preserve_fork_checkpoint = false;
     s.checkpoint_dirty = false;
     s.drafter_in_step = true;
     s.prefill_completed = false;

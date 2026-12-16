@@ -2169,6 +2169,81 @@ void test_e2e_intra_gpu_checkpoint_fork(const std::filesystem::path& model_path)
         shared_a.size());
 }
 
+void test_e2e_cooperative_shared_prefix_fork_waves(const std::filesystem::path& model_path) {
+    const std::vector<int32_t> shared_p = make_synth_ids(9500, 1024);
+    const std::array<int, 4> w1_suf_lens = {64, 80, 96, 112};
+    const std::array<int, 4> w2_suf_lens = {72, 88, 104, 120};
+    const Sampling greedy = greedy_sampling();
+
+    std::array<BatchReqSpec, 4> w1_specs{};
+    std::array<BatchReqSpec, 4> w2_specs{};
+    std::array<std::vector<int32_t>, 4> ref_w1{};
+    std::array<std::vector<int32_t>, 4> ref_w2{};
+
+    for (std::size_t i = 0; i < 4; ++i) {
+        const std::vector<int32_t> s1 =
+            make_synth_ids(9510 + static_cast<uint64_t>(i) * 19, w1_suf_lens[i]);
+        w1_specs[i].prompt = shared_p;
+        w1_specs[i].prompt.insert(w1_specs[i].prompt.end(), s1.begin(), s1.end());
+        w1_specs[i].max_new_tokens = 16;
+
+        const std::vector<int32_t> s2 =
+            make_synth_ids(9610 + static_cast<uint64_t>(i) * 23, w2_suf_lens[i]);
+        w2_specs[i].prompt = shared_p;
+        w2_specs[i].prompt.insert(w2_specs[i].prompt.end(), s2.begin(), s2.end());
+        w2_specs[i].max_new_tokens = 16;
+
+        {
+            auto e = open_engine(make_batch_options(model_path, 1, 256, 2048));
+            ref_w1[i] = run_generate(*e, w1_specs[i].prompt, w1_specs[i].max_new_tokens, greedy)
+                            .tokens;
+        }
+        {
+            auto e = open_engine(make_batch_options(model_path, 1, 256, 2048));
+            ref_w2[i] = run_generate(*e, w2_specs[i].prompt, w2_specs[i].max_new_tokens, greedy)
+                            .tokens;
+        }
+    }
+
+    std::vector<int32_t> ref_exact;
+    {
+        auto e = open_engine(make_batch_options(model_path, 1, 256, 2048));
+        ref_exact = run_generate(*e, shared_p, 16, greedy).tokens;
+    }
+
+    auto eng = open_engine(make_batch_options(model_path, 4, 256, 2048));
+
+    perf::state().reset();
+    const std::vector<GenOut> got_w1 = run_concurrent_batch(*eng, w1_specs);
+    SEPPIA_TEST_CHECK(perf::state().decode_graph.seen && !perf::state().decode_graph.off);
+    int w1_forked_peers = 0;
+    for (std::size_t i = 0; i < 4; ++i) {
+        SEPPIA_TEST_CHECK(got_w1[i].tokens == ref_w1[i]);
+        if (got_w1[i].stats.reuse == ReuseMode::checkpoint &&
+            got_w1[i].stats.reused_tokens >= 1024) {
+            ++w1_forked_peers;
+        }
+    }
+    SEPPIA_TEST_EQ(w1_forked_peers, 3);
+
+    perf::state().reset();
+    const std::vector<GenOut> got_w2 = run_concurrent_batch(*eng, w2_specs);
+    SEPPIA_TEST_CHECK(perf::state().decode_graph.seen && !perf::state().decode_graph.off);
+    for (std::size_t i = 0; i < 4; ++i) {
+        SEPPIA_TEST_CHECK(got_w2[i].tokens == ref_w2[i]);
+        SEPPIA_TEST_CHECK(got_w2[i].stats.reuse == ReuseMode::checkpoint);
+        SEPPIA_TEST_CHECK(got_w2[i].stats.reused_tokens >= 1024);
+    }
+
+    const GenOut got_exact = run_generate(*eng, shared_p, 16, greedy);
+    SEPPIA_TEST_EQ(got_exact.stats.reused_tokens, 0);
+    SEPPIA_TEST_CHECK(got_exact.tokens == ref_exact);
+
+    std::printf(
+        "PASS [e2e cooperative shared-prefix fork Wave1+Wave2] wave1_peers=3/3 wave2_hits=4/4 "
+        "exact_len_guard=OK 100%% greedy-exact\n");
+}
+
 void test_e2e_srpf_chunked_prefill_interleaving(const std::filesystem::path& model_path) {
     const std::vector<int32_t> p0 = make_synth_ids(8201, 128);
     const std::vector<int32_t> p1 = make_synth_ids(8202, 1024);
@@ -2420,6 +2495,7 @@ int main() {
 
         synth::test_e2e_greedy_token_and_scheduler_parity(model_path);
         synth::test_e2e_intra_gpu_checkpoint_fork(model_path);
+        synth::test_e2e_cooperative_shared_prefix_fork_waves(model_path);
         synth::test_e2e_srpf_chunked_prefill_interleaving(model_path);
         synth::test_e2e_slot_scoped_cancellation(model_path);
 

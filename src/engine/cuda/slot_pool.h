@@ -4,14 +4,45 @@
 #include "models/common/model.h"
 #include "seppia/draft.h"
 #include "seppia/engine.h"
+#include "seppia/kv.h"
 #include "seppia/tier.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <span>
 #include <vector>
 
 namespace seppia {
+
+inline constexpr int k_fork_prefix_align_tokens = kv::k_seal_block_tokens;
+inline constexpr int k_min_shared_prefix_fork_tokens = 512;
+
+constexpr int align_fork_prefix(int lcp) noexcept {
+    if (lcp < k_min_shared_prefix_fork_tokens) return 0;
+    return (lcp / k_fork_prefix_align_tokens) * k_fork_prefix_align_tokens;
+}
+
+int shared_fork_prefix_tokens(std::span<const int32_t> a, std::span<const int32_t> b) noexcept;
+
+struct PrefillSlotView {
+    int slot = -1;
+    std::span<const int32_t> prompt_ids;
+    int cur_pos = 0;
+    int remaining_prefill_tokens = 0;
+    int age_slices = 0;
+    int64_t start_order = 0;
+    bool fork_eligible = false;
+};
+
+struct PrefillSlicePlan {
+    int slot = -1;
+    int target_fork_pos = 0;
+    std::array<bool, k_max_batch_limit> age_shielded{};
+};
+
+PrefillSlicePlan plan_cooperative_prefill(std::span<const PrefillSlotView> candidates,
+                                          int starvation_slices) noexcept;
 
 void register_builtin_models();
 
@@ -64,6 +95,8 @@ class SlotPool {
     std::span<const int32_t> slot_checkpoint_tokens(int slot) const;
 
     AcquiredSlot acquire(std::span<const int32_t> prompt_ids);
+    void save_shared_prefix_checkpoint(int slot, std::span<const int32_t> prefix_ids);
+    void clone_shared_prefix_to_slot(int src_slot, int dst_slot, int prefix_tokens);
     void note_prefill_complete(int slot, std::span<const int32_t> prompt_ids);
     void note_decoded(int slot, std::span<const int32_t> materialized_tokens, bool drafter_synced);
     void release_slot(int slot, bool cancelled);
@@ -78,6 +111,8 @@ class SlotPool {
         std::vector<int32_t> tokens_in_state;
         std::vector<int32_t> checkpoint_ids;
         bool has_checkpoint = false;
+        bool checkpoint_has_logits = true;
+        bool preserve_fork_checkpoint = false;
         bool checkpoint_dirty = false;
         bool drafter_in_step = true;
         bool prefill_completed = false;
@@ -86,6 +121,8 @@ class SlotPool {
     void check_slot(int slot) const;
     void park_slot_if_dirty(int slot);
     void reset_slot_cold(int slot);
+    AcquiredSlot clone_checkpoint_into(int src_slot, int dst_slot, int matched,
+                                       std::size_t prompt_len);
 
     models::ModelRuntime& runtime_;
     draft::Drafter* drafter_ = nullptr;
