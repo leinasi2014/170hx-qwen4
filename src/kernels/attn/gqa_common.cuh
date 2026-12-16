@@ -47,6 +47,16 @@ __device__ __forceinline__ void unpack_seal_mu(uint32_t u_pack, float m_val, flo
     }
 }
 
+__device__ __forceinline__ uint32_t f16x2_to_bf16x2(uint32_t u) {
+    const float2 f = unpack_f16x2(u);
+    return pack_bf16x2(f.x, f.y);
+}
+
+__device__ __forceinline__ uint32_t qmask4_from_tmask16(uint32_t tm) {
+    return ((tm & 0x000Fu) ? 1u : 0u) | ((tm & 0x00F0u) ? 2u : 0u) |
+           ((tm & 0x0F00u) ? 4u : 0u) | ((tm & 0xF000u) ? 8u : 0u);
+}
+
 template <int NWords>
 __device__ __forceinline__ uint32_t load_seal_word_lane(const char* __restrict__ ptr, int lane,
                                                         uint64_t pol) {

@@ -87,7 +87,7 @@ inline void dispatch_seal_format(kv::Format fmt, Fn&& fn) {
 }
 
 template <int LutMode>
-__device__ __forceinline__ constexpr int seal_lut_bytes() {
+__host__ __device__ __forceinline__ constexpr int seal_lut_bytes() {
     if constexpr (LutMode == 2) return 32 * 32 * 2 * 2;
     return LutMode == 1 ? (512 * 32 * 2 * 2) : (1024 * 2);
 }
@@ -103,12 +103,24 @@ __device__ __forceinline__ void fill_seal_lut(uint16_t* lut, int tid, int nt) {
             lut32[i] = pair;
         }
     } else if constexpr (LutMode == 1) {
-        auto* const lut32 = reinterpret_cast<uint32_t*>(lut);
-        for (int i = tid; i < 512 * 32; i += nt) {
-            const uint32_t p = static_cast<uint32_t>(i >> 5);
-            const uint32_t pair = static_cast<uint32_t>(cptc10_f16(2u * p)) |
-                                  (static_cast<uint32_t>(cptc10_f16(2u * p + 1u)) << 16);
-            lut32[i] = pair;
+        // 128-bit warp-broadcast fill: 8-lane STS.128 quarters hit 32 distinct SMEM banks (0 conflicts).
+        constexpr int k_u4_per_p = 8;
+        constexpr int k_p_per_step = 4;
+        auto* const lut4 = reinterpret_cast<uint4*>(lut);
+        const int warp = tid >> 5;
+        const int lane = tid & 31;
+        const int nw = nt >> 5;
+        const int p_off = lane / k_u4_per_p;
+        const int c4 = lane & (k_u4_per_p - 1);
+        for (int p_base = warp * 32; p_base < 512; p_base += nw * 32) {
+            const uint32_t p_my = static_cast<uint32_t>(p_base + lane);
+            const uint32_t my_pair = static_cast<uint32_t>(cptc10_f16(2u * p_my)) |
+                                     (static_cast<uint32_t>(cptc10_f16(2u * p_my + 1u)) << 16);
+#pragma unroll
+            for (int g = 0; g < 32; g += k_p_per_step) {
+                const uint32_t pair = __shfl_sync(0xFFFFFFFFu, my_pair, g + p_off);
+                lut4[(p_base + g + p_off) * k_u4_per_p + c4] = make_uint4(pair, pair, pair, pair);
+            }
         }
     } else {
         for (int w = tid; w < 1024; w += nt) {
@@ -134,11 +146,19 @@ __device__ __forceinline__ uint16_t read_seal_lut(const uint16_t* lut, uint32_t 
     }
 }
 
-template <int B>
+template <int B, bool HiWord = false>
 __device__ __forceinline__ uint32_t extract_w10(uint32_t s0, uint32_t s1, uint32_t s2, int rel) {
     if constexpr (B == 2) {
         (void)s2;
         return __funnelshift_r(s0, s1, rel) & 0x3FFu;
+    } else if constexpr (B == 4) {
+        if constexpr (HiWord) {
+            (void)s0;
+            return __funnelshift_r(s1, s2, rel) & 0x3FFu;
+        } else {
+            (void)s2;
+            return __funnelshift_r(s0, s1, rel) & 0x3FFu;
+        }
     } else {
         const uint32_t lo = (rel < 32) ? s0 : s1;
         const uint32_t hi = (rel < 32) ? s1 : s2;
@@ -146,10 +166,11 @@ __device__ __forceinline__ uint32_t extract_w10(uint32_t s0, uint32_t s1, uint32
     }
 }
 
-template <int B, int LutMode>
-__device__ __forceinline__ void decode_cptc_slice(const uint32_t (&w0)[B], const uint32_t (&w1)[B],
-                                                  int ks, const uint16_t* lut, int lane,
-                                                  uint32_t (&a)[4]) {
+template <int B, int LutMode, bool Masked>
+__device__ __forceinline__ void decode_cptc_slice_impl(const uint32_t (&w0)[B],
+                                                       const uint32_t (&w1)[B], int ks,
+                                                       const uint16_t* lut, int lane,
+                                                       uint32_t qmask, uint32_t (&a)[4]) {
     const int base_lane = lane & ~3;
     const int t4 = lane & 3;
     constexpr int k_nw_tok = 4 * B;
@@ -158,33 +179,76 @@ __device__ __forceinline__ void decode_cptc_slice(const uint32_t (&w0)[B], const
     const int wi1 = (word0 + 1) % k_nw_tok;
     const int wi2 = (word0 + 2) % k_nw_tok;
 
-    const uint32_t k0_s0 = __shfl_sync(0xFFFFFFFFu, w0[wi0 % B], base_lane | (wi0 / B));
-    const uint32_t k0_s1 = __shfl_sync(0xFFFFFFFFu, w0[wi1 % B], base_lane | (wi1 / B));
-    const uint32_t k1_s0 = __shfl_sync(0xFFFFFFFFu, w1[wi0 % B], base_lane | (wi0 / B));
-    const uint32_t k1_s1 = __shfl_sync(0xFFFFFFFFu, w1[wi1 % B], base_lane | (wi1 / B));
-    uint32_t k0_s2 = 0u;
-    uint32_t k1_s2 = 0u;
-    if constexpr (B >= 3) {
-        k0_s2 = __shfl_sync(0xFFFFFFFFu, w0[wi2 % B], base_lane | (wi2 / B));
-        k1_s2 = __shfl_sync(0xFFFFFFFFu, w1[wi2 % B], base_lane | (wi2 / B));
-    }
-
     const int rel_base = (B * 16 * ks) - (32 * word0);
     const int r0 = rel_base + B * (2 * t4);
     const int r1 = rel_base + B * (2 * t4 + 1);
-    const int r2 = rel_base + B * (2 * t4 + 8);
-    const int r3 = rel_base + B * (2 * t4 + 9);
+    const int r2 = (B == 4) ? r0 : (rel_base + B * (2 * t4 + 8));
+    const int r3 = (B == 4) ? r1 : (rel_base + B * (2 * t4 + 9));
 
-    auto pack2 = [&](uint32_t s0, uint32_t s1, uint32_t s2, int ra, int rb) -> uint32_t {
-        const uint16_t ha = read_seal_lut<LutMode>(lut, extract_w10<B>(s0, s1, s2, ra), lane);
-        const uint16_t hb = read_seal_lut<LutMode>(lut, extract_w10<B>(s0, s1, s2, rb), lane);
-        return static_cast<uint32_t>(ha) | (static_cast<uint32_t>(hb) << 16);
-    };
+    const uint32_t hw = static_cast<uint32_t>(lane >> 4);
+    const bool act0 = !Masked || (((qmask >> hw) & 1u) != 0u);
+    const bool act1 = !Masked || (((qmask >> (2u + hw)) & 1u) != 0u);
 
-    a[0] = pack2(k0_s0, k0_s1, k0_s2, r0, r1);
-    a[1] = pack2(k1_s0, k1_s1, k1_s2, r0, r1);
-    a[2] = pack2(k0_s0, k0_s1, k0_s2, r2, r3);
-    a[3] = pack2(k1_s0, k1_s1, k1_s2, r2, r3);
+    a[0] = 0u;
+    a[1] = 0u;
+    a[2] = 0u;
+    a[3] = 0u;
+
+    if (!Masked || (qmask & 0x3u) != 0u) {
+        const uint32_t k0_s0 = __shfl_sync(0xFFFFFFFFu, w0[wi0 % B], base_lane | (wi0 / B));
+        const uint32_t k0_s1 = __shfl_sync(0xFFFFFFFFu, w0[wi1 % B], base_lane | (wi1 / B));
+        uint32_t k0_s2 = 0u;
+        if constexpr (B >= 3) {
+            k0_s2 = __shfl_sync(0xFFFFFFFFu, w0[wi2 % B], base_lane | (wi2 / B));
+        }
+        if (act0) {
+            const uint16_t h0a =
+                read_seal_lut<LutMode>(lut, extract_w10<B, false>(k0_s0, k0_s1, k0_s2, r0), lane);
+            const uint16_t h0b =
+                read_seal_lut<LutMode>(lut, extract_w10<B, false>(k0_s0, k0_s1, k0_s2, r1), lane);
+            const uint16_t h2a =
+                read_seal_lut<LutMode>(lut, extract_w10<B, true>(k0_s0, k0_s1, k0_s2, r2), lane);
+            const uint16_t h2b =
+                read_seal_lut<LutMode>(lut, extract_w10<B, true>(k0_s0, k0_s1, k0_s2, r3), lane);
+            a[0] = static_cast<uint32_t>(h0a) | (static_cast<uint32_t>(h0b) << 16);
+            a[2] = static_cast<uint32_t>(h2a) | (static_cast<uint32_t>(h2b) << 16);
+        }
+    }
+    if (!Masked || (qmask & 0xCu) != 0u) {
+        const uint32_t k1_s0 = __shfl_sync(0xFFFFFFFFu, w1[wi0 % B], base_lane | (wi0 / B));
+        const uint32_t k1_s1 = __shfl_sync(0xFFFFFFFFu, w1[wi1 % B], base_lane | (wi1 / B));
+        uint32_t k1_s2 = 0u;
+        if constexpr (B >= 3) {
+            k1_s2 = __shfl_sync(0xFFFFFFFFu, w1[wi2 % B], base_lane | (wi2 / B));
+        }
+        if (act1) {
+            const uint16_t h1a =
+                read_seal_lut<LutMode>(lut, extract_w10<B, false>(k1_s0, k1_s1, k1_s2, r0), lane);
+            const uint16_t h1b =
+                read_seal_lut<LutMode>(lut, extract_w10<B, false>(k1_s0, k1_s1, k1_s2, r1), lane);
+            const uint16_t h3a =
+                read_seal_lut<LutMode>(lut, extract_w10<B, true>(k1_s0, k1_s1, k1_s2, r2), lane);
+            const uint16_t h3b =
+                read_seal_lut<LutMode>(lut, extract_w10<B, true>(k1_s0, k1_s1, k1_s2, r3), lane);
+            a[1] = static_cast<uint32_t>(h1a) | (static_cast<uint32_t>(h1b) << 16);
+            a[3] = static_cast<uint32_t>(h3a) | (static_cast<uint32_t>(h3b) << 16);
+        }
+    }
+}
+
+template <int B, int LutMode>
+__device__ __forceinline__ void decode_cptc_slice(const uint32_t (&w0)[B], const uint32_t (&w1)[B],
+                                                  int ks, const uint16_t* lut, int lane,
+                                                  uint32_t (&a)[4]) {
+    decode_cptc_slice_impl<B, LutMode, false>(w0, w1, ks, lut, lane, 0xFu, a);
+}
+
+template <int B, int LutMode>
+__device__ __forceinline__ void decode_cptc_slice_masked(const uint32_t (&w0)[B],
+                                                         const uint32_t (&w1)[B], int ks,
+                                                         const uint16_t* lut, int lane,
+                                                         uint32_t qmask, uint32_t (&a)[4]) {
+    decode_cptc_slice_impl<B, LutMode, true>(w0, w1, ks, lut, lane, qmask, a);
 }
 
 template <int B, l2::Evict E>
@@ -215,6 +279,53 @@ __device__ __forceinline__ void load_cptc_half_blk(const char* blk, uint32_t (&w
     const auto* const sc = reinterpret_cast<const uint16_t*>(blk + B * 256);
     const uint16_t s0 = __ldg(sc + gid);
     const uint16_t s1 = __ldg(sc + gid + 8);
+    sc_pair = static_cast<uint32_t>(s0) | (static_cast<uint32_t>(s1) << 16);
+}
+
+template <int B, l2::Evict E>
+__device__ __forceinline__ void load_cptc_half_blk_masked(const char* blk, uint32_t (&w0)[B],
+                                                          uint32_t (&w1)[B], uint32_t& sc_pair,
+                                                          int lane, uint64_t pol, uint32_t qmask) {
+    const uint32_t hw = static_cast<uint32_t>(lane >> 4);
+    const bool act0 = ((qmask >> hw) & 1u) != 0u;
+    const bool act1 = ((qmask >> (2u + hw)) & 1u) != 0u;
+#pragma unroll
+    for (int i = 0; i < B; ++i) {
+        w0[i] = 0u;
+        w1[i] = 0u;
+    }
+    if ((qmask & 0x3u) != 0u && act0) {
+        if constexpr (B == 4) {
+            const uint4 u0 = ld_blk16<true, E>(blk + 16 * lane, pol);
+            w0[0] = u0.x; w0[1] = u0.y; w0[2] = u0.z; w0[3] = u0.w;
+        } else if constexpr (B == 3) {
+            const int off0 = 12 * lane;
+            w0[0] = ld_blk4<true, E>(blk + off0 + 0, pol);
+            w0[1] = ld_blk4<true, E>(blk + off0 + 4, pol);
+            w0[2] = ld_blk4<true, E>(blk + off0 + 8, pol);
+        } else {
+            const uint2 u0 = ld_blk8<true, E>(blk + 8 * lane, pol);
+            w0[0] = u0.x; w0[1] = u0.y;
+        }
+    }
+    if ((qmask & 0xCu) != 0u && act1) {
+        if constexpr (B == 4) {
+            const uint4 u1 = ld_blk16<true, E>(blk + 512 + 16 * lane, pol);
+            w1[0] = u1.x; w1[1] = u1.y; w1[2] = u1.z; w1[3] = u1.w;
+        } else if constexpr (B == 3) {
+            const int off1 = 384 + 12 * lane;
+            w1[0] = ld_blk4<true, E>(blk + off1 + 0, pol);
+            w1[1] = ld_blk4<true, E>(blk + off1 + 4, pol);
+            w1[2] = ld_blk4<true, E>(blk + off1 + 8, pol);
+        } else {
+            const uint2 u1 = ld_blk8<true, E>(blk + 256 + 8 * lane, pol);
+            w1[0] = u1.x; w1[1] = u1.y;
+        }
+    }
+    const int gid = lane >> 2;
+    const auto* const sc = reinterpret_cast<const uint16_t*>(blk + B * 256);
+    const uint16_t s0 = act0 ? __ldg(sc + gid) : 0u;
+    const uint16_t s1 = act1 ? __ldg(sc + gid + 8) : 0u;
     sc_pair = static_cast<uint32_t>(s0) | (static_cast<uint32_t>(s1) << 16);
 }
 
