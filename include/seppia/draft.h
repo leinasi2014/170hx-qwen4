@@ -71,6 +71,17 @@ struct SharedWeights {
     bool embed_on_host = false;
 };
 
+struct BatchAdvanceReq {
+    int slot = 0;
+    std::span<const int32_t> verified_tokens;
+    const int32_t* verified_tokens_dev = nullptr;
+    const uint16_t* verified_taps_bf16_dev = nullptr;
+    int first_verified_pos = 0;
+    float temperature = 0.0f;
+    uint64_t seed = 0;
+    bool skip_draft = false;
+};
+
 class Drafter {
   public:
     virtual ~Drafter() = default;
@@ -163,6 +174,23 @@ class Drafter {
         require_single_slot(slot, "draft::Drafter::finish_round_slot: slot out of range");
         finish_round(accepted_tokens, accepted_tokens_dev, verified_taps_bf16_dev,
                      first_accepted_pos, stream);
+    }
+
+    virtual void advance_batch(std::span<const BatchAdvanceReq> reqs, Stream stream) {
+        for (const BatchAdvanceReq& r : reqs) {
+            if (r.skip_draft) {
+                const std::span<const int32_t> acc =
+                    r.verified_tokens.empty()
+                        ? std::span<const int32_t>{}
+                        : r.verified_tokens.subspan(0, r.verified_tokens.size() - 1);
+                finish_round_slot(r.slot, acc, r.verified_tokens_dev, r.verified_taps_bf16_dev,
+                                  r.first_verified_pos, stream);
+            } else {
+                (void)advance_slot(r.slot, r.verified_tokens, r.verified_tokens_dev,
+                                   r.verified_taps_bf16_dev, r.first_verified_pos, r.temperature,
+                                   r.seed, stream);
+            }
+        }
     }
 
     virtual void save_checkpoint_slot(int slot, Stream stream) {

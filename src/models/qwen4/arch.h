@@ -52,8 +52,31 @@ inline constexpr int k_ple_conv_k = 4;
 inline constexpr int k_ple_conv_hist = (k_ple_conv_k - 1) * k_ple_ngram_size;
 
 inline constexpr int k_max_decode_m = 8;
+inline constexpr int k_qwen4_batch_m_budget = 8;
 inline constexpr int k_max_ple_ngram = 4;
 inline constexpr int k_max_ple_heads = 32;
+
+constexpr int bucket_batch_size(int active_b) noexcept {
+    if (active_b <= 1) return 1;
+    if (active_b <= 2) return 2;
+    if (active_b <= 4) return 4;
+    return 8;
+}
+
+constexpr int batch_draft_cap(int b_bucket) noexcept {
+    if (b_bucket <= 1) return k_max_decode_m - 1;
+    const int m_cap = k_qwen4_batch_m_budget / b_bucket;
+    if (m_cap <= 1) return 0;
+    const int k_cap = m_cap - 1;
+    return k_cap < (k_max_decode_m - 1) ? k_cap : (k_max_decode_m - 1);
+}
+
+constexpr int bucket_m_stride(int max_slot_m) noexcept {
+    if (max_slot_m <= 1) return 1;
+    if (max_slot_m <= 2) return 2;
+    if (max_slot_m <= 4) return 4;
+    return k_max_decode_m;
+}
 
 constexpr bool is_full_attn(int layer, int interval = k_full_interval) noexcept {
     return interval > 0 && ((layer + 1) % interval) == 0;

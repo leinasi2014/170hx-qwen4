@@ -5,12 +5,14 @@
 #include "seppia/draft.h"
 #include "test_support.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -256,6 +258,87 @@ void test_checkpoint_detection() {
     SEPPIA_TEST_CHECK(!is_dflash2_checkpoint(tmp.path() / "nonexistent"));
 }
 
+class FallbackBatchDrafter final : public draft::Drafter {
+  public:
+    struct Call {
+        bool is_finish = false;
+        int slot = -1;
+        int pos = -1;
+        std::size_t tok_count = 0;
+        float temp = 0.0f;
+        uint64_t seed = 0;
+    };
+
+    std::vector<Call> calls;
+
+    draft::Kind kind() const noexcept override { return draft::Kind::dflash2; }
+    bool has_taps() const noexcept override { return true; }
+    int max_tokens() const noexcept override { return 7; }
+    uint64_t fingerprint_hash() const noexcept override { return 1u; }
+    draft::Proposal proposal_buffers() const noexcept override { return {}; }
+    bool supports_multi_slot() const noexcept override { return true; }
+    int num_slots() const noexcept override { return 4; }
+    void configure_slots(int, Stream) override {}
+    void reset(Stream) override {}
+    void note_prompt(std::span<const int32_t>, const uint16_t*, int, Stream) override {}
+    draft::Proposal propose(int32_t, int, float, uint64_t, Stream) override { return {}; }
+    draft::Proposal advance(std::span<const int32_t>, const int32_t*, const uint16_t*, int, float,
+                            uint64_t, Stream) override {
+        return {};
+    }
+    void finish_round(std::span<const int32_t>, const int32_t*, const uint16_t*, int,
+                      Stream) override {}
+    void save_checkpoint(Stream) override {}
+    void restore_checkpoint(Stream) override {}
+    std::vector<ConstDeviceSpan> checkpoint_read_spans() const override { return {}; }
+    std::vector<DeviceSpan> checkpoint_write_spans() override { return {}; }
+    std::span<const int32_t> context_tokens() const noexcept override { return {}; }
+    void adopt_checkpoint(std::span<const int32_t>, Stream) override {}
+
+    draft::Proposal advance_slot(int slot, std::span<const int32_t> verified_tokens,
+                                 const int32_t*, const uint16_t*, int first_verified_pos,
+                                 float temperature, uint64_t seed, Stream) override {
+        calls.push_back(Call{false, slot, first_verified_pos, verified_tokens.size(), temperature,
+                             seed});
+        return {};
+    }
+
+    void finish_round_slot(int slot, std::span<const int32_t> accepted_tokens, const int32_t*,
+                           const uint16_t*, int first_accepted_pos, Stream) override {
+        calls.push_back(Call{true, slot, first_accepted_pos, accepted_tokens.size(), 0.0f, 0u});
+    }
+};
+
+void test_batch_advance_default_fallback() {
+    FallbackBatchDrafter d;
+    const std::array<int32_t, 3> t0{10, 11, 12};
+    const std::array<int32_t, 1> t1{20};
+    const std::array<int32_t, 2> t2{30, 31};
+    const std::array<draft::BatchAdvanceReq, 3> reqs{{
+        {0, t0, nullptr, nullptr, 5, 0.7f, 42u, false},
+        {1, t1, nullptr, nullptr, 9, 0.0f, 0u, true},
+        {2, t2, nullptr, nullptr, 13, 0.0f, 0u, true},
+    }};
+    d.advance_batch(reqs, nullptr);
+    SEPPIA_TEST_EQ(d.calls.size(), std::size_t{3});
+    SEPPIA_TEST_CHECK(!d.calls[0].is_finish);
+    SEPPIA_TEST_EQ(d.calls[0].slot, 0);
+    SEPPIA_TEST_EQ(d.calls[0].pos, 5);
+    SEPPIA_TEST_EQ(d.calls[0].tok_count, std::size_t{3});
+    SEPPIA_TEST_NEAR(d.calls[0].temp, 0.7f, 1e-6);
+    SEPPIA_TEST_EQ(d.calls[0].seed, uint64_t{42});
+
+    SEPPIA_TEST_CHECK(d.calls[1].is_finish);
+    SEPPIA_TEST_EQ(d.calls[1].slot, 1);
+    SEPPIA_TEST_EQ(d.calls[1].pos, 9);
+    SEPPIA_TEST_EQ(d.calls[1].tok_count, std::size_t{0});
+
+    SEPPIA_TEST_CHECK(d.calls[2].is_finish);
+    SEPPIA_TEST_EQ(d.calls[2].slot, 2);
+    SEPPIA_TEST_EQ(d.calls[2].pos, 13);
+    SEPPIA_TEST_EQ(d.calls[2].tok_count, std::size_t{1});
+}
+
 #ifdef SEPPIA_HAS_CUDA
 void test_nn_ctx_measure_sizing() {
     const Config cfg = parse_config_json(k_inkling_dflash2_json);
@@ -325,7 +408,23 @@ void test_nn_ctx_measure_sizing() {
     const weights::Dense w_i4{nullptr, nullptr, nullptr, nullptr, 2048, 10240, 128,
                               weights::DenseFormat::int4};
     SEPPIA_TEST_CHECK(dflash2::kernels::supports_int4_gemv(w_i4, 8));
-    SEPPIA_TEST_CHECK(!dflash2::kernels::supports_int4_gemv(w_i4, 9));
+    SEPPIA_TEST_CHECK(dflash2::kernels::supports_int4_gemv(w_i4, 64));
+    SEPPIA_TEST_CHECK(!dflash2::kernels::supports_int4_gemv(w_i4, 65));
+
+    const std::size_t q4_bat_draft_q6k = measure_batched_draft_scratch_bytes(
+        q4_cfg, weights::DenseFormat::int4, 248320, weights::DenseFormat::q6_k,
+        k_max_draft_wave_slots);
+    const std::size_t q4_bat_commit_int4 = measure_batched_commit_scratch_bytes(
+        q4_cfg, weights::DenseFormat::int4, k_max_batch_commit_rows);
+    const std::size_t q4_bat_draft_bf16 = measure_batched_draft_scratch_bytes(
+        q4_cfg, weights::DenseFormat::bf16, 248320, weights::DenseFormat::bf16,
+        k_max_draft_wave_slots);
+    SEPPIA_TEST_CHECK(q4_bat_draft_q6k > (20u << 20) && q4_bat_draft_q6k < (48u << 20));
+    SEPPIA_TEST_CHECK(q4_bat_draft_bf16 >= q4_draft_bf16 && q4_bat_draft_bf16 < (48u << 20));
+    SEPPIA_TEST_CHECK(q4_bat_commit_int4 > (1u << 20) && q4_bat_commit_int4 < (32u << 20));
+    SEPPIA_TEST_EQ(q4_bat_draft_q6k % 256u, std::size_t{0});
+    SEPPIA_TEST_EQ(q4_bat_commit_int4 % 256u, std::size_t{0});
+    SEPPIA_TEST_CHECK(q4_bat_draft_q6k <= q4_commit_int8);
 }
 #endif
 
@@ -336,6 +435,7 @@ int main() {
         test_enum_and_config();
         test_settings_resolution();
         test_checkpoint_detection();
+        test_batch_advance_default_fallback();
 #ifdef SEPPIA_HAS_CUDA
         test_nn_ctx_measure_sizing();
 #endif

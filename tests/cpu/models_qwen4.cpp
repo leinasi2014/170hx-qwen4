@@ -516,11 +516,41 @@ void test_ple_malformed_metadata_rejected() {
     }
 }
 
+void test_batch_stride_and_draft_cap() {
+    static_assert(q4::k_qwen4_batch_m_budget == 8);
+    static_assert(q4::bucket_batch_size(1) == 1);
+    static_assert(q4::bucket_batch_size(2) == 2);
+    static_assert(q4::bucket_batch_size(3) == 4);
+    static_assert(q4::bucket_batch_size(4) == 4);
+    static_assert(q4::bucket_batch_size(5) == 8);
+    static_assert(q4::bucket_batch_size(8) == 8);
+
+    static_assert(q4::batch_draft_cap(1) == 7);
+    static_assert(q4::batch_draft_cap(2) == 3);
+    static_assert(q4::batch_draft_cap(4) == 1);
+    static_assert(q4::batch_draft_cap(8) == 0);
+
+    static_assert(q4::bucket_m_stride(1) == 1);
+    static_assert(q4::bucket_m_stride(2) == 2);
+    static_assert(q4::bucket_m_stride(3) == 4);
+    static_assert(q4::bucket_m_stride(4) == 4);
+    static_assert(q4::bucket_m_stride(5) == 8);
+    static_assert(q4::bucket_m_stride(8) == 8);
+
+    for (int active_b = 2; active_b <= 8; ++active_b) {
+        const int bb = q4::bucket_batch_size(active_b);
+        const int cap = q4::batch_draft_cap(bb);
+        const int ms = q4::bucket_m_stride(cap + 1);
+        SEPPIA_TEST_CHECK(bb * ms <= q4::k_qwen4_batch_m_budget);
+    }
+}
+
 }
 
 int main() {
     test_classify_and_detect();
     test_layer_pattern();
+    test_batch_stride_and_draft_cap();
     test_ple_hash_parity();
     test_ple_host_table_gather_and_pretouch();
     test_ple_malformed_metadata_rejected();

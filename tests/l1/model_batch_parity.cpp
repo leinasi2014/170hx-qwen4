@@ -38,6 +38,7 @@
 #include <fstream>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <numeric>
 #include <optional>
 #include <span>
@@ -1975,6 +1976,10 @@ void test_e2e_greedy_token_and_scheduler_parity(const std::filesystem::path& mod
         const std::span<const BatchReqSpec> sub(specs.data(), static_cast<std::size_t>(b_test));
         const std::vector<GenOut> got = run_concurrent_batch(*eng, sub);
         SEPPIA_TEST_CHECK(perf::state().decode_graph.seen && !perf::state().decode_graph.off);
+        {
+            std::lock_guard<std::mutex> lk(perf::state().notes_mu);
+            SEPPIA_TEST_EQ(perf::state().notes.count("graph_cache_evict"), std::size_t{0});
+        }
         for (int i = 0; i < b_test; ++i) {
             const auto iu = static_cast<std::size_t>(i);
             SEPPIA_TEST_CHECK(got[iu].tokens == ref_b1[iu].tokens);
@@ -2009,8 +2014,289 @@ void test_e2e_greedy_token_and_scheduler_parity(const std::filesystem::path& mod
         }
         sched.close();
         SEPPIA_TEST_CHECK(perf::state().decode_graph.seen && !perf::state().decode_graph.off);
+        {
+            std::lock_guard<std::mutex> lk(perf::state().notes_mu);
+            SEPPIA_TEST_EQ(perf::state().notes.count("graph_cache_evict"), std::size_t{0});
+        }
         std::printf("PASS [e2e Scheduler B=8 graphs=ON] 8/8 concurrent Jobs 100%% token-exact\n");
     }
+}
+
+class ScriptedMultiSlotDrafter final : public draft::Drafter {
+  public:
+    ScriptedMultiSlotDrafter(const std::vector<std::vector<int32_t>>& refs,
+                             const std::vector<int>& prompt_lens)
+        : refs_(refs), prompt_lens_(prompt_lens) {
+        configure_slots(1, nullptr);
+    }
+
+    int advance_batch_calls = 0;
+    int advance_slot_calls = 0;
+    bool saw_skip_draft_true = false;
+    bool saw_skip_draft_false = false;
+
+    draft::Kind kind() const noexcept override { return draft::Kind::dflash2; }
+    bool has_taps() const noexcept override { return true; }
+    std::span<const int> requested_tap_layers() const noexcept override { return tap_layers_; }
+    int max_tokens() const noexcept override { return 7; }
+    uint64_t fingerprint_hash() const noexcept override { return 0xD4F1A542ULL; }
+    draft::Proposal proposal_buffers() const noexcept override { return proposal_buffers_slot(0); }
+
+    bool supports_multi_slot() const noexcept override { return true; }
+    int num_slots() const noexcept override { return static_cast<int>(dev_tokens_.size()); }
+
+    void configure_slots(int slots, Stream) override {
+        dev_tokens_.clear();
+        dev_tokens_.reserve(static_cast<std::size_t>(slots));
+        for (int s = 0; s < slots; ++s) {
+            dev_tokens_.emplace_back(7);
+        }
+        host_tokens_.assign(static_cast<std::size_t>(slots), std::array<int32_t, 7>{});
+        slot_pos_.assign(static_cast<std::size_t>(slots), 0);
+        slot_round_.assign(static_cast<std::size_t>(slots), 0);
+        slot_host_count_.assign(static_cast<std::size_t>(slots), 7);
+    }
+
+    draft::Proposal proposal_buffers_slot(int slot) const override {
+        const auto su = static_cast<std::size_t>(slot);
+        draft::Proposal p{};
+        p.mode = draft::Mode::greedy_only;
+        p.tokens_dev = dev_tokens_[su].get();
+        p.max_tokens = 7;
+        p.host_count = slot_host_count_[su];
+        return p;
+    }
+
+    void reset(Stream stream) override { reset_slot(0, stream); }
+    void reset_slot(int slot, Stream) override {
+        const auto su = static_cast<std::size_t>(slot);
+        slot_pos_[su] = 0;
+        slot_round_[su] = 0;
+        slot_host_count_[su] = 7;
+    }
+
+    void note_prompt(std::span<const int32_t> tokens, const uint16_t* taps, int start_pos,
+                     Stream stream) override {
+        note_prompt_slot(0, tokens, taps, start_pos, stream);
+    }
+
+    void note_prompt_slot(int slot, std::span<const int32_t> tokens, const uint16_t* taps,
+                          int start_pos, Stream) override {
+        if (tokens.empty()) return;
+        SEPPIA_TEST_CHECK(taps != nullptr);
+        const auto su = static_cast<std::size_t>(slot);
+        SEPPIA_TEST_EQ(start_pos, slot_pos_[su]);
+        slot_pos_[su] = start_pos + static_cast<int>(tokens.size());
+    }
+
+    draft::Proposal propose(int32_t anchor, int token_pos, float temp, uint64_t seed,
+                            Stream stream) override {
+        return propose_slot(0, anchor, token_pos, temp, seed, stream);
+    }
+
+    draft::Proposal propose_slot(int slot, int32_t, int token_pos, float, uint64_t,
+                                 Stream stream) override {
+        const auto su = static_cast<std::size_t>(slot);
+        SEPPIA_TEST_EQ(token_pos, slot_pos_[su]);
+        stage_scripted(slot, token_pos, stream);
+        return proposal_buffers_slot(slot);
+    }
+
+    draft::Proposal advance(std::span<const int32_t> verified_tokens,
+                            const int32_t* verified_tokens_dev, const uint16_t* taps,
+                            int first_verified_pos, float temp, uint64_t seed,
+                            Stream stream) override {
+        return advance_slot(0, verified_tokens, verified_tokens_dev, taps, first_verified_pos, temp,
+                            seed, stream);
+    }
+
+    draft::Proposal advance_slot(int slot, std::span<const int32_t> verified_tokens,
+                                 const int32_t*, const uint16_t* taps, int first_verified_pos,
+                                 float, uint64_t, Stream stream) override {
+        ++advance_slot_calls;
+        SEPPIA_TEST_CHECK(!verified_tokens.empty());
+        SEPPIA_TEST_CHECK(taps != nullptr);
+        const auto su = static_cast<std::size_t>(slot);
+        SEPPIA_TEST_EQ(first_verified_pos - 1, slot_pos_[su]);
+        slot_pos_[su] = (first_verified_pos - 1) + static_cast<int>(verified_tokens.size());
+        stage_scripted(slot, slot_pos_[su], stream);
+        return proposal_buffers_slot(slot);
+    }
+
+    void finish_round(std::span<const int32_t> accepted_tokens, const int32_t* accepted_dev,
+                      const uint16_t* taps, int first_accepted_pos, Stream stream) override {
+        finish_round_slot(0, accepted_tokens, accepted_dev, taps, first_accepted_pos, stream);
+    }
+
+    void finish_round_slot(int slot, std::span<const int32_t> accepted_tokens, const int32_t*,
+                           const uint16_t* taps, int first_accepted_pos, Stream) override {
+        SEPPIA_TEST_CHECK(taps != nullptr);
+        const auto su = static_cast<std::size_t>(slot);
+        SEPPIA_TEST_EQ(first_accepted_pos - 1, slot_pos_[su]);
+        slot_pos_[su] = (first_accepted_pos - 1) + static_cast<int>(accepted_tokens.size()) + 1;
+    }
+
+    void advance_batch(std::span<const draft::BatchAdvanceReq> reqs, Stream stream) override {
+        ++advance_batch_calls;
+        for (const draft::BatchAdvanceReq& r : reqs) {
+            SEPPIA_TEST_CHECK(!r.verified_tokens.empty());
+            SEPPIA_TEST_CHECK(r.verified_taps_bf16_dev != nullptr);
+            const auto su = static_cast<std::size_t>(r.slot);
+            SEPPIA_TEST_EQ(r.first_verified_pos - 1, slot_pos_[su]);
+            slot_pos_[su] = (r.first_verified_pos - 1) + static_cast<int>(r.verified_tokens.size());
+            if (r.skip_draft) {
+                saw_skip_draft_true = true;
+            } else {
+                saw_skip_draft_false = true;
+                stage_scripted(r.slot, slot_pos_[su], stream);
+            }
+        }
+    }
+
+    void save_checkpoint(Stream) override {}
+    void restore_checkpoint(Stream) override {}
+    std::vector<ConstDeviceSpan> checkpoint_read_spans() const override { return {}; }
+    std::vector<DeviceSpan> checkpoint_write_spans() override { return {}; }
+    std::span<const int32_t> context_tokens() const noexcept override { return {}; }
+    void adopt_checkpoint(std::span<const int32_t>, Stream) override {}
+
+  private:
+    void stage_scripted(int slot, int cur_pos, Stream stream) {
+        const auto su = static_cast<std::size_t>(slot);
+        const std::vector<int32_t>& ref = refs_[su];
+        const int gen_idx = cur_pos - prompt_lens_[su] + 1;
+        const int match_n = (slot_round_[su]++ + slot) % 4;
+        for (int k = 0; k < 7; ++k) {
+            const int idx = gen_idx + k;
+            const int32_t base_tok =
+                (idx >= 0 && static_cast<std::size_t>(idx) < ref.size())
+                    ? ref[static_cast<std::size_t>(idx)]
+                    : static_cast<int32_t>(300 + k);
+            if (k < match_n) {
+                host_tokens_[su][static_cast<std::size_t>(k)] = base_tok;
+            } else {
+                host_tokens_[su][static_cast<std::size_t>(k)] =
+                    static_cast<int32_t>(256 + ((base_tok + 13 + k) % (k_vocab - 1024)));
+            }
+        }
+        slot_host_count_[su] = 7;
+        CUDA_CHECK(cudaMemcpyAsync(dev_tokens_[su].get(), host_tokens_[su].data(),
+                                   7u * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+    }
+
+    static constexpr std::array<int, 4> tap_layers_ = {1, 3, 5, 7};
+    const std::vector<std::vector<int32_t>>& refs_;
+    const std::vector<int>& prompt_lens_;
+    std::vector<DeviceArray<int32_t>> dev_tokens_;
+    std::vector<std::array<int32_t, 7>> host_tokens_;
+    std::vector<int> slot_pos_;
+    std::vector<int> slot_round_;
+    std::vector<int> slot_host_count_;
+};
+
+void test_e2e_spec_batch_dynamic_m_stride_and_skip_draft(const std::filesystem::path& model_path) {
+    const std::array<int, 8> lens = {48, 64, 80, 96, 112, 128, 144, 160};
+    const std::array<int, 8> gens = {6, 6, 8, 8, 14, 14, 22, 34};
+    std::vector<std::vector<int32_t>> prompts(8);
+    std::vector<int> prompt_lens(8);
+    std::vector<std::vector<int32_t>> refs(8);
+    const Sampling greedy = greedy_sampling();
+
+    for (std::size_t i = 0; i < 8; ++i) {
+        prompts[i] = make_synth_ids(1000 + i * 37, lens[i]);
+        prompt_lens[i] = lens[i];
+        auto single_eng = open_engine(make_batch_options(model_path, 1));
+        refs[i] = run_generate(*single_eng, prompts[i], gens[i], greedy).tokens;
+        SEPPIA_TEST_EQ(refs[i].size(), static_cast<std::size_t>(gens[i]));
+    }
+
+    ScriptedMultiSlotDrafter drafter(refs, prompt_lens);
+    Options rt_opt = make_batch_options(model_path, 8);
+    const gpu::Facts facts = gpu::read(0);
+    const ResolvedOptions resolved = resolve_options(rt_opt, facts);
+    register_builtin_models();
+    models::RuntimeConfig rcfg = make_runtime_config(resolved, facts, true, true);
+    auto rt = models::open_model(rcfg, edit::Plan{});
+
+    drafter.configure_slots(8, rt->stream());
+    rt->bind_drafter(&drafter);
+    rt->finalize_ctx_and_graphs(2048);
+
+    perf::state().reset();
+
+    std::vector<std::vector<int32_t>> outs(8);
+    std::array<bool, 8> done{};
+    for (int s = 0; s < 8; ++s) {
+        const auto su = static_cast<std::size_t>(s);
+        rt->begin_slot_prefill(s, models::PrefillRequest{prompts[su], {}, 0, true, {}}, &drafter);
+        while (!rt->advance_slot_prefill(s, 256).done) {}
+        const models::SlotStepResult sr =
+            rt->begin_slot_decode(s, gens[su], greedy, prompts[su], {}, &drafter);
+        outs[su].insert(outs[su].end(), sr.emitted().begin(), sr.emitted().end());
+        done[su] = sr.finished;
+    }
+
+    bool saw_b_gt4_skip = false;
+    bool saw_b4_cap1 = false;
+    bool saw_b2_cap3 = false;
+    bool saw_b1_full = false;
+    int total_accepted = 0;
+
+    int guard = 0;
+    for (;;) {
+        std::vector<int> active;
+        for (int s = 0; s < 8; ++s) {
+            if (!done[static_cast<std::size_t>(s)]) active.push_back(s);
+        }
+        if (active.empty()) break;
+        SEPPIA_TEST_CHECK(++guard < 256);
+
+        const int act_n = static_cast<int>(active.size());
+        std::vector<models::SlotStepResult> res(active.size());
+        rt->step_decode_batch(active, res);
+
+        for (std::size_t i = 0; i < active.size(); ++i) {
+            const int s = active[i];
+            const auto su = static_cast<std::size_t>(s);
+            const models::SlotStepResult& r = res[i];
+            if (act_n >= 5) {
+                SEPPIA_TEST_EQ(r.draft_proposed, 0);
+                saw_b_gt4_skip = true;
+            } else if (act_n >= 3) {
+                SEPPIA_TEST_CHECK(r.draft_proposed <= 1);
+                if (r.draft_proposed == 1) saw_b4_cap1 = true;
+            } else if (act_n == 2) {
+                SEPPIA_TEST_CHECK(r.draft_proposed <= 3);
+                if (r.draft_proposed == 3) saw_b2_cap3 = true;
+            } else {
+                SEPPIA_TEST_CHECK(r.draft_proposed <= 7);
+                if (r.draft_proposed > 3) saw_b1_full = true;
+            }
+            total_accepted += r.draft_accepted;
+            outs[su].insert(outs[su].end(), r.emitted().begin(), r.emitted().end());
+            if (r.finished) done[su] = true;
+        }
+    }
+
+    for (std::size_t i = 0; i < 8; ++i) {
+        SEPPIA_TEST_CHECK(outs[i] == refs[i]);
+    }
+    rt->bind_drafter(nullptr);
+    SEPPIA_TEST_CHECK(saw_b_gt4_skip && saw_b4_cap1 && saw_b2_cap3 && saw_b1_full);
+    SEPPIA_TEST_CHECK(total_accepted > 0);
+    SEPPIA_TEST_CHECK(drafter.advance_batch_calls > 0 && drafter.advance_slot_calls > 0);
+    SEPPIA_TEST_CHECK(drafter.saw_skip_draft_true && drafter.saw_skip_draft_false);
+    SEPPIA_TEST_CHECK(perf::state().decode_graph.seen && !perf::state().decode_graph.off);
+    SEPPIA_TEST_CHECK(perf::state().spec_graph.seen && !perf::state().spec_graph.off);
+    {
+        std::lock_guard<std::mutex> lk(perf::state().notes_mu);
+        SEPPIA_TEST_EQ(perf::state().notes.count("graph_cache_evict"), std::size_t{0});
+    }
+    std::printf(
+        "PASS [e2e spec batch B=8->4->2->1 dynamic m_stride + skip_draft] 8/8 exact, "
+        "accepted=%d, advance_batch=%d, graph_cache_evict=0\n",
+        total_accepted, drafter.advance_batch_calls);
 }
 
 void test_e2e_ple_3gram_boundary_isolation(const std::filesystem::path& dir) {
@@ -2180,26 +2466,31 @@ void test_e2e_cooperative_shared_prefix_fork_waves(const std::filesystem::path& 
     std::array<std::vector<int32_t>, 4> ref_w1{};
     std::array<std::vector<int32_t>, 4> ref_w2{};
 
+    auto make_fork_opt = [&](int max_batch) {
+        Options o = make_batch_options(model_path, max_batch, 256, 2048);
+        o.overrides.kv = kv::Format::seal4;
+        return o;
+    };
     for (std::size_t i = 0; i < 4; ++i) {
         const std::vector<int32_t> s1 =
-            make_synth_ids(9510 + static_cast<uint64_t>(i) * 19, w1_suf_lens[i]);
+            make_synth_ids(1110 + static_cast<uint64_t>(i) * 37, w1_suf_lens[i]);
         w1_specs[i].prompt = shared_p;
         w1_specs[i].prompt.insert(w1_specs[i].prompt.end(), s1.begin(), s1.end());
         w1_specs[i].max_new_tokens = 16;
 
         const std::vector<int32_t> s2 =
-            make_synth_ids(9610 + static_cast<uint64_t>(i) * 23, w2_suf_lens[i]);
+            make_synth_ids(1310 + static_cast<uint64_t>(i) * 41, w2_suf_lens[i]);
         w2_specs[i].prompt = shared_p;
         w2_specs[i].prompt.insert(w2_specs[i].prompt.end(), s2.begin(), s2.end());
         w2_specs[i].max_new_tokens = 16;
 
         {
-            auto e = open_engine(make_batch_options(model_path, 1, 256, 2048));
+            auto e = open_engine(make_fork_opt(1));
             ref_w1[i] = run_generate(*e, w1_specs[i].prompt, w1_specs[i].max_new_tokens, greedy)
                             .tokens;
         }
         {
-            auto e = open_engine(make_batch_options(model_path, 1, 256, 2048));
+            auto e = open_engine(make_fork_opt(1));
             ref_w2[i] = run_generate(*e, w2_specs[i].prompt, w2_specs[i].max_new_tokens, greedy)
                             .tokens;
         }
@@ -2207,11 +2498,11 @@ void test_e2e_cooperative_shared_prefix_fork_waves(const std::filesystem::path& 
 
     std::vector<int32_t> ref_exact;
     {
-        auto e = open_engine(make_batch_options(model_path, 1, 256, 2048));
+        auto e = open_engine(make_fork_opt(1));
         ref_exact = run_generate(*e, shared_p, 16, greedy).tokens;
     }
 
-    auto eng = open_engine(make_batch_options(model_path, 4, 256, 2048));
+    auto eng = open_engine(make_fork_opt(4));
 
     perf::state().reset();
     const std::vector<GenOut> got_w1 = run_concurrent_batch(*eng, w1_specs);
@@ -2494,6 +2785,7 @@ int main() {
             synth::write_synthetic_qwen4_ple_gguf(synth_dir.path());
 
         synth::test_e2e_greedy_token_and_scheduler_parity(model_path);
+        synth::test_e2e_spec_batch_dynamic_m_stride_and_skip_draft(model_path);
         synth::test_e2e_intra_gpu_checkpoint_fork(model_path);
         synth::test_e2e_cooperative_shared_prefix_fork_waves(model_path);
         synth::test_e2e_srpf_chunked_prefill_interleaving(model_path);

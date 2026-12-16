@@ -195,7 +195,7 @@ Qwen4Runtime::Qwen4Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
         }
         const cuda::ScopedDevice guard(st.spec.device);
         st.stream = cuda::OwnedStream::create(true);
-        st.graphs = std::make_unique<model::GraphCache<GraphKey, std::monostate, 160>>();
+        st.graphs = std::make_unique<model::GraphCache<GraphKey, std::monostate, 320>>();
         streams.push_back(st.stream.get());
     }
 
@@ -512,10 +512,11 @@ std::size_t Qwen4Runtime::multi_slot_overhead_bytes(int slots) const noexcept {
                     if (spec_enabled) run_m(k_max_decode_m, 0, true, sparse);
                     for (const int b : {1, 2, 4, 8}) {
                         if (b > bucket_cap) break;
-                        run_m(b, b, false, sparse);
-                        if (spec_enabled) run_m(b, b, true, sparse);
-                        run_m(b * k_max_decode_m, b, false, sparse);
-                        if (spec_enabled) run_m(b * k_max_decode_m, b, true, sparse);
+                        for (const int ms : {1, 2, 4, 8}) {
+                            if (ms > k_max_decode_m) break;
+                            run_m(b * ms, b, false, sparse);
+                            if (spec_enabled) run_m(b * ms, b, true, sparse);
+                        }
                     }
                 }
             }
@@ -1671,13 +1672,12 @@ void Qwen4Runtime::allocate_stage_scratch(StageState& st) {
             }
             for (const int b : {1, 2, 4, 8}) {
                 if (b > b_bucket_max) break;
-                measure_case(b, b, false, sparse_qsa);
-                if (spec_enabled) {
-                    measure_case(b, b, true, sparse_qsa);
-                }
-                measure_case(b * k_max_decode_m, b, false, sparse_qsa);
-                if (spec_enabled) {
-                    measure_case(b * k_max_decode_m, b, true, sparse_qsa);
+                for (const int ms : {1, 2, 4, 8}) {
+                    if (ms > k_max_decode_m) break;
+                    measure_case(b * ms, b, false, sparse_qsa);
+                    if (spec_enabled) {
+                        measure_case(b * ms, b, true, sparse_qsa);
+                    }
                 }
             }
         }

@@ -1463,6 +1463,9 @@ void Qwen4Runtime::step_decode_batch(std::span<const int> active_slots,
     const cuda::ScopedDevice head_guard(head.spec.device);
     const Stream hs = head.stream.get();
 
+    const int b_bucket = bucket_batch_size(active_B);
+    const int draft_cap = batch_draft_cap(b_bucket);
+
     std::array<int, kernels_q4::k_max_batch> max_k_arr{};
     std::array<int, kernels_q4::k_max_batch> k_draft_arr{};
     std::array<bool, kernels_q4::k_max_batch> wait_count_d2h{};
@@ -1472,13 +1475,13 @@ void Qwen4Runtime::step_decode_batch(std::span<const int> active_slots,
         const auto bu = static_cast<std::size_t>(b);
         const SlotState& sl = state_->slots[static_cast<std::size_t>(run_slots[bu])];
         const SlotDecodeState& dec = sl.decode;
-        if (!dec.use_spec || !dec.has_pending_proposal) continue;
+        if (!dec.use_spec || !dec.has_pending_proposal || draft_cap <= 0) continue;
 
         const draft::Proposal& prop = dec.pending_prop;
         const int rem_ctx = state_->max_ctx - sl.cur_pos;
         const int rem_gen = dec.max_new_tokens - dec.generated;
-        const int max_k =
-            std::max(0, std::min({prop.max_tokens, k_max_decode_m - 1, rem_ctx - 1, rem_gen - 1}));
+        const int max_k = std::max(
+            0, std::min({prop.max_tokens, draft_cap, k_max_decode_m - 1, rem_ctx - 1, rem_gen - 1}));
         max_k_arr[bu] = max_k;
         if (max_k <= 0 || prop.tokens_dev == nullptr) continue;
 
@@ -1525,6 +1528,7 @@ void Qwen4Runtime::step_decode_batch(std::span<const int> active_slots,
     std::array<int, kernels_q4::k_max_batch> round_pos_arr{};
     std::array<int, kernels_q4::k_max_batch> rope_pos_arr{};
     bool any_k_draft = false;
+    int max_slot_m = 1;
     int max_end_pos = 0;
 
     for (int b = 0; b < active_B; ++b) {
@@ -1533,6 +1537,7 @@ void Qwen4Runtime::step_decode_batch(std::span<const int> active_slots,
         const SlotDecodeState& dec = sl.decode;
         const int kd = k_draft_arr[bu];
         if (kd > 0) any_k_draft = true;
+        max_slot_m = std::max(max_slot_m, kd + 1);
         round_pos_arr[bu] = sl.cur_pos;
         rope_pos_arr[bu] =
             static_cast<int>(static_cast<int64_t>(sl.cur_pos) + sl.rope_pos_delta);
@@ -1546,10 +1551,8 @@ void Qwen4Runtime::step_decode_batch(std::span<const int> active_slots,
 
     const bool use_single_slot0 = (active_B == 1 && run_slots[0] == 0);
     const bool spec_batch = any_k_draft;
-    const int b_bucket =
-        active_B == 1 ? 1 : (active_B <= 2 ? 2 : (active_B <= 4 ? 4 : 8));
     const int m_stride =
-        active_B == 1 ? (k_draft_arr[0] + 1) : (spec_batch ? k_max_decode_m : 1);
+        active_B == 1 ? (k_draft_arr[0] + 1) : bucket_m_stride(max_slot_m);
 
     bool step_dec_graph_on = graphs_enabled_;
     bool step_spec_graph_on = graphs_enabled_;
@@ -1899,9 +1902,26 @@ void Qwen4Runtime::step_decode_batch(std::span<const int> active_slots,
     const int hc_count = model_.hc_count > 0 ? model_.hc_count : k_hc_count;
     const int hc_dim = hc_count * model_.hidden;
 
+    int next_active_B = 0;
+    for (int b = 0; b < active_B; ++b) {
+        if (!terminal_arr[static_cast<std::size_t>(b)]) ++next_active_B;
+    }
+    const bool next_skip_draft = (batch_draft_cap(bucket_batch_size(next_active_B)) == 0);
+
+    struct PendingDrafterCall {
+        draft::Drafter* drafter = nullptr;
+        draft::BatchAdvanceReq req{};
+        bool terminal = false;
+    };
+    std::array<PendingDrafterCall, kernels_q4::k_max_batch> pending_calls{};
+    int pending_count = 0;
+    bool any_terminal_spec = false;
+    bool touched_slot0 = false;
+
     for (int b = 0; b < active_B; ++b) {
         const auto bu = static_cast<std::size_t>(b);
         const int slot = run_slots[bu];
+        if (slot == 0) touched_slot0 = true;
         SlotState& sl = state_->slots[static_cast<std::size_t>(slot)];
         SlotDecodeState& dec = sl.decode;
         const int keep_acc = keep_acc_arr[bu];
@@ -1948,16 +1968,29 @@ void Qwen4Runtime::step_decode_batch(std::span<const int> active_slots,
 
         if (terminal_arr[bu]) {
             if (dec.use_spec && dec.drafter != nullptr) {
-                const cuda::ScopedDevice guard(head.spec.device);
-                dec.drafter->finish_round_slot(
-                    slot,
-                    std::span<const int32_t>(committed[bu].data(),
-                                             static_cast<std::size_t>(keep_acc)),
-                    nullptr, lane_taps, round_pos_arr[bu] + 1, hs);
-                for (const StageState& st : state_->stages) {
-                    if (st.stage_idx == state_->head_stage_idx) continue;
-                    const cuda::ScopedDevice st_guard(st.spec.device);
-                    cuda::sync_download(st.stream.get());
+                if (active_B == 1) {
+                    const cuda::ScopedDevice guard(head.spec.device);
+                    dec.drafter->finish_round_slot(
+                        slot,
+                        std::span<const int32_t>(committed[bu].data(),
+                                                 static_cast<std::size_t>(keep_acc)),
+                        nullptr, lane_taps, round_pos_arr[bu] + 1, hs);
+                    for (const StageState& st : state_->stages) {
+                        if (st.stage_idx == state_->head_stage_idx) continue;
+                        const cuda::ScopedDevice st_guard(st.spec.device);
+                        cuda::sync_download(st.stream.get());
+                    }
+                } else {
+                    draft::BatchAdvanceReq req{};
+                    req.slot = slot;
+                    req.verified_tokens = std::span<const int32_t>(
+                        committed[bu].data(), static_cast<std::size_t>(emit_n));
+                    req.verified_taps_bf16_dev = lane_taps;
+                    req.first_verified_pos = round_pos_arr[bu] + 1;
+                    req.skip_draft = true;
+                    pending_calls[static_cast<std::size_t>(pending_count++)] =
+                        PendingDrafterCall{dec.drafter, req, true};
+                    any_terminal_spec = true;
                 }
             }
             dec.active = false;
@@ -1969,23 +2002,78 @@ void Qwen4Runtime::step_decode_batch(std::span<const int> active_slots,
         } else {
             dec.pending_anchor = next_tok_arr[bu];
             if (dec.use_spec && dec.drafter != nullptr) {
-                const cuda::ScopedDevice guard(head.spec.device);
-                const uint64_t draft_seed =
-                    dec.rng.seed + static_cast<uint64_t>(dec.pending_draft_count++);
-                dec.pending_prop = dec.drafter->advance_slot(
-                    slot,
-                    std::span<const int32_t>(committed[bu].data(),
-                                             static_cast<std::size_t>(emit_n)),
-                    nullptr, lane_taps, round_pos_arr[bu] + 1, dec.samp.temperature, draft_seed,
-                    hs);
-                dec.has_pending_proposal = true;
+                if (active_B == 1) {
+                    const cuda::ScopedDevice guard(head.spec.device);
+                    const uint64_t draft_seed =
+                        dec.rng.seed + static_cast<uint64_t>(dec.pending_draft_count++);
+                    dec.pending_prop = dec.drafter->advance_slot(
+                        slot,
+                        std::span<const int32_t>(committed[bu].data(),
+                                                 static_cast<std::size_t>(emit_n)),
+                        nullptr, lane_taps, round_pos_arr[bu] + 1, dec.samp.temperature, draft_seed,
+                        hs);
+                    dec.has_pending_proposal = true;
+                } else {
+                    const uint64_t draft_seed =
+                        next_skip_draft
+                            ? 0u
+                            : (dec.rng.seed + static_cast<uint64_t>(dec.pending_draft_count++));
+                    draft::BatchAdvanceReq req{};
+                    req.slot = slot;
+                    req.verified_tokens = std::span<const int32_t>(
+                        committed[bu].data(), static_cast<std::size_t>(emit_n));
+                    req.verified_taps_bf16_dev = lane_taps;
+                    req.first_verified_pos = round_pos_arr[bu] + 1;
+                    req.temperature = dec.samp.temperature;
+                    req.seed = draft_seed;
+                    req.skip_draft = next_skip_draft;
+                    pending_calls[static_cast<std::size_t>(pending_count++)] =
+                        PendingDrafterCall{dec.drafter, req, false};
+                    dec.has_pending_proposal = !next_skip_draft;
+                }
             }
             out_res.finished = false;
         }
+    }
 
-        if (slot == 0) {
-            sync_slot0_to_legacy();
+    if (pending_count > 0) {
+        const cuda::ScopedDevice guard(head.spec.device);
+        std::array<bool, kernels_q4::k_max_batch> dispatched{};
+        std::array<draft::BatchAdvanceReq, kernels_q4::k_max_batch> group_reqs{};
+        for (int i = 0; i < pending_count; ++i) {
+            const auto iu = static_cast<std::size_t>(i);
+            if (dispatched[iu]) continue;
+            draft::Drafter* const dptr = pending_calls[iu].drafter;
+            int gcount = 0;
+            for (int j = i; j < pending_count; ++j) {
+                const auto ju = static_cast<std::size_t>(j);
+                if (pending_calls[ju].drafter == dptr) {
+                    dispatched[ju] = true;
+                    group_reqs[static_cast<std::size_t>(gcount++)] = pending_calls[ju].req;
+                }
+            }
+            dptr->advance_batch(std::span<const draft::BatchAdvanceReq>(
+                                    group_reqs.data(), static_cast<std::size_t>(gcount)),
+                                hs);
         }
+        for (int i = 0; i < pending_count; ++i) {
+            const PendingDrafterCall& pc = pending_calls[static_cast<std::size_t>(i)];
+            if (!pc.terminal && !pc.req.skip_draft) {
+                state_->slots[static_cast<std::size_t>(pc.req.slot)].decode.pending_prop =
+                    pc.drafter->proposal_buffers_slot(pc.req.slot);
+            }
+        }
+        if (any_terminal_spec) {
+            for (const StageState& st : state_->stages) {
+                if (st.stage_idx == state_->head_stage_idx) continue;
+                const cuda::ScopedDevice st_guard(st.spec.device);
+                cuda::sync_download(st.stream.get());
+            }
+        }
+    }
+
+    if (touched_slot0) {
+        sync_slot0_to_legacy();
     }
 }
 
