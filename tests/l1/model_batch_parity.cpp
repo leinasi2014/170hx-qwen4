@@ -1679,8 +1679,8 @@ class GgufWriter {
                         const bool hit_embed = (t.pattern == Pattern::embed) &&
                                                (emb_cls * 8 >= col0) && (emb_cls * 8 < col0 + 32);
                         float d = (t.amplitude / 127.0f) * (0.6f + 0.8f * scale_u);
-                        if (hit_head) d = 0.50f / 127.0f;
-                        if (hit_embed) d = 0.70f / 127.0f;
+                        if (hit_head) d = 0.20f / 127.0f;
+                        if (hit_embed) d = 1.40f / 127.0f;
                         const uint16_t d16 = f32_to_f16(d);
                         std::memcpy(dst, &d16, 2);
                         auto* qs = reinterpret_cast<int8_t*>(dst + 2);

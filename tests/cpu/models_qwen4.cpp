@@ -307,6 +307,10 @@ void test_memory_math_and_profiles() {
     SEPPIA_TEST_EQ(kv_fp8, kv_bf16 / 2);
     SEPPIA_TEST_CHECK(kv_seal2 < kv_fp8);
     SEPPIA_TEST_CHECK(q4::resolve_kv_format(kv::Format::int8) == kv::Format::fp8);
+    SEPPIA_TEST_CHECK(q4::resolve_kv_format(kv::Format::bf16) == kv::Format::bf16);
+    SEPPIA_TEST_CHECK(q4::resolve_kv_format(kv::Format::fp8) == kv::Format::fp8);
+    SEPPIA_TEST_CHECK(q4::resolve_kv_format(kv::Format::seal4) == kv::Format::seal4);
+    SEPPIA_TEST_CHECK(q4::resolve_kv_format(kv::Format::seal42) == kv::Format::seal42);
     SEPPIA_TEST_CHECK(q4::resolve_kv_format(kv::Format::seal2) == kv::Format::seal2);
 
     const std::size_t qsa_b = q4::qsa_index_bytes(65536, cfg);
@@ -321,10 +325,69 @@ void test_memory_math_and_profiles() {
     f3090.has_fp8 = false;
     const gpu::Profile p3090 = gpu::pick(f3090, gpu::Preset::auto_pick, {}, cfg);
     SEPPIA_TEST_CHECK(p3090.precision.dense == weights::DenseFormat::int8);
+    SEPPIA_TEST_CHECK(p3090.precision.kv == kv::Format::seal4);
+
+    gpu::Facts f4090 = f3090;
+    f4090.cc_minor = 9;
+    f4090.sms = 128;
+    f4090.l2_bytes = std::size_t{72} << 20;
+    f4090.has_fp8 = true;
+    SEPPIA_TEST_CHECK(gpu::pick(f4090, gpu::Preset::auto_pick, {}, cfg).precision.kv ==
+                      kv::Format::seal4);
+
+    gpu::Facts f5090 = f4090;
+    f5090.cc_major = 12;
+    f5090.cc_minor = 0;
+    f5090.sms = 170;
+    f5090.vram_bytes = std::size_t{32} << 30;
+    f5090.l2_bytes = std::size_t{96} << 20;
+    SEPPIA_TEST_CHECK(gpu::pick(f5090, gpu::Preset::auto_pick, {}, cfg).precision.kv ==
+                      kv::Format::seal4);
+
+    gpu::Facts fcmp{};
+    fcmp.cc_major = 8;
+    fcmp.cc_minor = 0;
+    fcmp.sms = 70;
+    fcmp.vram_bytes = std::size_t{64} << 30;
+    fcmp.l2_bytes = std::size_t{40} << 20;
+    fcmp.has_fp8 = false;
+    SEPPIA_TEST_CHECK(gpu::pick(fcmp, gpu::Preset::auto_pick, {}, cfg).precision.kv ==
+                      kv::Format::seal4);
+
+    for (kv::Format explicit_kv : {kv::Format::fp8, kv::Format::bf16, kv::Format::seal42}) {
+        gpu::Overrides ov{};
+        ov.kv = explicit_kv;
+        SEPPIA_TEST_CHECK(gpu::pick(fcmp, gpu::Preset::auto_pick, ov, cfg).precision.kv ==
+                          explicit_kv);
+        SEPPIA_TEST_CHECK(gpu::pick(f4090, gpu::Preset::auto_pick, ov, cfg).precision.kv ==
+                          explicit_kv);
+    }
+
+    SEPPIA_TEST_CHECK(gpu::pick(f3090, gpu::Preset::none, {}, cfg).precision.kv ==
+                      kv::Format::int8);
+    SEPPIA_TEST_CHECK(gpu::pick(f4090, gpu::Preset::none, {}, cfg).precision.kv ==
+                      kv::Format::fp8);
+
+    const ModelConfig ink = ModelConfig::inkling2_mini();
+    SEPPIA_TEST_CHECK(gpu::pick(f3090, gpu::Preset::auto_pick, {}, ink).precision.kv ==
+                      kv::Format::k8v4);
+    SEPPIA_TEST_CHECK(gpu::pick(f4090, gpu::Preset::auto_pick, {}, ink).precision.kv ==
+                      kv::Format::k8v4);
+    SEPPIA_TEST_CHECK(gpu::pick(f5090, gpu::Preset::auto_pick, {}, ink).precision.kv ==
+                      kv::Format::fp8);
+    SEPPIA_TEST_CHECK(gpu::pick(fcmp, gpu::Preset::auto_pick, {}, ink).precision.kv ==
+                      kv::Format::int8);
+
+    const models::RuntimeConfig default_rcfg{};
+    SEPPIA_TEST_CHECK(default_rcfg.preset == gpu::Preset::auto_pick);
+    SEPPIA_TEST_CHECK(!default_rcfg.kv_explicit);
 
     const int fitted_4090 = gpu::fit_ctx(std::size_t{4} << 30, std::size_t{320} << 20,
                                          kv::Format::seal2, 131072, cfg);
     SEPPIA_TEST_EQ(fitted_4090, 131072);
+    const int fitted_seal4_1m = gpu::fit_ctx(std::size_t{8} << 30, std::size_t{512} << 20,
+                                             kv::Format::seal4, 1048576, cfg);
+    SEPPIA_TEST_EQ(fitted_seal4_1m, 1048576);
 }
 
 void test_ple_host_table_gather_and_pretouch() {

@@ -39,6 +39,11 @@ bool matches_large_sm80(const Facts& f) noexcept {
     return f.cc() == 80 && f.vram_bytes >= 60 * k_gib;
 }
 
+bool is_qwen4_model(const ModelConfig& model) noexcept {
+    return model.gdn_k_heads > 0 ||
+           (model.indexer_compress_ratio > 0 && model.indexer_head_dim > 0);
+}
+
 std::optional<Preset> detect_preset(const Facts& f) noexcept {
     if (matches_rtx_3090(f)) return Preset::rtx_3090;
     if (matches_rtx_4090(f)) return Preset::rtx_4090;
@@ -175,6 +180,9 @@ Profile build_preset(const Facts& facts, Preset preset, Support support, const M
 
         case Preset::none:
             break;
+    }
+    if (preset != Preset::none && is_qwen4_model(model)) {
+        p.precision.kv = kv::Format::seal4;
     }
     return p;
 }

@@ -121,8 +121,10 @@ std::size_t per_slot_kv_ring_bytes(const Config& cfg, int max_ctx_tokens,
 std::size_t per_slot_state_bytes(const Config& cfg, int max_ctx_tokens, int num_slots = 1,
                                  bool embed_on_host = false) noexcept;
 
+inline constexpr float k_default_min_confidence = 0.40f;
+
 inline constexpr float resolve_min_confidence(const draft::Settings& settings) noexcept {
-    float v = 0.0f;
+    float v = k_default_min_confidence;
     if (settings.min_confidence_explicit) {
         v = settings.min_confidence;
     } else {

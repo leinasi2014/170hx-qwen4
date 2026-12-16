@@ -207,7 +207,7 @@ void test_enum_and_config() {
 
 void test_settings_resolution() {
     const draft::Settings def{};
-    SEPPIA_TEST_NEAR(resolve_min_confidence(def), 0.0f, 1e-6);
+    SEPPIA_TEST_NEAR(resolve_min_confidence(def), dflash2::k_default_min_confidence, 1e-6);
     SEPPIA_TEST_EQ(def.max_tokens, 7);
 
     draft::Settings exp_default{};

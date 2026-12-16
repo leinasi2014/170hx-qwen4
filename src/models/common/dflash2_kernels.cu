@@ -2274,6 +2274,7 @@ selector_walk_impl(SelectorSmem& sm, const int32_t* __restrict__ cand_ids,
 
     int32_t draft_count = 0;
     bool prefix_open = true;
+    float cum_prob = 1.0f;
 
     if (tid == 0) {
         sm.sm_pred_tok = anchor_dev != nullptr ? *anchor_dev : anchor_scalar;
@@ -2336,16 +2337,15 @@ selector_walk_impl(SelectorSmem& sm, const int32_t* __restrict__ cand_ids,
                 }
                 const float max_prob = (sum_p > 0.0f && sum_p == sum_p) ? (1.0f / sum_p) : 0.0f;
                 if (conf_threshold > 0.0f) {
-                    const bool pass = (max_prob >= conf_threshold);
-                    if (draft_confidences_out != nullptr) {
-                        draft_confidences_out[slot] = pass ? 1.0f : 0.0f;
+                    cum_prob *= max_prob;
+                    const bool pass = prefix_open && (cum_prob >= conf_threshold);
+                    if (pass) {
+                        draft_count = slot + 1;
+                    } else {
+                        prefix_open = false;
                     }
-                    if (prefix_open) {
-                        if (pass) {
-                            draft_count = slot + 1;
-                        } else {
-                            prefix_open = false;
-                        }
+                    if (draft_confidences_out != nullptr) {
+                        draft_confidences_out[slot] = (pass || slot == 0) ? 1.0f : 0.0f;
                     }
                 } else {
                     draft_confidences_out[slot] = max_prob;
@@ -2357,7 +2357,10 @@ selector_walk_impl(SelectorSmem& sm, const int32_t* __restrict__ cand_ids,
         }
     }
 
-    if (tid == 0 && draft_count_out != nullptr) *draft_count_out = draft_count;
+    if (tid == 0) {
+        if (draft_count < 1 && slots > 0) draft_count = 1;
+        if (draft_count_out != nullptr) *draft_count_out = draft_count;
+    }
 }
 
 template <CodebookFmt Fmt>

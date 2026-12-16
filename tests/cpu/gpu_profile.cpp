@@ -178,6 +178,23 @@ int main() {
     }
 
     {
+        const ModelConfig q4 = ModelConfig::qwen4_35b_a3b();
+        const Facts fcmp = make_cmp170hx();
+        SEPPIA_TEST_CHECK(pick(f3090, Preset::auto_pick, {}, q4).precision.kv == kv::Format::seal4);
+        SEPPIA_TEST_CHECK(pick(f4090, Preset::auto_pick, {}, q4).precision.kv == kv::Format::seal4);
+        SEPPIA_TEST_CHECK(pick(f5090, Preset::auto_pick, {}, q4).precision.kv == kv::Format::seal4);
+        SEPPIA_TEST_CHECK(pick(fcmp, Preset::auto_pick, {}, q4).precision.kv == kv::Format::seal4);
+        SEPPIA_TEST_CHECK(pick(f3090, Preset::none, {}, q4).precision.kv == kv::Format::int8);
+        SEPPIA_TEST_CHECK(pick(f4090, Preset::none, {}, q4).precision.kv == kv::Format::fp8);
+
+        for (kv::Format explicit_kv : {kv::Format::fp8, kv::Format::bf16, kv::Format::seal42}) {
+            Overrides ov{};
+            ov.kv = explicit_kv;
+            SEPPIA_TEST_CHECK(pick(fcmp, Preset::auto_pick, ov, q4).precision.kv == explicit_kv);
+        }
+    }
+
+    {
         Facts h100{};
         h100.cc_major = 9;
         h100.cc_minor = 0;

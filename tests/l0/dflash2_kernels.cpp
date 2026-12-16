@@ -517,9 +517,87 @@ void test_selector_walk(GpuContext& ctx) {
                            ctx.stream.get());
     ctx.sync();
     const auto conf_th = out_conf.download();
-    for (int s = 0; s < slots; ++s) {
-        const float want = conf_t0[static_cast<std::size_t>(s)] > 0.35f ? 1.0f : 0.0f;
-        SEPPIA_TEST_EQ(conf_th[static_cast<std::size_t>(s)], want);
+    {
+        float cum = 1.0f;
+        bool open = true;
+        int want_cnt = 0;
+        for (int s = 0; s < slots; ++s) {
+            cum *= conf_t0[static_cast<std::size_t>(s)];
+            const bool pass = open && (cum >= 0.35f);
+            if (pass) {
+                want_cnt = s + 1;
+            } else {
+                open = false;
+            }
+            const float want = (pass || s == 0) ? 1.0f : 0.0f;
+            SEPPIA_TEST_EQ(conf_th[static_cast<std::size_t>(s)], want);
+        }
+        SEPPIA_TEST_EQ(out_cnt.download()[0], std::max(1, want_cnt));
+    }
+
+    {
+        const DeviceArray<uint16_t> h_zero_dev(static_cast<std::size_t>(slots) * rank);
+        const float logit_p75 = std::log(3.0f);
+        std::vector<float> cum_unary(static_cast<std::size_t>(slots) * top_k, -100.0f);
+        for (int s = 0; s < slots; ++s) {
+            cum_unary[static_cast<std::size_t>(s) * top_k + 0] = logit_p75;
+            cum_unary[static_cast<std::size_t>(s) * top_k + 1] = 0.0f;
+        }
+        const DeviceArray<float> cum_unary_dev(cum_unary);
+
+        dflash2::kernels::selector_walk(cand_dev.get(), cum_unary_dev.get(),
+                               reinterpret_cast<const __nv_bfloat16*>(h_zero_dev.get()), pred_bf16,
+                               succ_bf16, nullptr, anchor, nullptr, 0.0f, nullptr, 0, slots, top_k,
+                               rank, 0.0f, out_toks.get(), out_cnt.get(), out_conf.get(), 0.5f,
+                               ctx.stream.get());
+        ctx.sync();
+        SEPPIA_TEST_EQ(out_cnt.download()[0], 2);
+        const auto cum_c0 = out_conf.download();
+        for (int s = 0; s < slots; ++s) {
+            SEPPIA_TEST_EQ(cum_c0[static_cast<std::size_t>(s)], s < 2 ? 1.0f : 0.0f);
+        }
+
+        dflash2::kernels::selector_walk(cand_dev.get(), cum_unary_dev.get(),
+                               reinterpret_cast<const __nv_bfloat16*>(h_zero_dev.get()), pred_bf16,
+                               succ_bf16, nullptr, anchor, nullptr, 0.5f, nullptr, 0, slots, top_k,
+                               rank, 0.0f, out_toks.get(), out_cnt.get(), out_conf.get(), 0.5f,
+                               ctx.stream.get());
+        ctx.sync();
+        SEPPIA_TEST_EQ(out_cnt.download()[0], 6);
+        const auto cum_c05 = out_conf.download();
+        for (int s = 0; s < slots; ++s) {
+            SEPPIA_TEST_EQ(cum_c05[static_cast<std::size_t>(s)], s < 6 ? 1.0f : 0.0f);
+        }
+
+        dflash2::kernels::selector_walk(cand_dev.get(), cum_unary_dev.get(),
+                               reinterpret_cast<const __nv_bfloat16*>(h_zero_dev.get()), pred_bf16,
+                               succ_bf16, nullptr, anchor, nullptr, 2.0f, nullptr, 0, slots, top_k,
+                               rank, 0.0f, out_toks.get(), out_cnt.get(), out_conf.get(), 0.5f,
+                               ctx.stream.get());
+        ctx.sync();
+        SEPPIA_TEST_EQ(out_cnt.download()[0], 1);
+        const auto cum_c2 = out_conf.download();
+        for (int s = 0; s < slots; ++s) {
+            SEPPIA_TEST_EQ(cum_c2[static_cast<std::size_t>(s)], s == 0 ? 1.0f : 0.0f);
+        }
+
+        std::vector<float> floor_unary(static_cast<std::size_t>(slots) * top_k, -100.0f);
+        for (int c = 0; c < 4; ++c) floor_unary[static_cast<std::size_t>(c)] = 0.0f;
+        for (int s = 1; s < slots; ++s) {
+            floor_unary[static_cast<std::size_t>(s) * top_k + 0] = 20.0f;
+        }
+        const DeviceArray<float> floor_unary_dev(floor_unary);
+        dflash2::kernels::selector_walk(cand_dev.get(), floor_unary_dev.get(),
+                               reinterpret_cast<const __nv_bfloat16*>(h_zero_dev.get()), pred_bf16,
+                               succ_bf16, nullptr, anchor, nullptr, 0.0f, nullptr, 0, slots, top_k,
+                               rank, 0.0f, out_toks.get(), out_cnt.get(), out_conf.get(), 0.5f,
+                               ctx.stream.get());
+        ctx.sync();
+        SEPPIA_TEST_EQ(out_cnt.download()[0], 1);
+        const auto floor_c = out_conf.download();
+        for (int s = 0; s < slots; ++s) {
+            SEPPIA_TEST_EQ(floor_c[static_cast<std::size_t>(s)], s == 0 ? 1.0f : 0.0f);
+        }
     }
 
     DeviceArray<uint8_t> pred_q(static_cast<std::size_t>(vocab) * rank);

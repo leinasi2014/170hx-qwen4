@@ -942,7 +942,7 @@ class HybridDFlash2 final : public draft::Drafter {
         auto& suffix = suffixes_[static_cast<std::size_t>(slot)];
         const int32_t anchor_arr[1] = {draft::sanitize_token_id(anchor_token)};
         suffix.append(token_pos, anchor_arr);
-        if (auto match = strong_suffix_match(suffix, temperature)) {
+        if (auto match = strong_suffix_match(suffix)) {
             return dflash2_.override_proposal_slot(
                 slot,
                 std::span<const int32_t>(match->tokens, static_cast<std::size_t>(match->count)),
@@ -960,7 +960,7 @@ class HybridDFlash2 final : public draft::Drafter {
                      "draft::hybrid_dflash2::advance: verified_tokens is empty");
         auto& suffix = suffixes_[static_cast<std::size_t>(slot)];
         suffix.append(first_verified_pos, verified_tokens);
-        if (auto match = strong_suffix_match(suffix, temperature)) {
+        if (auto match = strong_suffix_match(suffix)) {
             const int commit_rows = static_cast<int>(verified_tokens.size());
             const int commit_start = first_verified_pos - 1;
             dflash2_.commit_taps_only_slot(slot, verified_taps_bf16_dev, commit_rows, commit_start,
@@ -1004,7 +1004,7 @@ class HybridDFlash2 final : public draft::Drafter {
             suffix.append(r.first_verified_pos, r.verified_tokens);
             df_reqs[iu] = r;
             if (!r.skip_draft) {
-                if (auto match = strong_suffix_match(suffix, r.temperature)) {
+                if (auto match = strong_suffix_match(suffix)) {
                     overrides[iu] = *match;
                     df_reqs[iu].skip_draft = true;
                 }
@@ -1079,12 +1079,14 @@ class HybridDFlash2 final : public draft::Drafter {
                      "draft::hybrid_dflash2: slot out of range");
     }
 
-    std::optional<draft::SuffixMatch> strong_suffix_match(const draft::SuffixIndex& suffix,
-                                                          float temperature) const noexcept {
-        if (temperature > 0.0f) return std::nullopt;
+    std::optional<draft::SuffixMatch> strong_suffix_match(
+        const draft::SuffixIndex& suffix) const noexcept {
         const draft::SuffixMatch m = suffix.lookup(dflash2_.max_tokens());
+        if (m.count < 3) return std::nullopt;
         const bool strong = m.from_corpus ? (m.match_len >= 8) : (m.match_len >= 7);
-        if (m.count <= 0 || !strong) return std::nullopt;
+        const bool unique_med =
+            !m.from_corpus && m.match_len >= 4 && m.support > 0 && m.support == m.total_ties;
+        if (!strong && !unique_med) return std::nullopt;
         return m;
     }
 
