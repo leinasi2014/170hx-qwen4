@@ -3741,7 +3741,7 @@ void test_gqa_seal4_batched_parity(const GpuContext& gpu, uint64_t seed) {
     }
 }
 
-void test_qsa_fused_decode_parity_and_adversarial(const GpuContext& gpu, uint64_t seed) {
+void test_qsa_index_select_parity_and_adversarial(const GpuContext& gpu, uint64_t seed) {
     Rng rng(seed);
     constexpr int k_r = k_qsa_r;
 
@@ -3833,7 +3833,7 @@ void test_qsa_fused_decode_parity_and_adversarial(const GpuContext& gpu, uint64_
                 }
             }
         }
-        std::printf("  qsa_fused_parity q_heads=%d top=64,200,512 m=1..8: bit-exact\n", q_heads);
+        std::printf("  qsa_select_parity q_heads=%d top=64,200,512 m=1..8: bit-exact\n", q_heads);
     }
 
     {
@@ -3987,7 +3987,7 @@ void test_qsa_fused_decode_parity_and_adversarial(const GpuContext& gpu, uint64_
                 }
             }
         }
-        std::printf("  qsa_fused_monotonic_adversarial n=128..%d graph+batched: bit-exact\n",
+        std::printf("  qsa_select_monotonic_adversarial n=128..%d graph+batched: bit-exact\n",
                     k_max_n);
     }
 }
@@ -4258,7 +4258,7 @@ int main(int argc, char** argv) {
     test_qsa_select_topk_multi_cta_parity(gpu, 890);
     test_gqa_seal4_extreme_v_scale(gpu, 901);
     test_gqa_seal4_batched_parity(gpu, 920);
-    test_qsa_fused_decode_parity_and_adversarial(gpu, 950);
+    test_qsa_index_select_parity_and_adversarial(gpu, 950);
 
     std::printf("PASS: kernels_gqa_qsa\n");
     return 0;

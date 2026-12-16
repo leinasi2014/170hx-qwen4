@@ -197,9 +197,7 @@ models::RuntimeConfig make_runtime_config(const ResolvedOptions& resolved, const
                           !*resolved.options.overrides.has_vision;
     cfg.model = ModelConfig{};
     cfg.facts = facts;
-    cfg.preset = resolved.options.preset;
     cfg.profile = resolved.profile;
-    cfg.kv_explicit = resolved.options.overrides.kv.has_value();
     cfg.policy = resolved.weight_policy;
     cfg.max_ctx_tokens = resolved.profile.ctx.tokens;
     cfg.cap_ctx_tokens = resolved.profile.ctx.tokens;

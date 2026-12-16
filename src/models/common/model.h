@@ -80,8 +80,6 @@ struct RuntimeConfig {
     bool enable_spec = false;
     int max_batch = 1;
     int prefill_slice_tokens = 4096;
-    gpu::Preset preset = gpu::Preset::auto_pick;
-    bool kv_explicit = false;
 };
 
 struct PrefillRequest {

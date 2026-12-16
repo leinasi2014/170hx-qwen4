@@ -164,9 +164,7 @@ Qwen4Runtime::Qwen4Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
       edit_plan_(std::move(edit_plan)),
       state_(std::make_unique<State>()),
       graphs_enabled_(cfg.use_cuda_graphs) {
-    state_->kv_fmt = (cfg_.kv_explicit || cfg_.preset == gpu::Preset::none)
-                         ? resolve_kv_format(cfg_.profile.precision.kv)
-                         : kv::Format::seal4;
+    state_->kv_fmt = resolve_kv_format(cfg_.profile.precision.kv);
     state_->num_full = num_full_layers(model_);
     state_->num_gdn = num_gdn_layers(model_);
     verify_widths_ = {1, 2, 3, 4, 5, 6, 7, 8};

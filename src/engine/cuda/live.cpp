@@ -209,8 +209,7 @@ class LiveEngine final : public Engine {
             runtime_->supports_continuous_batch() ? std::max(1, resolved.options.max_batch) : 1;
         const std::size_t extra_drafter_bytes =
             (fit_slots > 1 && drafter_ != nullptr)
-                ? static_cast<std::size_t>(fit_slots - 1) *
-                      drafter_->extra_slot_vram_bytes(fit_profile.ctx.tokens)
+                ? drafter_->extra_slots_vram_bytes(fit_slots, fit_profile.ctx.tokens)
                 : 0;
         const std::size_t multi_slot_overhead =
             fit_slots > 1 ? (runtime_->multi_slot_overhead_bytes(fit_slots) + extra_drafter_bytes)
@@ -295,7 +294,10 @@ class LiveEngine final : public Engine {
         st.prefill_chunk_tokens = resolved.profile.prefill_chunk_tokens;
         st.drafter = drafter_ ? drafter_->kind() : draft::Kind::none;
         if (drafter_) st.drafter_label = std::string(drafter_->display_name());
-        st.drafter_min_confidence = resolved.options.drafter.min_confidence;
+        st.drafter_min_confidence =
+            (drafter_ && drafter_->resolved_min_confidence() >= 0.0f)
+                ? drafter_->resolved_min_confidence()
+                : resolved.options.drafter.min_confidence;
         st.edit_kind = runtime_->edit_plan().kind;
         st.has_vision = runtime_->has_vision();
         st.parking = store_ ? store_->stats() : tier::Stats{};

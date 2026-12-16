@@ -2,9 +2,11 @@
 
 #include "core/host/os.h"
 #include "core/host/parse.h"
+#include "models/common/registry.h"
 
 #include <algorithm>
 #include <cmath>
+#include <filesystem>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -325,7 +327,13 @@ void validate_options(const Options& options) {
 
 ResolvedOptions resolve_options(const Options& options, const gpu::Facts& facts) {
     validate_options(options);
-    const gpu::Profile profile = gpu::pick(facts, options.preset, options.overrides);
+    ModelConfig model_cfg = ModelConfig::inkling2_mini();
+    std::error_code ec;
+    if (!options.model_path.empty() && std::filesystem::exists(options.model_path, ec) && !ec) {
+        const models::DetectedModel det = models::detect_model(options.model_path);
+        if (det.config.hidden > 0) model_cfg = det.config;
+    }
+    const gpu::Profile profile = gpu::pick(facts, options.preset, options.overrides, model_cfg);
     const weights::Policy policy =
         weights::resolve(profile.precision.dense, profile.is_embed_host, options.weight_overrides);
     return ResolvedOptions{options, profile, policy};

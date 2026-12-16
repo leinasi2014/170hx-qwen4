@@ -3672,6 +3672,9 @@ void gqa_decode(const GqaDecode& args, Stream stream) {
             (args.top_blocks <= k_qsa_max_top_blocks &&
              is_seal_m1_compress_ratio(args.compress_ratio))) {
             mode = DecodeMode::seal_m1;
+        } else {
+            perf::state().note("gqa_seal_m1_fallback",
+                               "sparse seal_m1 gate unmet; using scalar decode");
         }
     } else if (args.m >= 2 && args.m <= k_gqa_max_m && args.shape.gqa() <= 8) {
         if (!has_sparse_blocks) {
@@ -3831,6 +3834,9 @@ void gqa_decode_batched(const GqaDecodeBatched& args, Stream stream) {
             (args.top_blocks <= k_qsa_max_top_blocks &&
              is_seal_m1_compress_ratio(args.compress_ratio))) {
             mode = DecodeMode::seal_m1;
+        } else {
+            perf::state().note("gqa_seal_m1_fallback",
+                               "sparse seal_m1 gate unmet; using scalar decode");
         }
     } else if (args.m_stride >= 2 && args.m_stride <= k_gqa_max_m && args.shape.gqa() <= 8) {
         if (!has_sparse_blocks) {

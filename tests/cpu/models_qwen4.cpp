@@ -378,10 +378,6 @@ void test_memory_math_and_profiles() {
     SEPPIA_TEST_CHECK(gpu::pick(fcmp, gpu::Preset::auto_pick, {}, ink).precision.kv ==
                       kv::Format::int8);
 
-    const models::RuntimeConfig default_rcfg{};
-    SEPPIA_TEST_CHECK(default_rcfg.preset == gpu::Preset::auto_pick);
-    SEPPIA_TEST_CHECK(!default_rcfg.kv_explicit);
-
     const int fitted_4090 = gpu::fit_ctx(std::size_t{4} << 30, std::size_t{320} << 20,
                                          kv::Format::seal2, 131072, cfg);
     SEPPIA_TEST_EQ(fitted_4090, 131072);

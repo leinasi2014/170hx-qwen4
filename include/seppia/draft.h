@@ -91,6 +91,7 @@ class Drafter {
     virtual bool has_taps() const noexcept = 0;
     virtual std::span<const int> requested_tap_layers() const noexcept { return {}; }
     virtual int max_tokens() const noexcept = 0;
+    virtual float resolved_min_confidence() const noexcept { return -1.0f; }
     virtual uint64_t fingerprint_hash() const noexcept = 0;
     virtual Proposal proposal_buffers() const noexcept = 0;
 
@@ -133,6 +134,12 @@ class Drafter {
     virtual std::size_t extra_slot_vram_bytes(int max_ctx_tokens) const noexcept {
         (void)max_ctx_tokens;
         return 0;
+    }
+
+    virtual std::size_t extra_slots_vram_bytes(int total_slots,
+                                               int max_ctx_tokens) const noexcept {
+        if (total_slots <= 1) return 0;
+        return static_cast<std::size_t>(total_slots - 1) * extra_slot_vram_bytes(max_ctx_tokens);
     }
 
     virtual Proposal proposal_buffers_slot(int slot) const {

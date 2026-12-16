@@ -397,6 +397,7 @@ class DFlash2 final : public draft::Drafter {
         return cfg_.target_layer_ids;
     }
     int max_tokens() const noexcept override { return max_tokens_; }
+    float resolved_min_confidence() const noexcept override { return min_confidence_; }
     uint64_t fingerprint_hash() const noexcept override { return fingerprint_hash_; }
     draft::Proposal proposal_buffers() const noexcept override;
 
@@ -404,6 +405,8 @@ class DFlash2 final : public draft::Drafter {
     int num_slots() const noexcept override { return static_cast<int>(slots_.size()); }
     void configure_slots(int slots, Stream stream) override;
     std::size_t extra_slot_vram_bytes(int max_ctx_tokens) const noexcept override;
+    std::size_t extra_slots_vram_bytes(int total_slots,
+                                       int max_ctx_tokens) const noexcept override;
     draft::Proposal proposal_buffers_slot(int slot) const override;
 
     void reset(Stream stream) override;
@@ -512,7 +515,7 @@ class DFlash2 final : public draft::Drafter {
     cuda::DeviceBuffer batch_scratch_;
     void* batch_scratch_base_ = nullptr;
     std::size_t batch_scratch_bytes_ = 0;
-    std::size_t extra_batch_scratch_bytes_ = 0;
+    std::size_t batch_scratch_need_bytes_ = 0;
     std::size_t kv_ring_bytes_ = 0;
     std::size_t per_slot_bytes_ = 0;
     bool embed_on_host_ = false;

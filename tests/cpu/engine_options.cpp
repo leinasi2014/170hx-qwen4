@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <fstream>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -466,6 +467,27 @@ void test_decode_plan_monotonic() {
     SEPPIA_TEST_CHECK(!zero.use_spec);
 }
 
+void test_qwen4_resolve_options_seal4_default() {
+    const test::TempDir dir("seppia_qwen4_opt_seal4");
+    {
+        std::ofstream f(dir.path() / "config.json");
+        f << R"({"model_type":"qwen4","hidden_size":2048,"num_hidden_layers":40,"num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,"linear_num_key_heads":16,"linear_num_value_heads":32})";
+    }
+    const gpu::Facts f4090 = make_4090_facts();
+    Options auto_opt{};
+    auto_opt.model_path = dir.path();
+    SEPPIA_TEST_CHECK(resolve_options(auto_opt, f4090).profile.precision.kv == kv::Format::seal4);
+
+    Options explicit_bf16 = auto_opt;
+    explicit_bf16.overrides.kv = kv::Format::bf16;
+    SEPPIA_TEST_CHECK(resolve_options(explicit_bf16, f4090).profile.precision.kv ==
+                      kv::Format::bf16);
+
+    Options preset_none = auto_opt;
+    preset_none.preset = gpu::Preset::none;
+    SEPPIA_TEST_CHECK(resolve_options(preset_none, f4090).profile.precision.kv == kv::Format::fp8);
+}
+
 int main() {
     return seppia::test::run("engine_options", [] {
         test_ctx_and_budget_parsers();
@@ -474,5 +496,6 @@ int main() {
         test_cli_quant_flags();
         test_multi_device_options();
         test_decode_plan_monotonic();
+        test_qwen4_resolve_options_seal4_default();
     });
 }

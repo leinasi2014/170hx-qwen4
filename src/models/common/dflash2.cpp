@@ -7,6 +7,7 @@
 #include "core/host/convert.h"
 #include "core/host/log.h"
 #include "core/host/math.h"
+#include "core/host/perf.h"
 #include "core/host/safetensors.h"
 #include "kernels/blas/blas.h"
 #include "kernels/dense/dense.h"
@@ -249,6 +250,8 @@ void run_lm_head_topk(const Config& cfg, const nn::LmHead& lm_head, int valid_vo
         if (!c.is_measuring()) {
             const void* w_bf16 = hw.data;
             if (need_dequant) {
+                perf::state().note("dequant_fallback",
+                                   "dflash2 lm_head dequantized to bf16 for gemm");
                 seppia::kernels::dense::dequant_rows(hw, w_dq.data, c.stream);
                 w_bf16 = w_dq.data;
             }
@@ -842,6 +845,9 @@ class HybridDFlash2 final : public draft::Drafter {
         return dflash2_.requested_tap_layers();
     }
     int max_tokens() const noexcept override { return dflash2_.max_tokens(); }
+    float resolved_min_confidence() const noexcept override {
+        return dflash2_.resolved_min_confidence();
+    }
     uint64_t fingerprint_hash() const noexcept override {
         uint64_t fp = math::fnv1a64("seppia.draft.hybrid_dflash2.v1");
         fp = math::hash_combine(fp, dflash2_.fingerprint_hash());
@@ -867,6 +873,11 @@ class HybridDFlash2 final : public draft::Drafter {
 
     std::size_t extra_slot_vram_bytes(int max_ctx_tokens) const noexcept override {
         return dflash2_.extra_slot_vram_bytes(max_ctx_tokens);
+    }
+
+    std::size_t extra_slots_vram_bytes(int total_slots,
+                                       int max_ctx_tokens) const noexcept override {
+        return dflash2_.extra_slots_vram_bytes(total_slots, max_ctx_tokens);
     }
 
     draft::Proposal proposal_buffers_slot(int slot) const override {
@@ -1084,9 +1095,7 @@ class HybridDFlash2 final : public draft::Drafter {
         const draft::SuffixMatch m = suffix.lookup(dflash2_.max_tokens());
         if (m.count < 3) return std::nullopt;
         const bool strong = m.from_corpus ? (m.match_len >= 8) : (m.match_len >= 7);
-        const bool unique_med =
-            !m.from_corpus && m.match_len >= 4 && m.support > 0 && m.support == m.total_ties;
-        if (!strong && !unique_med) return std::nullopt;
+        if (!strong) return std::nullopt;
         return m;
     }
 
@@ -1323,8 +1332,7 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
     const std::size_t bat_commit_ws =
         measure_batched_commit_scratch_bytes(cfg_, weight_format_, k_max_batch_commit_rows);
     const std::size_t want_batch_ws = std::max(bat_draft_ws, bat_commit_ws);
-    extra_batch_scratch_bytes_ =
-        (want_batch_ws > scratch_bytes_) ? (want_batch_ws - scratch_bytes_) : 0u;
+    batch_scratch_need_bytes_ = (want_batch_ws > scratch_bytes_) ? want_batch_ws : 0u;
 
     safetensors::Bundle bundle(dir);
     cuda::Uploader uploader;
@@ -1624,8 +1632,16 @@ void DFlash2::configure_slots(int slots, Stream stream) {
 
 std::size_t DFlash2::extra_slot_vram_bytes(int max_ctx_tokens) const noexcept {
     const int ctx = max_ctx_tokens > 0 ? max_ctx_tokens : max_ctx_tokens_;
-    return seppia::dflash2::per_slot_state_bytes(cfg_, ctx, 2, embed_on_host_) +
-           extra_batch_scratch_bytes_;
+    return seppia::dflash2::per_slot_state_bytes(cfg_, ctx, 2, embed_on_host_);
+}
+
+std::size_t DFlash2::extra_slots_vram_bytes(int total_slots,
+                                            int max_ctx_tokens) const noexcept {
+    if (total_slots <= 1) return 0u;
+    const int ctx = max_ctx_tokens > 0 ? max_ctx_tokens : max_ctx_tokens_;
+    const std::size_t per_slot =
+        seppia::dflash2::per_slot_state_bytes(cfg_, ctx, total_slots, embed_on_host_);
+    return static_cast<std::size_t>(total_slots - 1) * per_slot + batch_scratch_need_bytes_;
 }
 
 draft::Proposal DFlash2::proposal_buffers() const noexcept { return make_proposal(slots_[0]); }
@@ -2066,6 +2082,10 @@ void DFlash2::advance_batch(std::span<const draft::BatchAdvanceReq> reqs, Stream
                 (r.first_verified_pos - 1) + static_cast<int>(r.verified_tokens.size());
         }
     } else {
+        if (total_commit > 0) {
+            perf::state().note("dflash2_advance_batch_serial_fallback",
+                               "batched commit gate unmet; committing slots serially");
+        }
         for (int i = 0; i < n_reqs; ++i) {
             const draft::BatchAdvanceReq& r = reqs[static_cast<std::size_t>(i)];
             commit_taps_only_slot(r.slot, r.verified_taps_bf16_dev,
