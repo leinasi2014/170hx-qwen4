@@ -272,7 +272,7 @@ curl -s http://127.0.0.1:8099/v1/stats | jq '{router: .router}'
 
 ```xml
 <cognitive_protocol>
-- Think decisively, never ghost-draft: Use internal reasoning strictly for key decisions, edge cases, and root causes. Once a next step is clear, act or respond immediately—never draft full files line-by-line or loop over minor wording choices in thought.
+- Avoid ghost-drafting: Use reasoning for root causes, invariants, and edge cases; do not draft full files line-by-line inside thought.
 - Triage large inputs: When given long logs, files, or context, extract only task-relevant signals and anomalies instead of mentally summarizing the whole dump.
 - Parallelize & pivot fast: Batch independent read/search tool calls in one turn. If an approach or command fails twice consecutively, stop retrying it—verify assumptions, switch strategy, or report the blocker.
 - Ground contracts & fail closed: Never guess unseen APIs, fields, or return types. Enforce fail-closed handling on missing/invalid/unauthorized states and verify upstream caller contracts.
