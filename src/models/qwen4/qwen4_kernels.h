@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/cuda/allreduce.h"
+#include "kernels/head/head.h"
 #include "seppia/weights.h"
 
 #include <cuda_bf16.h>
@@ -308,6 +309,21 @@ void sharded_gumbel_max(const float* logits_shard, int vocab_loc, int32_t row_of
 void sharded_verify_finalize_next(const ValId* best0, const ValId* peer_bests, int num_ranks,
                                   const ShardedRejectInfo* reject_info_dev, int32_t* out_next_dev,
                                   cudaStream_t stream);
+
+inline constexpr int k_sharded_topk_max = 32;
+
+void sharded_topk_from_logits(const float* logits_shard, int rows, int vocab_loc,
+                              int32_t row_offset, int top_k, ValId* out_topk, cudaStream_t stream);
+
+void sharded_topk_sample_step1(const ValId* local0, const ValId* peers, int num_ranks, int top_k,
+                               float inv_t, float top_p, float log_min_p, uint64_t seed,
+                               uint64_t counter, int32_t* out_token, cudaStream_t stream);
+
+void sharded_topk_verify_decide(const ValId* local0, const ValId* peers, int num_ranks, int m,
+                                int top_k, const int32_t* drafts_dev, const int32_t* count_dev,
+                                int k_draft, int vocab, float inv_t, float top_p, float log_min_p,
+                                uint64_t seed, uint64_t u_counter, uint64_t g_counter,
+                                kernels::head::AcceptResult* out_accept, cudaStream_t stream);
 
 void interleave_logit_shards(const float* shard0, const float* peer_shards, int num_ranks,
                              float* dst, int rows, int vocab_loc, cudaStream_t stream);

@@ -1,6 +1,7 @@
 #include "core/cuda/check.h"
 #include "core/cuda/memory.h"
 #include "core/cuda/peer.h"
+#include "core/cuda/stream.h"
 #include "core/host/convert.h"
 #include "core/host/math.h"
 #include "core/host/perf.h"
@@ -10,6 +11,7 @@
 #include "l1_common.h"
 #include "models/common/model.h"
 #include "models/common/registry.h"
+#include "models/qwen4/qwen4_kernels.h"
 #include "seppia/draft.h"
 #include "seppia/engine.h"
 
@@ -22,6 +24,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <string>
 #include <vector>
@@ -1227,6 +1230,18 @@ void compare_sharded_penalties_and_temp(const char* fmt_tag, const std::filesyst
         SEPPIA_TEST_EQ(a.tokens.size(), std::size_t{20});
         SEPPIA_TEST_CHECK(a.tokens == b.tokens);
         for (int32_t t : a.tokens) SEPPIA_TEST_CHECK(t >= 0 && t < k_vocab);
+        Sampling temp_w2 = temp_plain;
+        temp_w2.temperature = 0.7f;
+        temp_w2.top_k = 20;
+        temp_w2.top_p = 0.80f;
+        temp_w2.min_p = 0.05f;
+        perf::state().reset();
+        const GenOut e = run_generate(*eng_tp, prompt, 20, temp_w2);
+        SEPPIA_TEST_CHECK(perf::state().decode_graph.seen && !perf::state().decode_graph.off);
+        const GenOut f = run_generate(*eng_tp, prompt, 20, temp_w2);
+        SEPPIA_TEST_EQ(e.tokens.size(), std::size_t{20});
+        SEPPIA_TEST_CHECK(e.tokens == f.tokens);
+        for (int32_t t : e.tokens) SEPPIA_TEST_CHECK(t >= 0 && t < k_vocab);
     }
 
     {
@@ -1239,6 +1254,19 @@ void compare_sharded_penalties_and_temp(const char* fmt_tag, const std::filesyst
         SEPPIA_TEST_CHECK(a.tokens == b.tokens);
         for (int32_t t : a.tokens) SEPPIA_TEST_CHECK(t >= 0 && t < k_vocab);
 
+        Sampling temp_w2 = temp_plain;
+        temp_w2.temperature = 0.7f;
+        temp_w2.top_k = 20;
+        temp_w2.top_p = 0.80f;
+        temp_w2.min_p = 0.05f;
+        perf::state().reset();
+        const GenOut w1 = run_generate(*eng_tp, prompt, 20, temp_w2);
+        SEPPIA_TEST_CHECK(perf::state().spec_graph.seen && !perf::state().spec_graph.off);
+        const GenOut w2 = run_generate(*eng_tp, prompt, 20, temp_w2);
+        SEPPIA_TEST_EQ(w1.tokens.size(), std::size_t{20});
+        SEPPIA_TEST_CHECK(w1.tokens == w2.tokens);
+        for (int32_t t : w1.tokens) SEPPIA_TEST_CHECK(t >= 0 && t < k_vocab);
+
         Sampling temp_trunc = temp_plain;
         temp_trunc.top_k = 40;
         temp_trunc.top_p = 0.9f;
@@ -1247,7 +1275,7 @@ void compare_sharded_penalties_and_temp(const char* fmt_tag, const std::filesyst
         SEPPIA_TEST_EQ(c.tokens.size(), std::size_t{16});
         SEPPIA_TEST_CHECK(c.tokens == d.tokens);
     }
-    std::printf("PASS [TP=%d %s] sharded penalties + temp>0 (plain + dflash2 + trunc fallback)\n",
+    std::printf("PASS [TP=%d %s] sharded penalties + temp>0 (plain + dflash2 + topk<=32 + fallback)\n",
                 tp_ranks, fmt_tag);
 }
 
@@ -1273,6 +1301,444 @@ bool all_pairs_p2p(int n_devs) {
     return true;
 }
 
+struct CpuProbEntry {
+    int32_t id = 0;
+    double prob = 0.0;
+};
+
+float cpu_head_uniform(uint64_t seed, uint64_t counter, uint32_t idx) noexcept {
+    const uint64_t k = math::splitmix64(seed ^ (counter * 0xD1B54A32D192ED03ULL));
+    const uint64_t r = math::splitmix64(k ^ ((0xFFFFFFFFULL << 32) | static_cast<uint64_t>(idx)));
+    return static_cast<float>(static_cast<uint32_t>(r >> 40)) * (1.0f / 16777216.0f);
+}
+
+std::vector<CpuProbEntry> cpu_topk_dist(const float* logits, int vocab, int top_k, float temp,
+                                        float top_p, float min_p) {
+    std::vector<std::pair<float, int32_t>> items;
+    items.reserve(static_cast<std::size_t>(vocab));
+    for (int i = 0; i < vocab; ++i) {
+        const float raw = logits[i];
+        const float v = std::isnan(raw) ? -INFINITY : (raw + 0.0f);
+        items.emplace_back(v, static_cast<int32_t>(i));
+    }
+    std::sort(items.begin(), items.end(), [](const auto& a, const auto& b) {
+        if (a.first != b.first) return a.first > b.first;
+        return a.second < b.second;
+    });
+    const int k_use = std::min(top_k, vocab);
+    const float inv_t = 1.0f / temp;
+    std::vector<float> z(static_cast<std::size_t>(k_use));
+    for (int i = 0; i < k_use; ++i) {
+        const float zt = items[static_cast<std::size_t>(i)].first * inv_t;
+        z[static_cast<std::size_t>(i)] = std::isnan(zt) ? -INFINITY : (zt + 0.0f);
+    }
+    const float zmax = z[0];
+    const float log_mp = (min_p > 0.0f) ? std::log(min_p) : -INFINITY;
+    int n_mp = 1;
+    for (int i = 1; i < k_use; ++i) {
+        if (min_p > 0.0f && z[static_cast<std::size_t>(i)] < zmax + log_mp) break;
+        n_mp = i + 1;
+    }
+    std::vector<double> w(static_cast<std::size_t>(n_mp), 0.0);
+    double sum = 0.0;
+    for (int i = 0; i < n_mp; ++i) {
+        if (std::isfinite(zmax)) {
+            w[static_cast<std::size_t>(i)] =
+                std::exp(static_cast<double>(z[static_cast<std::size_t>(i)]) -
+                         static_cast<double>(zmax));
+        } else if (zmax > 0.0f) {
+            w[static_cast<std::size_t>(i)] = (z[static_cast<std::size_t>(i)] == zmax) ? 1.0 : 0.0;
+        }
+        sum += w[static_cast<std::size_t>(i)];
+    }
+    if (!(sum > 0.0) || !std::isfinite(sum)) return {};
+    int kept = n_mp;
+    if (top_p < 1.0f) {
+        double cum = 0.0;
+        float last_z = z[0];
+        kept = 0;
+        for (int i = 0; i < n_mp; ++i) {
+            if (i > 0 && cum > static_cast<double>(top_p) &&
+                z[static_cast<std::size_t>(i)] != last_z) {
+                break;
+            }
+            cum += w[static_cast<std::size_t>(i)] / sum;
+            last_z = z[static_cast<std::size_t>(i)];
+            kept = i + 1;
+        }
+        if (kept < 1) kept = 1;
+    }
+    double kept_sum = 0.0;
+    for (int i = 0; i < kept; ++i) kept_sum += w[static_cast<std::size_t>(i)];
+    std::vector<CpuProbEntry> out;
+    out.reserve(static_cast<std::size_t>(kept));
+    for (int i = 0; i < kept; ++i) {
+        out.push_back(CpuProbEntry{items[static_cast<std::size_t>(i)].second,
+                                   w[static_cast<std::size_t>(i)] / kept_sum});
+    }
+    return out;
+}
+
+void test_sharded_topk_kernels() {
+    namespace kq4 = seppia::models::qwen4::kernels_q4;
+    const cuda::ScopedDevice guard(0);
+    cuda::OwnedStream stream = cuda::OwnedStream::create(true);
+    const cudaStream_t s = stream.get();
+
+    constexpr int k_test_vocab = 4096;
+    constexpr int k_rows = 4;
+    constexpr int k_top = 20;
+    constexpr float k_temp = 0.7f;
+    constexpr float k_inv_t = 1.0f / k_temp;
+    constexpr float k_top_p = 0.80f;
+    constexpr float k_min_p = 0.05f;
+    const float k_log_min_p = std::log(k_min_p);
+
+    for (const int tp : {2, 4}) {
+        const int v_loc = k_test_vocab / tp;
+        const std::size_t topk_elems =
+            static_cast<std::size_t>(k_rows) * static_cast<std::size_t>(k_top);
+        const std::size_t topk_bytes = topk_elems * sizeof(kq4::ValId);
+
+        std::vector<float> full_logits(static_cast<std::size_t>(k_rows) * k_test_vocab, -12.0f);
+        for (int r = 0; r < k_rows; ++r) {
+            float* row = full_logits.data() + static_cast<std::size_t>(r) * k_test_vocab;
+            for (int v = 0; v < k_test_vocab; ++v) {
+                const uint64_t h = math::splitmix64(0x70910000ULL +
+                                                    static_cast<uint64_t>(tp * 100000 + r * 8192 + v));
+                const float u = static_cast<float>(h >> 40) / 16777216.0f;
+                row[v] = -10.0f + 4.0f * u;
+            }
+            for (int rnk = 0; rnk < tp; ++rnk) {
+                row[rnk * v_loc + 17 + r * 3] = std::numeric_limits<float>::quiet_NaN();
+            }
+            for (int k = 0; k < 24; ++k) {
+                const int rnk = (k + r) % tp;
+                const int tok = rnk * v_loc + 64 + k * 29;
+                row[tok] = 7.0f - 0.35f * static_cast<float>(k);
+            }
+            row[13] = 5.5f;
+            row[(tp - 1) * v_loc + 13] = 5.5f;
+        }
+
+        auto extract_shards = [&](const std::vector<float>& logits_in, int n_rows, int top_k_val,
+                                  cuda::DeviceBuffer& d_local0, cuda::DeviceBuffer& d_peers) {
+            const std::size_t r_shard_elems =
+                static_cast<std::size_t>(n_rows) * static_cast<std::size_t>(v_loc);
+            const std::size_t r_topk_elems =
+                static_cast<std::size_t>(n_rows) * static_cast<std::size_t>(top_k_val);
+            d_local0 = cuda::DeviceBuffer(r_topk_elems * sizeof(kq4::ValId));
+            d_peers = cuda::DeviceBuffer(static_cast<std::size_t>(tp - 1) * r_topk_elems *
+                                         sizeof(kq4::ValId));
+            cuda::DeviceBuffer d_shard(r_shard_elems * sizeof(float));
+            std::vector<float> host_shard(r_shard_elems);
+            for (int rnk = 0; rnk < tp; ++rnk) {
+                for (int r = 0; r < n_rows; ++r) {
+                    std::memcpy(host_shard.data() + static_cast<std::size_t>(r) * v_loc,
+                                logits_in.data() + static_cast<std::size_t>(r) * k_test_vocab +
+                                    static_cast<std::size_t>(rnk) * v_loc,
+                                static_cast<std::size_t>(v_loc) * sizeof(float));
+                }
+                d_shard.copy_from_host_async(host_shard.data(), r_shard_elems * sizeof(float), s);
+                auto* dst =
+                    (rnk == 0)
+                        ? reinterpret_cast<kq4::ValId*>(d_local0.data())
+                        : (reinterpret_cast<kq4::ValId*>(d_peers.data()) +
+                           static_cast<std::size_t>(rnk - 1) * r_topk_elems);
+                kq4::sharded_topk_from_logits(reinterpret_cast<const float*>(d_shard.data()),
+                                              n_rows, v_loc, rnk * v_loc, top_k_val, dst, s);
+                cuda::sync_download(s);
+            }
+        };
+
+        cuda::DeviceBuffer d_local0;
+        cuda::DeviceBuffer d_peers;
+        extract_shards(full_logits, k_rows, k_top, d_local0, d_peers);
+        cuda::sync_download(s);
+
+        std::vector<kq4::ValId> h_local0(topk_elems);
+        std::vector<kq4::ValId> h_peers(static_cast<std::size_t>(tp - 1) * topk_elems);
+        CUDA_CHECK(cudaMemcpyAsync(h_local0.data(), d_local0.data(), topk_bytes,
+                                   cudaMemcpyDeviceToHost, s));
+        CUDA_CHECK(cudaMemcpyAsync(h_peers.data(), d_peers.data(),
+                                   static_cast<std::size_t>(tp - 1) * topk_bytes,
+                                   cudaMemcpyDeviceToHost, s));
+        cuda::sync_download(s);
+        for (int r = 0; r < k_rows; ++r) {
+            std::vector<kq4::ValId> merged;
+            for (int k = 0; k < k_top; ++k) {
+                merged.push_back(h_local0[static_cast<std::size_t>(r) * k_top + k]);
+                for (int p = 0; p < tp - 1; ++p) {
+                    merged.push_back(
+                        h_peers[static_cast<std::size_t>(p) * topk_elems +
+                                static_cast<std::size_t>(r) * k_top + k]);
+                }
+            }
+            std::sort(merged.begin(), merged.end(), [](const kq4::ValId& a, const kq4::ValId& b) {
+                if (a.val != b.val) return a.val > b.val;
+                return a.id < b.id;
+            });
+            std::vector<std::pair<float, int32_t>> ref_row;
+            ref_row.reserve(k_test_vocab);
+            const float* row = full_logits.data() + static_cast<std::size_t>(r) * k_test_vocab;
+            for (int v = 0; v < k_test_vocab; ++v) {
+                const float x = std::isnan(row[v]) ? -INFINITY : (row[v] + 0.0f);
+                ref_row.emplace_back(x, static_cast<int32_t>(v));
+            }
+            std::sort(ref_row.begin(), ref_row.end(), [](const auto& a, const auto& b) {
+                if (a.first != b.first) return a.first > b.first;
+                return a.second < b.second;
+            });
+            for (int k = 0; k < k_top; ++k) {
+                SEPPIA_TEST_EQ(merged[static_cast<std::size_t>(k)].id,
+                               ref_row[static_cast<std::size_t>(k)].second);
+                SEPPIA_TEST_CHECK(merged[static_cast<std::size_t>(k)].val ==
+                                  ref_row[static_cast<std::size_t>(k)].first);
+            }
+        }
+
+        const std::vector<CpuProbEntry> ref0 =
+            cpu_topk_dist(full_logits.data(), k_test_vocab, k_top, k_temp, k_top_p, k_min_p);
+        SEPPIA_TEST_CHECK(ref0.size() >= 3 && ref0.size() < static_cast<std::size_t>(k_top));
+        std::vector<float> row0_only(full_logits.begin(), full_logits.begin() + k_test_vocab);
+        cuda::DeviceBuffer d_s1_loc0;
+        cuda::DeviceBuffer d_s1_peers;
+        extract_shards(row0_only, 1, k_top, d_s1_loc0, d_s1_peers);
+
+        constexpr int k_draws = 4000;
+        cuda::DeviceBuffer d_out_toks(static_cast<std::size_t>(k_draws) * sizeof(int32_t));
+        auto* out_toks_ptr = reinterpret_cast<int32_t*>(d_out_toks.data());
+        for (int i = 0; i < k_draws; ++i) {
+            kq4::sharded_topk_sample_step1(
+                reinterpret_cast<const kq4::ValId*>(d_s1_loc0.data()),
+                reinterpret_cast<const kq4::ValId*>(d_s1_peers.data()), tp, k_top, k_inv_t, k_top_p,
+                k_log_min_p, 0xCAFE1234ULL + static_cast<uint64_t>(tp),
+                static_cast<uint64_t>(i), out_toks_ptr + i, s);
+        }
+        std::vector<int32_t> h_draws(k_draws);
+        CUDA_CHECK(cudaMemcpyAsync(h_draws.data(), d_out_toks.data(),
+                                   static_cast<std::size_t>(k_draws) * sizeof(int32_t),
+                                   cudaMemcpyDeviceToHost, s));
+        cuda::sync_download(s);
+
+        std::map<int32_t, int> counts;
+        for (int32_t tok : h_draws) ++counts[tok];
+        for (const auto& kv : counts) {
+            const int32_t tok = kv.first;
+            const bool in_ref = std::any_of(ref0.begin(), ref0.end(),
+                                            [tok](const CpuProbEntry& e) { return e.id == tok; });
+            SEPPIA_TEST_CHECK(in_ref);
+        }
+        double max_tv = 0.0;
+        for (const CpuProbEntry& e : ref0) {
+            const double emp = static_cast<double>(counts[e.id]) / static_cast<double>(k_draws);
+            max_tv = std::max(max_tv, std::fabs(emp - e.prob));
+        }
+        SEPPIA_TEST_CHECK(max_tv < 0.035);
+
+        std::vector<float> tie_row(k_test_vocab, -50.0f);
+        const int32_t tie_a = 10;
+        const int32_t tie_b = 20;
+        const int32_t tie_c = (tp - 1) * v_loc + 20;
+        const int32_t tie_d = 30;
+        tie_row[tie_a] = std::log(0.60f);
+        tie_row[tie_b] = std::log(0.15f);
+        tie_row[tie_c] = std::log(0.15f);
+        tie_row[tie_d] = std::log(0.10f);
+        cuda::DeviceBuffer d_tie_loc0;
+        cuda::DeviceBuffer d_tie_peers;
+        extract_shards(tie_row, 1, k_top, d_tie_loc0, d_tie_peers);
+        constexpr int k_tie_draws = 512;
+        for (int i = 0; i < k_tie_draws; ++i) {
+            kq4::sharded_topk_sample_step1(
+                reinterpret_cast<const kq4::ValId*>(d_tie_loc0.data()),
+                reinterpret_cast<const kq4::ValId*>(d_tie_peers.data()), tp, k_top, 1.0f, 0.70f,
+                -INFINITY, 0x51E000ULL, static_cast<uint64_t>(i), out_toks_ptr + i, s);
+        }
+        std::vector<int32_t> h_tie(k_tie_draws);
+        CUDA_CHECK(cudaMemcpyAsync(h_tie.data(), d_out_toks.data(),
+                                   static_cast<std::size_t>(k_tie_draws) * sizeof(int32_t),
+                                   cudaMemcpyDeviceToHost, s));
+        cuda::sync_download(s);
+        int cnt_b = 0;
+        int cnt_c = 0;
+        int cnt_d = 0;
+        for (int32_t tok : h_tie) {
+            if (tok == tie_b) ++cnt_b;
+            else if (tok == tie_c) ++cnt_c;
+            else if (tok == tie_d) ++cnt_d;
+            else SEPPIA_TEST_EQ(tok, tie_a);
+        }
+        SEPPIA_TEST_CHECK(cnt_b > 0 && cnt_c > 0 && cnt_d == 0);
+
+        std::array<std::vector<CpuProbEntry>, k_rows> refs;
+        for (int r = 0; r < k_rows; ++r) {
+            refs[static_cast<std::size_t>(r)] =
+                cpu_topk_dist(full_logits.data() + static_cast<std::size_t>(r) * k_test_vocab,
+                              k_test_vocab, k_top, k_temp, k_top_p, k_min_p);
+            SEPPIA_TEST_CHECK(refs[static_cast<std::size_t>(r)].size() >= 2);
+        }
+        const std::array<int32_t, 3> h_drafts = {
+            refs[0][0].id,
+            refs[1][1].id,
+            refs[2][0].id,
+        };
+        cuda::DeviceBuffer d_drafts(h_drafts.size() * sizeof(int32_t));
+        d_drafts.copy_from_host_async(h_drafts.data(), h_drafts.size() * sizeof(int32_t), s);
+        constexpr int k_ver_draws = 256;
+        cuda::DeviceBuffer d_acc(static_cast<std::size_t>(k_ver_draws) *
+                                 sizeof(kernels::head::AcceptResult));
+        auto* acc_ptr = reinterpret_cast<kernels::head::AcceptResult*>(d_acc.data());
+        constexpr uint64_t k_vseed = 0x99887766ULL;
+        for (int i = 0; i < k_ver_draws; ++i) {
+            kq4::sharded_topk_verify_decide(
+                reinterpret_cast<const kq4::ValId*>(d_local0.data()),
+                reinterpret_cast<const kq4::ValId*>(d_peers.data()), tp, k_rows, k_top,
+                reinterpret_cast<const int32_t*>(d_drafts.data()), nullptr, 3, k_test_vocab,
+                k_inv_t, k_top_p, k_log_min_p, k_vseed, static_cast<uint64_t>(2 * i),
+                static_cast<uint64_t>(2 * i + 1), acc_ptr + i, s);
+        }
+        std::vector<kernels::head::AcceptResult> h_acc(k_ver_draws);
+        CUDA_CHECK(cudaMemcpyAsync(h_acc.data(), d_acc.data(),
+                                   static_cast<std::size_t>(k_ver_draws) *
+                                       sizeof(kernels::head::AcceptResult),
+                                   cudaMemcpyDeviceToHost, s));
+        cuda::sync_download(s);
+        bool saw_reject = false;
+        bool saw_full_accept = false;
+        for (int i = 0; i < k_ver_draws; ++i) {
+            int exp_acc = 0;
+            bool near_boundary = false;
+            for (int r = 0; r < 3; ++r) {
+                const float u = cpu_head_uniform(k_vseed, static_cast<uint64_t>(2 * i),
+                                                 static_cast<uint32_t>(r));
+                double pd = 0.0;
+                for (const CpuProbEntry& e : refs[static_cast<std::size_t>(r)]) {
+                    if (e.id == h_drafts[static_cast<std::size_t>(r)]) {
+                        pd = e.prob;
+                        break;
+                    }
+                }
+                if (std::fabs(static_cast<double>(u) - pd) < 1e-5) near_boundary = true;
+                if (!(static_cast<double>(u) < pd)) break;
+                ++exp_acc;
+            }
+            const kernels::head::AcceptResult got = h_acc[static_cast<std::size_t>(i)];
+            if (!near_boundary) SEPPIA_TEST_EQ(got.accepted, exp_acc);
+            SEPPIA_TEST_CHECK(got.accepted >= 0 && got.accepted <= 3);
+            const auto& row_ref = refs[static_cast<std::size_t>(got.accepted)];
+            const bool in_supp = std::any_of(
+                row_ref.begin(), row_ref.end(),
+                [tok = got.next](const CpuProbEntry& e) { return e.id == tok; });
+            SEPPIA_TEST_CHECK(in_supp);
+            if (got.accepted < 3) {
+                saw_reject = true;
+                SEPPIA_TEST_CHECK(got.next != h_drafts[static_cast<std::size_t>(got.accepted)]);
+            } else {
+                saw_full_accept = true;
+            }
+        }
+        SEPPIA_TEST_CHECK(saw_reject && saw_full_accept);
+
+        int32_t outside_tok = -1;
+        for (int v = 0; v < k_test_vocab; ++v) {
+            const bool in_top = std::any_of(refs[0].begin(), refs[0].end(),
+                                            [v](const CpuProbEntry& e) { return e.id == v; });
+            if (!in_top && !std::isnan(full_logits[static_cast<std::size_t>(v)])) {
+                outside_tok = v;
+                break;
+            }
+        }
+        SEPPIA_TEST_CHECK(outside_tok >= 0);
+        const std::array<int32_t, 3> h_out_drafts = {outside_tok, refs[1][0].id, refs[2][0].id};
+        d_drafts.copy_from_host_async(h_out_drafts.data(), h_out_drafts.size() * sizeof(int32_t), s);
+        for (int i = 0; i < 64; ++i) {
+            kq4::sharded_topk_verify_decide(
+                reinterpret_cast<const kq4::ValId*>(d_local0.data()),
+                reinterpret_cast<const kq4::ValId*>(d_peers.data()), tp, k_rows, k_top,
+                reinterpret_cast<const int32_t*>(d_drafts.data()), nullptr, 3, k_test_vocab,
+                k_inv_t, k_top_p, k_log_min_p, 0xBAD000ULL, static_cast<uint64_t>(2 * i),
+                static_cast<uint64_t>(2 * i + 1), acc_ptr + i, s);
+        }
+        CUDA_CHECK(cudaMemcpyAsync(h_acc.data(), d_acc.data(),
+                                   64u * sizeof(kernels::head::AcceptResult),
+                                   cudaMemcpyDeviceToHost, s));
+        cuda::sync_download(s);
+        for (int i = 0; i < 64; ++i) {
+            SEPPIA_TEST_EQ(h_acc[static_cast<std::size_t>(i)].accepted, 0);
+            const int32_t nxt = h_acc[static_cast<std::size_t>(i)].next;
+            SEPPIA_TEST_CHECK(std::any_of(refs[0].begin(), refs[0].end(),
+                                          [nxt](const CpuProbEntry& e) { return e.id == nxt; }));
+        }
+
+        std::vector<float> peak_logits(static_cast<std::size_t>(k_rows) * k_test_vocab, -60.0f);
+        const int32_t peak0 = (tp - 1) * v_loc + 42;
+        const int32_t peak1 = 77;
+        const int32_t peak2 = v_loc + 19;
+        peak_logits[static_cast<std::size_t>(0) * k_test_vocab + peak0] = 60.0f;
+        peak_logits[static_cast<std::size_t>(1) * k_test_vocab + peak1] = 60.0f;
+        peak_logits[static_cast<std::size_t>(2) * k_test_vocab + peak2] = 60.0f;
+        peak_logits[static_cast<std::size_t>(3) * k_test_vocab + peak0] = 60.0f;
+        cuda::DeviceBuffer d_pk_loc0;
+        cuda::DeviceBuffer d_pk_peers;
+        extract_shards(peak_logits, k_rows, k_top, d_pk_loc0, d_pk_peers);
+
+        const std::array<int32_t, 3> pk_wrong0 = {peak1, peak1, peak2};
+        d_drafts.copy_from_host_async(pk_wrong0.data(), pk_wrong0.size() * sizeof(int32_t), s);
+        for (int i = 0; i < 32; ++i) {
+            kq4::sharded_topk_verify_decide(
+                reinterpret_cast<const kq4::ValId*>(d_pk_loc0.data()),
+                reinterpret_cast<const kq4::ValId*>(d_pk_peers.data()), tp, k_rows, k_top,
+                reinterpret_cast<const int32_t*>(d_drafts.data()), nullptr, 3, k_test_vocab,
+                k_inv_t, k_top_p, k_log_min_p, 0x1001ULL, static_cast<uint64_t>(2 * i),
+                static_cast<uint64_t>(2 * i + 1), acc_ptr + i, s);
+        }
+        CUDA_CHECK(cudaMemcpyAsync(h_acc.data(), d_acc.data(),
+                                   32u * sizeof(kernels::head::AcceptResult),
+                                   cudaMemcpyDeviceToHost, s));
+        cuda::sync_download(s);
+        for (int i = 0; i < 32; ++i) {
+            SEPPIA_TEST_EQ(h_acc[static_cast<std::size_t>(i)].accepted, 0);
+            SEPPIA_TEST_EQ(h_acc[static_cast<std::size_t>(i)].next, peak0);
+        }
+
+        const std::array<int32_t, 3> pk_all = {peak0, peak1, peak2};
+        const int32_t dev_cnt_val = 1;
+        cuda::DeviceBuffer d_cnt(sizeof(int32_t));
+        d_cnt.copy_from_host_async(&dev_cnt_val, sizeof(int32_t), s);
+        d_drafts.copy_from_host_async(pk_all.data(), pk_all.size() * sizeof(int32_t), s);
+        kq4::sharded_topk_verify_decide(
+            reinterpret_cast<const kq4::ValId*>(d_pk_loc0.data()),
+            reinterpret_cast<const kq4::ValId*>(d_pk_peers.data()), tp, k_rows, k_top,
+            reinterpret_cast<const int32_t*>(d_drafts.data()),
+            reinterpret_cast<const int32_t*>(d_cnt.data()), 3, k_test_vocab, k_inv_t, k_top_p,
+            k_log_min_p, 0x1002ULL, 0ULL, 1ULL, acc_ptr, s);
+        CUDA_CHECK(cudaMemcpyAsync(h_acc.data(), d_acc.data(), sizeof(kernels::head::AcceptResult),
+                                   cudaMemcpyDeviceToHost, s));
+        cuda::sync_download(s);
+        SEPPIA_TEST_EQ(h_acc[0].accepted, 1);
+        SEPPIA_TEST_EQ(h_acc[0].next, peak1);
+
+        std::vector<float> neginf_logits(static_cast<std::size_t>(k_rows) * k_test_vocab, -INFINITY);
+        cuda::DeviceBuffer d_ni_loc0;
+        cuda::DeviceBuffer d_ni_peers;
+        extract_shards(neginf_logits, k_rows, k_top, d_ni_loc0, d_ni_peers);
+        kq4::sharded_topk_verify_decide(
+            reinterpret_cast<const kq4::ValId*>(d_ni_loc0.data()),
+            reinterpret_cast<const kq4::ValId*>(d_ni_peers.data()), tp, k_rows, k_top,
+            reinterpret_cast<const int32_t*>(d_drafts.data()), nullptr, 3, k_test_vocab, k_inv_t,
+            k_top_p, k_log_min_p, 0x1003ULL, 0ULL, 1ULL, acc_ptr, s);
+        CUDA_CHECK(cudaMemcpyAsync(h_acc.data(), d_acc.data(), sizeof(kernels::head::AcceptResult),
+                                   cudaMemcpyDeviceToHost, s));
+        cuda::sync_download(s);
+        SEPPIA_TEST_EQ(h_acc[0].accepted, 0);
+        SEPPIA_TEST_EQ(h_acc[0].next, 0);
+
+        std::printf("PASS [TP=%d] sharded_topk kernels (extract + step1 TV=%.4f + ties + verify + edges)\n",
+                    tp, max_tv);
+    }
+}
+
 }
 
 int main() {
@@ -1282,6 +1748,7 @@ int main() {
         return seppia::test::k_skip_code;
     }
     return seppia::test::run("model_tp_synthetic", [count] {
+        test_sharded_topk_kernels();
         const seppia::test::TempDir dflash_dir("seppia_tp_dflash2");
         write_synthetic_dflash2(dflash_dir.path());
         const seppia::test::TempDir bf16_dir("seppia_tp_bf16");

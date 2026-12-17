@@ -413,6 +413,8 @@ struct StageState {
     float* dev_logits_shard = nullptr;
     kernels_q4::ValId* dev_head_best = nullptr;
     kernels_q4::ValId* dev_peer_best = nullptr;
+    kernels_q4::ValId* dev_topk_local = nullptr;
+    kernels_q4::ValId* dev_topk_peers = nullptr;
     kernels_q4::ShardedVerifyStats* dev_verify_stats = nullptr;
     kernels_q4::ShardedVerifyStats* dev_peer_verify_stats = nullptr;
     kernels_q4::ShardedRejectInfo* dev_reject_info = nullptr;
@@ -876,6 +878,13 @@ class Qwen4Runtime final : public ModelRuntime {
                                  kernels::head::SamplerRng& rng);
     void run_sharded_sample_step1(const kernels::head::PenaltyParams& pen, float temperature,
                                   kernels::head::SamplerRng& rng);
+    void run_sharded_topk_verify(int m, const draft::Proposal& clipped,
+                                 const kernels::head::PenaltyParams& pen,
+                                 const kernels::head::SamplingParams& params,
+                                 kernels::head::SamplerRng& rng);
+    void run_sharded_topk_sample_step1(const kernels::head::PenaltyParams& pen,
+                                       const kernels::head::SamplingParams& params,
+                                       kernels::head::SamplerRng& rng);
     void check_allreduce() const;
     void clear_graphs() noexcept;
     void require_valid_slot(int slot, const char* fn) const;

@@ -1756,6 +1756,17 @@ void Qwen4Runtime::allocate_stage_state(StageState& st, int ctx_tokens) {
                                          sizeof(kernels_q4::ValId),
                         k_align)
                 : 0;
+        const std::size_t topk_local_elems =
+            static_cast<std::size_t>(k_max_decode_m) *
+            static_cast<std::size_t>(kernels_q4::k_sharded_topk_max);
+        const std::size_t o_topk_local =
+            shard_head ? b.add("topk_local", topk_local_elems * sizeof(kernels_q4::ValId), k_align)
+                       : 0;
+        const std::size_t o_topk_peers =
+            (shard_head && st.head)
+                ? b.add("topk_peers", n_peers * topk_local_elems * sizeof(kernels_q4::ValId),
+                        k_align)
+                : 0;
         const std::size_t o_vstats =
             shard_head ? b.add("vstats", sizeof(kernels_q4::ShardedVerifyStats), k_align) : 0;
         const std::size_t o_pvstats =
@@ -1852,6 +1863,8 @@ void Qwen4Runtime::allocate_stage_state(StageState& st, int ctx_tokens) {
             st.dev_logits_shard = reinterpret_cast<float*>(st.fixed_io_arena.at(o_log_shard));
             st.dev_head_best =
                 reinterpret_cast<kernels_q4::ValId*>(st.fixed_io_arena.at(o_hbest));
+            st.dev_topk_local =
+                reinterpret_cast<kernels_q4::ValId*>(st.fixed_io_arena.at(o_topk_local));
             st.dev_verify_stats =
                 reinterpret_cast<kernels_q4::ShardedVerifyStats*>(st.fixed_io_arena.at(o_vstats));
             st.dev_reject_info =
@@ -1863,6 +1876,8 @@ void Qwen4Runtime::allocate_stage_state(StageState& st, int ctx_tokens) {
                     reinterpret_cast<float*>(st.fixed_io_arena.at(o_log_peer));
                 st.dev_peer_best =
                     reinterpret_cast<kernels_q4::ValId*>(st.fixed_io_arena.at(o_pbest));
+                st.dev_topk_peers =
+                    reinterpret_cast<kernels_q4::ValId*>(st.fixed_io_arena.at(o_topk_peers));
                 st.dev_peer_verify_stats = reinterpret_cast<kernels_q4::ShardedVerifyStats*>(
                     st.fixed_io_arena.at(o_pvstats));
                 st.dev_penalty_state = state_->dev_penalty_state;

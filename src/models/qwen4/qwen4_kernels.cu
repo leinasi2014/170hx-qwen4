@@ -4384,6 +4384,378 @@ sharded_verify_finalize_next_kernel(const ValId* __restrict__ best0,
     *out_next_dev = pick;
 }
 
+__device__ __forceinline__ void warp_argmax_idx(float& val, int32_t& id, int& idx) {
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        const float ov = __shfl_xor_sync(0xFFFFFFFFu, val, offset);
+        const int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, id, offset);
+        const int oidx = __shfl_xor_sync(0xFFFFFFFFu, idx, offset);
+        if (seppia::kernels::common::topk_better(ov, oi, val, id)) {
+            val = ov;
+            id = oi;
+            idx = oidx;
+        }
+    }
+}
+
+__device__ __forceinline__ void warp_push_topk(float v, int32_t id, float* wv, int32_t* wi,
+                                               int top_k, int lane, float& thr_v, int32_t& thr_i) {
+    const bool beat =
+        (id != 0x7FFFFFFF) && seppia::kernels::common::topk_better(v, id, thr_v, thr_i);
+    uint32_t mask = __ballot_sync(0xFFFFFFFFu, beat);
+    if (mask != 0u) {
+        while (mask != 0u) {
+            const int src = __ffs(static_cast<int>(mask)) - 1;
+            mask &= (mask - 1u);
+            const float cv = __shfl_sync(0xFFFFFFFFu, v, src);
+            const int32_t ci = __shfl_sync(0xFFFFFFFFu, id, src);
+            if (lane == 0) {
+                seppia::kernels::common::insert_topk_smem(wv, wi, top_k, cv, ci);
+            }
+        }
+        __syncwarp();
+        thr_v = wv[top_k - 1];
+        thr_i = wi[top_k - 1];
+    }
+}
+
+__global__ void __launch_bounds__(k_threads)
+sharded_topk_from_logits_kernel(const float* __restrict__ logits_shard, int vocab_loc,
+                                int32_t row_offset, int top_k, ValId* __restrict__ out_topk) {
+    static_assert(k_threads == 256);
+    __shared__ float sm_v[8 * k_sharded_topk_max];
+    __shared__ int32_t sm_i[8 * k_sharded_topk_max];
+
+    const int row = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    sm_v[tid] = -INFINITY;
+    sm_i[tid] = 0x7FFFFFFF;
+    __syncwarp();
+
+    float* const wv = sm_v + warp * k_sharded_topk_max;
+    int32_t* const wi = sm_i + warp * k_sharded_topk_max;
+    float thr_v = -INFINITY;
+    int32_t thr_i = 0x7FFFFFFF;
+
+    const float* rptr =
+        logits_shard + static_cast<std::size_t>(row) * static_cast<std::size_t>(vocab_loc);
+    const int v4 = vocab_loc >> 2;
+    const auto* r4 = reinterpret_cast<const float4*>(rptr);
+
+    for (int base = 0; base < v4; base += k_threads) {
+        const int q = base + tid;
+        float fx = -INFINITY;
+        float fy = -INFINITY;
+        float fz = -INFINITY;
+        float fw = -INFINITY;
+        int32_t g0 = 0x7FFFFFFF;
+        if (q < v4) {
+            const float4 f = r4[q];
+            fx = seppia::kernels::common::sanitize_topk_logit(f.x);
+            fy = seppia::kernels::common::sanitize_topk_logit(f.y);
+            fz = seppia::kernels::common::sanitize_topk_logit(f.z);
+            fw = seppia::kernels::common::sanitize_topk_logit(f.w);
+            g0 = row_offset + (q << 2);
+        }
+        warp_push_topk(fx, g0, wv, wi, top_k, lane, thr_v, thr_i);
+        warp_push_topk(fy, (g0 != 0x7FFFFFFF) ? (g0 + 1) : 0x7FFFFFFF, wv, wi, top_k, lane, thr_v,
+                       thr_i);
+        warp_push_topk(fz, (g0 != 0x7FFFFFFF) ? (g0 + 2) : 0x7FFFFFFF, wv, wi, top_k, lane, thr_v,
+                       thr_i);
+        warp_push_topk(fw, (g0 != 0x7FFFFFFF) ? (g0 + 3) : 0x7FFFFFFF, wv, wi, top_k, lane, thr_v,
+                       thr_i);
+    }
+    __syncthreads();
+
+    if (warp == 0) {
+        ValId* const dst =
+            out_topk + static_cast<std::size_t>(row) * static_cast<std::size_t>(top_k);
+        for (int r = 0; r < top_k; ++r) {
+            float bv = -INFINITY;
+            int32_t bi = 0x7FFFFFFF;
+            int bidx = -1;
+            if (lane < top_k) {
+#pragma unroll
+                for (int w = 0; w < 8; ++w) {
+                    const int idx = w * k_sharded_topk_max + lane;
+                    const int32_t ci = sm_i[idx];
+                    if (ci != 0x7FFFFFFF) {
+                        const float cv = sm_v[idx];
+                        if (seppia::kernels::common::topk_better(cv, ci, bv, bi)) {
+                            bv = cv;
+                            bi = ci;
+                            bidx = idx;
+                        }
+                    }
+                }
+            }
+            warp_argmax_idx(bv, bi, bidx);
+            if (lane == 0) {
+                dst[r] = ValId{bv, bi};
+                if (bidx >= 0) {
+                    sm_v[bidx] = -INFINITY;
+                    sm_i[bidx] = 0x7FFFFFFF;
+                }
+            }
+            __syncwarp();
+        }
+    }
+}
+
+struct ShardedTopkSmem {
+    ValId in[cuda::k_max_tp_ranks][k_sharded_topk_max];
+    ValId top[k_sharded_topk_max];
+    float z[k_sharded_topk_max];
+    float p[k_sharded_topk_max];
+    double w[k_sharded_topk_max];
+    int kept;
+    int valid_sum;
+    int done;
+    int accepted;
+    int32_t reject_tok;
+};
+
+__device__ __forceinline__ void merge_and_truncate_topk_row(
+    const ValId* __restrict__ local0, const ValId* __restrict__ peers, int num_ranks, int rows,
+    int row, int top_k, float inv_t, float top_p, float log_min_p, int lane, ShardedTopkSmem& sm) {
+    const std::size_t stride_rank =
+        static_cast<std::size_t>(rows) * static_cast<std::size_t>(top_k);
+    const std::size_t row_base = static_cast<std::size_t>(row) * static_cast<std::size_t>(top_k);
+    if (lane < top_k) {
+        sm.in[0][lane] = local0[row_base + static_cast<std::size_t>(lane)];
+        for (int r = 1; r < num_ranks; ++r) {
+            sm.in[r][lane] =
+                peers[static_cast<std::size_t>(r - 1) * stride_rank + row_base +
+                      static_cast<std::size_t>(lane)];
+        }
+    }
+    __syncwarp();
+
+    for (int k = 0; k < top_k; ++k) {
+        float bv = -INFINITY;
+        int32_t bi = 0x7FFFFFFF;
+        int bidx = -1;
+        if (lane < top_k) {
+            for (int r = 0; r < num_ranks; ++r) {
+                const ValId cand = sm.in[r][lane];
+                if (cand.id != 0x7FFFFFFF &&
+                    seppia::kernels::common::topk_better(cand.val, cand.id, bv, bi)) {
+                    bv = cand.val;
+                    bi = cand.id;
+                    bidx = (r << 5) | lane;
+                }
+            }
+        }
+        warp_argmax_idx(bv, bi, bidx);
+        if (lane == 0) {
+            sm.top[k] = ValId{bv, bi};
+            if (bidx >= 0) {
+                sm.in[bidx >> 5][bidx & 31] = ValId{-INFINITY, 0x7FFFFFFF};
+            }
+        }
+        __syncwarp();
+    }
+
+    if (lane == 0) {
+        int n_valid = 0;
+        for (int k = 0; k < top_k; ++k) {
+            if (sm.top[k].id == 0x7FFFFFFF) break;
+            const float zt = __fmul_rn(sm.top[k].val, inv_t);
+            sm.z[k] = isnan(zt) ? -INFINITY : (zt + 0.0f);
+            ++n_valid;
+        }
+        if (n_valid == 0) {
+            sm.kept = 0;
+            sm.valid_sum = 0;
+        } else {
+            const float zmax = sm.z[0];
+            const uint32_t mp_key = (log_min_p > -INFINITY)
+                                        ? seppia::kernels::float_order_key((zmax + log_min_p) + 0.0f)
+                                        : 0u;
+            int n_mp = 1;
+            for (int k = 1; k < n_valid; ++k) {
+                if (log_min_p > -INFINITY && seppia::kernels::float_order_key(sm.z[k]) < mp_key) {
+                    break;
+                }
+                n_mp = k + 1;
+            }
+            double sum = 0.0;
+            for (int k = 0; k < n_mp; ++k) {
+                double wk = 0.0;
+                if (isfinite(zmax)) {
+                    wk = exp(static_cast<double>(sm.z[k]) - static_cast<double>(zmax));
+                } else if (zmax > 0.0f) {
+                    wk = (sm.z[k] == zmax) ? 1.0 : 0.0;
+                }
+                sm.w[k] = wk;
+                sum += wk;
+            }
+            const bool valid_sum = (sum > 0.0) && isfinite(sum);
+            sm.valid_sum = valid_sum ? 1 : 0;
+            if (!valid_sum) {
+                sm.kept = 1;
+                sm.p[0] = 0.0f;
+            } else {
+                const double inv_sum = 1.0 / sum;
+                int kept = n_mp;
+                if (top_p < 1.0f) {
+                    double cum = 0.0;
+                    float last_z = sm.z[0];
+                    kept = 0;
+                    for (int k = 0; k < n_mp; ++k) {
+                        if (k > 0 && cum > static_cast<double>(top_p) && sm.z[k] != last_z) {
+                            break;
+                        }
+                        cum += sm.w[k] * inv_sum;
+                        last_z = sm.z[k];
+                        kept = k + 1;
+                    }
+                    if (kept < 1) kept = 1;
+                }
+                double kept_sum = 0.0;
+                for (int k = 0; k < kept; ++k) kept_sum += sm.w[k];
+                const double inv_kept =
+                    (kept_sum > 0.0 && isfinite(kept_sum)) ? (1.0 / kept_sum) : 0.0;
+                for (int k = 0; k < kept; ++k) {
+                    sm.p[k] = static_cast<float>(sm.w[k] * inv_kept);
+                }
+                sm.kept = kept;
+            }
+        }
+    }
+    __syncwarp();
+}
+
+__global__ void __launch_bounds__(32)
+sharded_topk_sample_step1_kernel(const ValId* __restrict__ local0, const ValId* __restrict__ peers,
+                                 int num_ranks, int top_k, float inv_t, float top_p,
+                                 float log_min_p, unsigned long long seed,
+                                 unsigned long long counter, int32_t* __restrict__ out_token) {
+    __shared__ ShardedTopkSmem sm;
+    const int lane = static_cast<int>(threadIdx.x);
+    merge_and_truncate_topk_row(local0, peers, num_ranks, 1, 0, top_k, inv_t, top_p, log_min_p,
+                                lane, sm);
+
+    const int kept = sm.kept;
+    const int valid_sum = sm.valid_sum;
+    const bool finite_zmax = (kept > 0) && isfinite(sm.z[0]);
+    float score = -INFINITY;
+    int32_t cand_id = 0x7FFFFFFF;
+    if (valid_sum != 0 && lane < kept) {
+        const int32_t id = sm.top[lane].id;
+        const float z = sm.z[lane];
+        const float p = sm.p[lane];
+        if (finite_zmax) {
+            if (z > -INFINITY) {
+                score = __fadd_rn(
+                    z, seppia::kernels::head::detail::gumbel(seed, counter, 0u,
+                                                             static_cast<uint32_t>(id)));
+                cand_id = id;
+            }
+        } else if (p > 0.0f) {
+            score = __fadd_rn(
+                logf(p), seppia::kernels::head::detail::gumbel(seed, counter, 0u,
+                                                               static_cast<uint32_t>(id)));
+            cand_id = id;
+        }
+    }
+    seppia::kernels::common::warp_argmax_id(score, cand_id);
+    if (lane == 0) {
+        const int32_t fallback = (kept > 0 && sm.top[0].id != 0x7FFFFFFF) ? sm.top[0].id : 0;
+        *out_token = (cand_id != 0x7FFFFFFF) ? cand_id : fallback;
+    }
+}
+
+__global__ void __launch_bounds__(32)
+sharded_topk_verify_decide_kernel(const ValId* __restrict__ local0, const ValId* __restrict__ peers,
+                                  int num_ranks, int rows, int top_k,
+                                  const int32_t* __restrict__ drafts_dev,
+                                  const int32_t* __restrict__ count_dev, int k_draft, int vocab,
+                                  float inv_t, float top_p, float log_min_p,
+                                  unsigned long long seed, unsigned long long u_counter,
+                                  unsigned long long g_counter,
+                                  kernels::head::AcceptResult* __restrict__ out_accept) {
+    __shared__ ShardedTopkSmem sm;
+    const int lane = static_cast<int>(threadIdx.x);
+    const int n_raw = (count_dev != nullptr) ? *count_dev : k_draft;
+    const int n_drafts = min(max(n_raw, 0), k_draft);
+
+    if (lane == 0) {
+        sm.done = 0;
+        sm.accepted = n_drafts;
+        sm.reject_tok = -1;
+    }
+    __syncwarp();
+
+    for (int r = 0; r <= n_drafts; ++r) {
+        merge_and_truncate_topk_row(local0, peers, num_ranks, rows, r, top_k, inv_t, top_p,
+                                    log_min_p, lane, sm);
+        if (r == n_drafts) break;
+        if (lane == 0) {
+            const int32_t d = drafts_dev[r];
+            if (d < 0 || d >= vocab) {
+                sm.accepted = r;
+                sm.reject_tok = -1;
+                sm.done = 1;
+            } else {
+                const float u =
+                    static_cast<float>(seppia::kernels::head::detail::random_bits(
+                        seed, u_counter, 0xFFFFFFFFu, static_cast<uint32_t>(r))) *
+                    (1.0f / 16777216.0f);
+                float pd = 0.0f;
+                if (sm.valid_sum != 0) {
+                    for (int k = 0; k < sm.kept; ++k) {
+                        if (sm.top[k].id == d) {
+                            pd = sm.p[k];
+                            break;
+                        }
+                    }
+                }
+                if (!(u < pd)) {
+                    sm.accepted = r;
+                    sm.reject_tok = d;
+                    sm.done = 1;
+                }
+            }
+        }
+        __syncwarp();
+        if (sm.done != 0) break;
+    }
+
+    const int kept = sm.kept;
+    const int valid_sum = sm.valid_sum;
+    const int32_t reject_tok = sm.reject_tok;
+    float w = 0.0f;
+    int32_t id = 0x7FFFFFFF;
+    if (valid_sum != 0 && lane < kept) {
+        id = sm.top[lane].id;
+        const float p = sm.p[lane];
+        w = (reject_tok >= 0 && id == reject_tok) ? 0.0f : p;
+    }
+    const bool has_resid = __any_sync(0xFFFFFFFFu, w > 0.0f);
+    if (!has_resid && valid_sum != 0 && lane < kept) {
+        w = sm.p[lane];
+    }
+
+    float score = -INFINITY;
+    int32_t cand_id = 0x7FFFFFFF;
+    if (lane < kept && w > 0.0f) {
+        score = __fadd_rn(
+            logf(w), seppia::kernels::head::detail::gumbel(seed, g_counter, 0u,
+                                                           static_cast<uint32_t>(id)));
+        cand_id = id;
+    }
+    seppia::kernels::common::warp_argmax_id(score, cand_id);
+    if (lane == 0) {
+        const int32_t fallback = (kept > 0 && sm.top[0].id != 0x7FFFFFFF) ? sm.top[0].id : 0;
+        out_accept->accepted = sm.accepted;
+        out_accept->next = (cand_id != 0x7FFFFFFF) ? cand_id : fallback;
+    }
+}
+
 __global__ void __launch_bounds__(k_threads)
 interleave_logit_shards_vec4_kernel(const float4* __restrict__ shard0,
                                     const float4* __restrict__ peer_shards, int num_ranks,
@@ -4566,6 +4938,48 @@ void sharded_verify_finalize_next(const ValId* best0, const ValId* peer_bests, i
                  "qwen4::sharded_verify_finalize_next: invalid arguments");
     sharded_verify_finalize_next_kernel<<<1, 1, 0, stream>>>(best0, peer_bests, num_ranks - 1,
                                                              reject_info_dev, out_next_dev);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void sharded_topk_from_logits(const float* logits_shard, int rows, int vocab_loc,
+                              int32_t row_offset, int top_k, ValId* out_topk, cudaStream_t stream) {
+    if (rows <= 0 || vocab_loc <= 0) return;
+    SEPPIA_CHECK(logits_shard != nullptr && out_topk != nullptr && rows <= k_max_lane_m &&
+                     top_k >= 1 && top_k <= k_sharded_topk_max && is_aligned_16(logits_shard) &&
+                     (vocab_loc & 3) == 0,
+                 "qwen4::sharded_topk_from_logits: invalid arguments");
+    sharded_topk_from_logits_kernel<<<static_cast<unsigned>(rows), k_threads, 0, stream>>>(
+        logits_shard, vocab_loc, row_offset, top_k, out_topk);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void sharded_topk_sample_step1(const ValId* local0, const ValId* peers, int num_ranks, int top_k,
+                               float inv_t, float top_p, float log_min_p, uint64_t seed,
+                               uint64_t counter, int32_t* out_token, cudaStream_t stream) {
+    SEPPIA_CHECK(local0 != nullptr && peers != nullptr && out_token != nullptr && num_ranks >= 2 &&
+                     num_ranks <= cuda::k_max_tp_ranks && top_k >= 1 &&
+                     top_k <= k_sharded_topk_max && inv_t > 0.0f,
+                 "qwen4::sharded_topk_sample_step1: invalid arguments");
+    sharded_topk_sample_step1_kernel<<<1, 32, 0, stream>>>(
+        local0, peers, num_ranks, top_k, inv_t, top_p, log_min_p,
+        static_cast<unsigned long long>(seed), static_cast<unsigned long long>(counter), out_token);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void sharded_topk_verify_decide(const ValId* local0, const ValId* peers, int num_ranks, int m,
+                                int top_k, const int32_t* drafts_dev, const int32_t* count_dev,
+                                int k_draft, int vocab, float inv_t, float top_p, float log_min_p,
+                                uint64_t seed, uint64_t u_counter, uint64_t g_counter,
+                                kernels::head::AcceptResult* out_accept, cudaStream_t stream) {
+    SEPPIA_CHECK(local0 != nullptr && peers != nullptr && out_accept != nullptr && num_ranks >= 2 &&
+                     num_ranks <= cuda::k_max_tp_ranks && m >= 1 && m <= k_max_lane_m &&
+                     top_k >= 1 && top_k <= k_sharded_topk_max && k_draft >= 0 && k_draft < m &&
+                     (k_draft == 0 || drafts_dev != nullptr) && vocab > 0 && inv_t > 0.0f,
+                 "qwen4::sharded_topk_verify_decide: invalid arguments");
+    sharded_topk_verify_decide_kernel<<<1, 32, 0, stream>>>(
+        local0, peers, num_ranks, m, top_k, drafts_dev, count_dev, k_draft, vocab, inv_t, top_p,
+        log_min_p, static_cast<unsigned long long>(seed), static_cast<unsigned long long>(u_counter),
+        static_cast<unsigned long long>(g_counter), out_accept);
     CUDA_CHECK(cudaGetLastError());
 }
 
