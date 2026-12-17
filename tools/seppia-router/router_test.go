@@ -4,9 +4,13 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -18,6 +22,25 @@ import (
 	"testing"
 	"time"
 )
+
+func (w *Worker) vramHotRootLocked() string {
+	if len(w.vramSlots) == 0 {
+		return ""
+	}
+	best := 0
+	for i := 1; i < len(w.vramSlots); i++ {
+		if w.vramSlots[i].lastUsedSeq > w.vramSlots[best].lastUsedSeq {
+			best = i
+		}
+	}
+	return w.vramSlots[best].rootHash
+}
+
+func (r *Router) saveTriggersCount() uint64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.saveTriggers
+}
 
 type mockBackend struct {
 	name   string
@@ -782,6 +805,7 @@ func TestInvariant4_BusyAffinityShortSpillLongWaitAndMaxQueue(t *testing.T) {
 	}()
 	<-longEntered
 
+	// 2nd and 3rd requests on same long session wait behind running slot (queued=0 and queued=1 < MaxAffinityQueue=2).
 	longTurn2b := append(append([]map[string]any{}, longMsg...), map[string]any{"role": "assistant", "content": "r1"}, map[string]any{"role": "user", "content": "step 2b"})
 	doneL2 := make(chan http.Header, 1)
 	go func() {
@@ -790,24 +814,36 @@ func TestInvariant4_BusyAffinityShortSpillLongWaitAndMaxQueue(t *testing.T) {
 	}()
 	<-longEntered
 
-	// 3rd request on same long session (inFlight=2 >= maxAffinityQueue=2) while another GPU is idle -> spill_busy!
 	longTurn2c := append(append([]map[string]any{}, longMsg...), map[string]any{"role": "assistant", "content": "r1"}, map[string]any{"role": "user", "content": "step 2c"})
-	_, hL3, _ := postChat(t, tc.server.URL, buildChatBody(t, longTurn2c, nil, nil), nil)
-	if hL3.Get("X-Seppia-Worker") == longGPUName || hL3.Get("X-Seppia-Route") != string(RouteSpillBusy) {
-		t.Fatalf("expected spill_busy off %s, got %s/%s", longGPUName, hL3.Get("X-Seppia-Worker"), hL3.Get("X-Seppia-Route"))
+	doneL3 := make(chan http.Header, 1)
+	go func() {
+		_, hdr, _ := postChat(t, tc.server.URL, buildChatBody(t, longTurn2c, nil, nil), nil)
+		doneL3 <- hdr
+	}()
+	<-longEntered
+
+	// 4th request on same long session (inFlight=3 => queued=2 >= maxAffinityQueue=2) while another GPU is idle -> spill_busy!
+	longTurn2d := append(append([]map[string]any{}, longMsg...), map[string]any{"role": "assistant", "content": "r1"}, map[string]any{"role": "user", "content": "step 2d"})
+	_, hL4, _ := postChat(t, tc.server.URL, buildChatBody(t, longTurn2d, nil, nil), nil)
+	if hL4.Get("X-Seppia-Worker") == longGPUName || hL4.Get("X-Seppia-Route") != string(RouteSpillBusy) {
+		t.Fatalf("expected spill_busy off %s, got %s/%s", longGPUName, hL4.Get("X-Seppia-Worker"), hL4.Get("X-Seppia-Route"))
 	}
 
 	close(longRelease)
 	hL1 := <-doneL1
 	hL2 := <-doneL2
+	hL3 := <-doneL3
 	if hL1.Get("X-Seppia-Worker") != longGPUName || hL1.Get("X-Seppia-Route") != string(RouteVRAMHot) {
 		t.Fatalf("expected L1 %s/vram_hot, got %s/%s", longGPUName, hL1.Get("X-Seppia-Worker"), hL1.Get("X-Seppia-Route"))
 	}
 	if hL2.Get("X-Seppia-Worker") != longGPUName || hL2.Get("X-Seppia-Route") != string(RouteVRAMHotWait) {
 		t.Fatalf("expected L2 %s/vram_hot_wait, got %s/%s", longGPUName, hL2.Get("X-Seppia-Worker"), hL2.Get("X-Seppia-Route"))
 	}
+	if hL3.Get("X-Seppia-Worker") != longGPUName || hL3.Get("X-Seppia-Route") != string(RouteVRAMHotWait) {
+		t.Fatalf("expected L3 %s/vram_hot_wait, got %s/%s", longGPUName, hL3.Get("X-Seppia-Worker"), hL3.Get("X-Seppia-Route"))
+	}
 
-	// --- Part C (P1-3): When ALL GPUs are busy and the ONLY GPU holding a session is at
+	// --- Part C: When ALL GPUs are busy and the ONLY GPU holding a session is at
 	// MaxAffinityQueue=2 (others at load=1), a 3rd request for that session must fall back to
 	// least_loaded instead of piling onto the overloaded GPU; same for a short busy prompt. ---
 	tcC := newTestCluster(t, func(cfg *Config) {
@@ -842,8 +878,8 @@ func TestInvariant4_BusyAffinityShortSpillLongWaitAndMaxQueue(t *testing.T) {
 	}
 
 	var cWg sync.WaitGroup
-	// Occupy gpu0 with 2 requests (load == MaxAffinityQueue=2), gpu1 with 1, gpu2 with 1.
-	for i := 0; i < 2; i++ {
+	// Occupy gpu0 with 3 requests (1 running + 2 queued => queued == MaxAffinityQueue=2), gpu1 with 1, gpu2 with 1.
+	for i := 0; i < 3; i++ {
 		n := i
 		cWg.Add(1)
 		go func() {
@@ -1063,7 +1099,7 @@ func TestInvariant6_MultimodalLargeJSONForwardedVerbatim(t *testing.T) {
 func TestInvariant7_Failover503RecoveryAndAggregatedEndpoints(t *testing.T) {
 	tc := newTestCluster(t, nil)
 
-	// --- Subtest A: 503 queue-full failover across healthy workers (P1-3) ---
+	// --- Subtest A: 503 queue-full failover across healthy workers ---
 	tc.backends[0].SetChatHandler(func(w http.ResponseWriter, _ *http.Request, _ []byte) {
 		w.Header().Set("Retry-After", "1")
 		writeOpenAIError(w, http.StatusServiceUnavailable, "server busy: request queue is full")
@@ -1159,7 +1195,7 @@ func TestInvariant7_Failover503RecoveryAndAggregatedEndpoints(t *testing.T) {
 		}
 	}
 
-	// --- Subtest C (P2-2): Worker recovery unhealthy -> healthy demotes vramHot to ssdParked ---
+	// --- Subtest C: Worker recovery unhealthy -> healthy demotes vramSlots to ssdParked ---
 	bigSession := []map[string]any{
 		{"role": "system", "content": "sys"},
 		{"role": "user", "content": "recover-test " + strings.Repeat("recovery-payload ", 400)},
@@ -1273,7 +1309,7 @@ func TestInvariant8_AtomicStateFilePersistenceAcrossRestart(t *testing.T) {
 		t.Fatalf("after restart s1 expected gpu0/ssd_parked, got code=%d %s/%s", code, h1After.Get("X-Seppia-Worker"), h1After.Get("X-Seppia-Route"))
 	}
 
-	// P2-1: Session 2 (was active vramHot on gpu1) ALSO preserved across restart via affinity.json!
+	// Session 2 (was active in VRAM on gpu1) ALSO preserved across restart via affinity.json!
 	s2Turn2 := append(append([]map[string]any{}, s2...), map[string]any{"role": "assistant", "content": "ok"}, map[string]any{"role": "user", "content": "s2 after restart"})
 	code2, h2After, _ := postChat(t, srv2.URL, buildChatBody(t, s2Turn2, tools, nil), nil)
 	if code2 != http.StatusOK || h2After.Get("X-Seppia-Worker") != "gpu1" || h2After.Get("X-Seppia-Route") != string(RouteSSDParked) {
@@ -1397,13 +1433,13 @@ func TestInvariant9_SSDRestoreSemaphoreBoundsConcurrencyAndCancelUnblocks(t *tes
 		errC <- err
 	}()
 
-	// Confirm gpu2 did NOT start prefill even though gpu0/gpu1 already sent 200 + empty role + keep-alive (P0-1)!
+	// Confirm gpu2 did NOT start prefill even though gpu0/gpu1 already sent 200 + empty role + keep-alive!
 	select {
 	case <-prefillEntered[2]:
 		t.Fatalf("gpu2 started SSD restore prematurely (empty role / keep-alive released semaphore!)")
 	case <-time.After(150 * time.Millisecond):
 	}
-	// P1-4: Verify gpu2.in_flight is 0 while Request C is waiting on ssdRestoreSem!
+	// Verify gpu2.in_flight is 0 while Request C is waiting on ssdRestoreSem!
 	if got := tc.router.TelemetrySnapshot().Workers["gpu2"].InFlight; got != 0 {
 		t.Fatalf("expected gpu2 in_flight=0 while waiting on ssdRestoreSem, got %d", got)
 	}
@@ -1496,9 +1532,11 @@ func TestRealSeppiaSSELifecycle_NoCorruptVRAMOnCancelOrErrorAndDoneImmediateRele
 	if h1.Get("X-Seppia-Worker") != "gpu0" {
 		t.Fatalf("expected s1 on gpu0, got %s", h1.Get("X-Seppia-Worker"))
 	}
-	origRoot := tc.router.workers[0].vramHotRoot
+	tc.router.mu.Lock()
+	origRoot := tc.router.workers[0].vramHotRootLocked()
+	tc.router.mu.Unlock()
 
-	// --- Subtest A (P0-3): Early cancel after seppia's immediate 200 + empty role frame + keep-alive
+	// --- Subtest A: Early cancel after seppia's immediate 200 + empty role frame + keep-alive
 	// must NOT overwrite gpu0's vramHot or demote s1 into ssdParked! ---
 	intruder := []map[string]any{
 		{"role": "system", "content": "sys"},
@@ -1534,14 +1572,14 @@ func TestRealSeppiaSSELifecycle_NoCorruptVRAMOnCancelOrErrorAndDoneImmediateRele
 	})
 
 	tc.router.mu.Lock()
-	gotRootAfterCancel := tc.router.workers[0].vramHotRoot
+	gotRootAfterCancel := tc.router.workers[0].vramHotRootLocked()
 	gotSSDAfterCancel := tc.router.workers[0].ssdParked.Len()
 	tc.router.mu.Unlock()
 	if gotRootAfterCancel != origRoot || gotSSDAfterCancel != 0 {
 		t.Fatalf("early SSE cancel corrupted vramHot/ssdParked! root=%s want=%s ssd=%d", gotRootAfterCancel, origRoot, gotSSDAfterCancel)
 	}
 
-	// --- Subtest B (P0-3): SSE "error" after empty role frame (e.g. 504 timeout in queue) must NOT corrupt vramHot! ---
+	// --- Subtest B: SSE "error" after empty role frame (e.g. 504 timeout in queue) must NOT corrupt vramSlots! ---
 	tc.backends[0].SetChatHandler(func(w http.ResponseWriter, _ *http.Request, _ []byte) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.WriteHeader(http.StatusOK)
@@ -1568,14 +1606,14 @@ func TestRealSeppiaSSELifecycle_NoCorruptVRAMOnCancelOrErrorAndDoneImmediateRele
 		t.Fatalf("expected errored intruder on gpu0, got code=%d worker=%s", codeErr, hErr.Get("X-Seppia-Worker"))
 	}
 	tc.router.mu.Lock()
-	gotRootAfterErr := tc.router.workers[0].vramHotRoot
+	gotRootAfterErr := tc.router.workers[0].vramHotRootLocked()
 	gotSSDAfterErr := tc.router.workers[0].ssdParked.Len()
 	tc.router.mu.Unlock()
 	if gotRootAfterErr != origRoot || gotSSDAfterErr != 0 {
 		t.Fatalf("SSE error frame corrupted vramHot/ssdParked! root=%s want=%s ssd=%d", gotRootAfterErr, origRoot, gotSSDAfterErr)
 	}
 
-	// --- Subtest C (P2-3): [DONE] immediately commits & releases worker even while upstream TCP stays open! ---
+	// --- Subtest C: [DONE] immediately commits & releases worker even while upstream TCP stays open! ---
 	holdEOF := make(chan struct{})
 	tc.backends[0].SetChatHandler(func(w http.ResponseWriter, r *http.Request, _ []byte) {
 		w.Header().Set("Content-Type", "text/event-stream")
@@ -1653,7 +1691,7 @@ func TestActiveHealthPoller_NoStaleRunningSpillAndNoLoadDoubleCount(t *testing.T
 	w0.remoteWaiting = 0
 	tc.router.mu.Unlock()
 
-	// Part B (P0-2): Slow /health probe captured running=true WHILE Turn 1 was in-flight,
+	// Part B: Slow /health probe captured running=true WHILE Turn 1 was in-flight,
 	// then returned AFTER Turn 1 released to idle -> must NOT mark gpu0 busy or spill Turn 2!
 	healthEntered := make(chan struct{}, 2)
 	healthRelease := make(chan struct{})
@@ -1756,7 +1794,7 @@ func TestSplitTCPReadSSEUsageAnd600MessageDemotionPreservesSessions(t *testing.T
 	})
 	tc.backends[0].SetChatHandler(nil)
 
-	// --- Subtest B (P1-5): 600-message session demotion compacts to <=17 checkpoints and preserves other sessions! ---
+	// --- Subtest B: 600-message session demotion compacts to <=17 checkpoints and preserves other sessions! ---
 	// Park 3 normal >=1024-token sessions on gpu0 first.
 	tc2 := newTestCluster(t, func(cfg *Config) {
 		cfg.MaxPrefixesPerWorker = 64
@@ -2013,7 +2051,7 @@ func TestSSDParkedBusySpillAndWaitAndLongestMatchPreference(t *testing.T) {
 	}()
 	<-gpu0Entered
 
-	// Also verify P1-4: RouteSSDParkedWait must NOT consume ssdRestoreSem!
+	// Also verify RouteSSDParkedWait must NOT consume ssdRestoreSem!
 	doneWait := make(chan http.Header, 1)
 	go func() {
 		l2 := append(append([]map[string]any{}, longMsgs...), map[string]any{"role": "assistant", "content": "ok"}, map[string]any{"role": "user", "content": "resume"})
@@ -2029,7 +2067,7 @@ func TestSSDParkedBusySpillAndWaitAndLongestMatchPreference(t *testing.T) {
 		t.Fatalf("expected gpu0/ssd_parked_wait, got %s/%s", hWait.Get("X-Seppia-Worker"), hWait.Get("X-Seppia-Route"))
 	}
 
-	// P2-5: Busy worker with >=LongAffinityTokens (30K) SSD match beats idle worker with tiny 1K SSD match.
+	// Busy worker with >=LongAffinityTokens (30K) SSD match beats idle worker with tiny 1K SSD match.
 	fp := Fingerprint{
 		Prefixes: []PrefixEntry{
 			{Hash: "short-root", EstTokens: 1200, MsgIdx: 1},
@@ -2039,11 +2077,11 @@ func TestSSDParkedBusySpillAndWaitAndLongestMatchPreference(t *testing.T) {
 	}
 	now := time.Now()
 	tc.router.mu.Lock()
-	tc.router.workers[0].vramHot = make(map[string]int)
-	tc.router.workers[1].vramHot = make(map[string]int)
-	tc.router.workers[2].vramHot = make(map[string]int)
+	tc.router.workers[0].vramSlots = nil
+	tc.router.workers[1].vramSlots = nil
+	tc.router.workers[2].vramSlots = nil
 	tc.router.workers[1].ssdParked.Put("short-root", 1200, now) // idle, tiny match
-	tc.router.workers[2].ssdParked.Put("deep-turn", 30000, now) // busy (load=1 < 2), deep >=16K match
+	tc.router.workers[2].ssdParked.Put("deep-turn", 30000, now) // busy (load=1, queued=0 < 2), deep >=16K match
 	tc.router.workers[2].inFlight = 1
 	tc.router.mu.Unlock()
 
@@ -2051,7 +2089,7 @@ func TestSSDParkedBusySpillAndWaitAndLongestMatchPreference(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Select: %v", err)
 	}
-	tc.router.ReleaseReservation(sel.Worker)
+	tc.router.ReleaseReservation(sel.Worker, sel.InflightHashes...)
 	tc.router.ReleaseReservation(tc.router.workers[2])
 	if sel.Worker.Name != "gpu2" || sel.Route != RouteSSDParkedWait {
 		t.Fatalf("expected deep 30K match on gpu2/ssd_parked_wait to beat tiny 1.2K idle match, got %s/%s", sel.Worker.Name, sel.Route)
@@ -2522,7 +2560,9 @@ func TestAnthropicSSE_SSDRestoreSemUsageMessageStopAndErrorSafety(t *testing.T) 
 	postJSON(t, tc2.server.URL+"/v1/messages", s1, nil)
 	postJSON(t, tc2.server.URL+"/v1/messages", mustMarshalJSON(t, map[string]any{"messages": []any{map[string]any{"role": "user", "content": "pin1"}}}), nil)
 	postJSON(t, tc2.server.URL+"/v1/messages", mustMarshalJSON(t, map[string]any{"messages": []any{map[string]any{"role": "user", "content": "pin2"}}}), nil)
-	origRoot := tc2.router.workers[0].vramHotRoot
+	tc2.router.mu.Lock()
+	origRoot := tc2.router.workers[0].vramHotRootLocked()
+	tc2.router.mu.Unlock()
 
 	// Intruder 1: early client abort after message_start + ping -> must NOT corrupt gpu0.vramHot!
 	tc2.backends[0].SetAnthropicHandler(func(w http.ResponseWriter, r *http.Request, _ []byte) {
@@ -2554,7 +2594,7 @@ func TestAnthropicSSE_SSDRestoreSemUsageMessageStopAndErrorSafety(t *testing.T) 
 		return tc2.router.TelemetrySnapshot().Workers["gpu0"].InFlight == 0
 	})
 	tc2.router.mu.Lock()
-	if tc2.router.workers[0].vramHotRoot != origRoot || tc2.router.workers[0].ssdParked.Len() != 0 {
+	if tc2.router.workers[0].vramHotRootLocked() != origRoot || tc2.router.workers[0].ssdParked.Len() != 0 {
 		tc2.router.mu.Unlock()
 		t.Fatalf("Anthropic early abort corrupted vramHot!")
 	}
@@ -2581,7 +2621,7 @@ func TestAnthropicSSE_SSDRestoreSemUsageMessageStopAndErrorSafety(t *testing.T) 
 		t.Fatalf("expected error intruder on gpu0, got %s", hErr.Get("X-Seppia-Worker"))
 	}
 	tc2.router.mu.Lock()
-	if tc2.router.workers[0].vramHotRoot != origRoot || tc2.router.workers[0].ssdParked.Len() != 0 {
+	if tc2.router.workers[0].vramHotRootLocked() != origRoot || tc2.router.workers[0].ssdParked.Len() != 0 {
 		tc2.router.mu.Unlock()
 		t.Fatalf("Anthropic SSE error corrupted vramHot!")
 	}
@@ -2834,7 +2874,7 @@ func TestResponsesStatelessAndStatefulPinning_GetDeleteAndRestartInvalidation(t 
 
 	// --- Part C: Stateful previous_response_id HARD-PIN even when gpu0 is BUSY (>=MaxAffinityQueue) + short prompt + preserves vramHotRoot! ---
 	tc.router.mu.Lock()
-	gpu0OrigRoot := tc.router.workers[0].vramHotRoot
+	gpu0OrigRoot := tc.router.workers[0].vramHotRootLocked()
 	tc.router.mu.Unlock()
 
 	gpu0Entered := make(chan struct{}, 4)
@@ -2921,7 +2961,7 @@ func TestResponsesStatelessAndStatefulPinning_GetDeleteAndRestartInvalidation(t 
 
 	// Verify gpu0.vramHotRoot was PRESERVED (NOT overwritten by delta turn!) so stateless follow-up still hits gpu0/vram_hot!
 	tc.router.mu.Lock()
-	gotRootAfterPin := tc.router.workers[0].vramHotRoot
+	gotRootAfterPin := tc.router.workers[0].vramHotRootLocked()
 	tc.router.mu.Unlock()
 	if gotRootAfterPin != gpu0OrigRoot {
 		t.Fatalf("chained resp_pin turn overwrote gpu0 vramHotRoot! got=%s want=%s", gotRootAfterPin, gpu0OrigRoot)
@@ -3209,7 +3249,9 @@ func TestResponsesSSE_CreatedDeltasCompletedFailedAndSSDRestoreSem(t *testing.T)
 	postJSON(t, tc2.server.URL+"/v1/responses", anchor, nil)
 	postJSON(t, tc2.server.URL+"/v1/responses", mustMarshalJSON(t, map[string]any{"input": "p1"}), nil)
 	postJSON(t, tc2.server.URL+"/v1/responses", mustMarshalJSON(t, map[string]any{"input": "p2"}), nil)
-	origRoot := tc2.router.workers[0].vramHotRoot
+	tc2.router.mu.Lock()
+	origRoot := tc2.router.workers[0].vramHotRootLocked()
+	tc2.router.mu.Unlock()
 
 	tc2.backends[0].SetResponsesHandler(func(w http.ResponseWriter, _ *http.Request, _ []byte) {
 		w.Header().Set("Content-Type", "text/event-stream")
@@ -3228,7 +3270,7 @@ func TestResponsesSSE_CreatedDeltasCompletedFailedAndSSDRestoreSem(t *testing.T)
 		t.Fatalf("expected failed intruder on gpu0, got %s", hFail.Get("X-Seppia-Worker"))
 	}
 	tc2.router.mu.Lock()
-	if tc2.router.workers[0].vramHotRoot != origRoot || tc2.router.workers[0].ssdParked.Len() != 0 {
+	if tc2.router.workers[0].vramHotRootLocked() != origRoot || tc2.router.workers[0].ssdParked.Len() != 0 {
 		tc2.router.mu.Unlock()
 		t.Fatalf("response.failed corrupted gpu0 vramHot!")
 	}
@@ -3349,5 +3391,1781 @@ func TestMultiProtocolConcurrentRaceStress(t *testing.T) {
 		if wv.InFlight != 0 {
 			t.Fatalf("worker %s leaked in_flight=%d", name, wv.InFlight)
 		}
+	}
+}
+
+func TestContinuousBatching_MaxBatch3SlotsAndMultiSlotVRAMLRU(t *testing.T) {
+	tc := newTestCluster(t, func(cfg *Config) {
+		cfg.ShortSpillTokens = 8192
+		cfg.LongAffinityTokens = 16384
+		cfg.MaxAffinityQueue = 2
+	})
+
+	// Advertise max_batch=3 on all 3 backends and verify /health & /v1/stats expose continuous batching fields.
+	for i := 0; i < 3; i++ {
+		tc.backends[i].SetHealthHandler(func(w http.ResponseWriter, _ *http.Request) {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"status":        "ok",
+				"model":         "test-model-qwen",
+				"running":       false,
+				"running_slots": 0,
+				"max_batch":     3,
+				"waiting":       0,
+				"max_queue":     4,
+			})
+		})
+	}
+	probeCtx, probeCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	tc.router.ProbeAll(probeCtx)
+	probeCancel()
+
+	hs := tc.router.HealthSnapshot()
+	if hs.Workers[0].MaxBatch != 3 {
+		t.Fatalf("expected max_batch=3 from /health probe, got %+v", hs.Workers[0])
+	}
+
+	// 1. Place 1 session on each GPU first (uses empty slot 0 on gpu0, gpu1, gpu2).
+	makeSess := func(tag string, repeat int) []map[string]any {
+		return []map[string]any{
+			{"role": "system", "content": "sys"},
+			{"role": "user", "content": tag + " " + strings.Repeat("vram-slot-payload ", repeat)},
+		}
+	}
+	sA := makeSess("slotA", 300) // ~1.5K tokens (>=1024 so demotion parks it)
+	sB := makeSess("slotB", 300)
+	sC := makeSess("slotC", 300)
+	_, hA, _ := postChat(t, tc.server.URL, buildChatBody(t, sA, nil, nil), nil)
+	_, hB, _ := postChat(t, tc.server.URL, buildChatBody(t, sB, nil, nil), nil)
+	_, hC, _ := postChat(t, tc.server.URL, buildChatBody(t, sC, nil, nil), nil)
+	if hA.Get("X-Seppia-Worker") != "gpu0" || hB.Get("X-Seppia-Worker") != "gpu1" || hC.Get("X-Seppia-Worker") != "gpu2" {
+		t.Fatalf("expected spread across gpu0/1/2, got %s/%s/%s", hA.Get("X-Seppia-Worker"), hB.Get("X-Seppia-Worker"), hC.Get("X-Seppia-Worker"))
+	}
+
+	// 2. Add 6 more distinct sessions (total 9 = 3 slots x 3 GPUs): ZERO SSD evictions!
+	extraSessions := make([][]map[string]any, 6)
+	for i := 0; i < 6; i++ {
+		extraSessions[i] = makeSess(fmt.Sprintf("extra-%d", i), 300)
+		postChat(t, tc.server.URL, buildChatBody(t, extraSessions[i], nil, nil), nil)
+	}
+	hsFull := tc.router.HealthSnapshot()
+	for _, wv := range hsFull.Workers {
+		if wv.VRAMHotSlots != 3 || wv.SSDParkedPrefixes != 0 {
+			t.Fatalf("expected 3 hot VRAM slots and 0 SSD evictions on %s, got %+v", wv.Name, wv)
+		}
+	}
+	telFull := tc.router.TelemetrySnapshot()
+	if telFull.ActiveSessions != 9 || telFull.Workers["gpu0"].VRAMHotSlots != 3 || telFull.Workers["gpu0"].MaxBatch != 3 {
+		t.Fatalf("unexpected telemetry with 9 active VRAM slots: %+v", telFull)
+	}
+
+	// 3. Touch sA on gpu0 (making extraSessions[0] on gpu0 the LRU slot), then send 10th session ->
+	//    evicts ONLY the LRU slot on gpu0 into ssdParked while sA stays vram_hot!
+	sATurn2 := append(append([]map[string]any{}, sA...), map[string]any{"role": "assistant", "content": "ok"}, map[string]any{"role": "user", "content": "keep sA hot"})
+	_, hA2, _ := postChat(t, tc.server.URL, buildChatBody(t, sATurn2, nil, nil), nil)
+	if hA2.Get("X-Seppia-Worker") != "gpu0" || hA2.Get("X-Seppia-Route") != string(RouteVRAMHot) {
+		t.Fatalf("expected sA2 gpu0/vram_hot, got %s/%s", hA2.Get("X-Seppia-Worker"), hA2.Get("X-Seppia-Route"))
+	}
+	// Make gpu0 the oldest worker overall by touching gpu1 and gpu2.
+	postChat(t, tc.server.URL, buildChatBody(t, sB, nil, nil), nil)
+	postChat(t, tc.server.URL, buildChatBody(t, sC, nil, nil), nil)
+
+	sEvictor := makeSess("slot-evictor", 300)
+	_, hEv, _ := postChat(t, tc.server.URL, buildChatBody(t, sEvictor, nil, nil), nil)
+	if hEv.Get("X-Seppia-Worker") != "gpu0" {
+		t.Fatalf("expected evictor on LRU gpu0, got %s", hEv.Get("X-Seppia-Worker"))
+	}
+	hsAfterEvict := tc.router.HealthSnapshot()
+	if hsAfterEvict.Workers[0].VRAMHotSlots != 3 || hsAfterEvict.Workers[0].SSDParkedPrefixes == 0 {
+		t.Fatalf("expected gpu0 to stay at 3 vram_hot_slots and park 1 evicted LRU slot, got %+v", hsAfterEvict.Workers[0])
+	}
+	// sA MUST still be vram_hot on gpu0, while evicted extraSessions[0] returns via ssd_parked on gpu0!
+	_, hA3, _ := postChat(t, tc.server.URL, buildChatBody(t, sA, nil, nil), nil)
+	if hA3.Get("X-Seppia-Worker") != "gpu0" || hA3.Get("X-Seppia-Route") != string(RouteVRAMHot) {
+		t.Fatalf("expected sA still vram_hot on gpu0, got %s/%s", hA3.Get("X-Seppia-Worker"), hA3.Get("X-Seppia-Route"))
+	}
+	_, hE0, _ := postChat(t, tc.server.URL, buildChatBody(t, extraSessions[0], nil, nil), nil)
+	if hE0.Get("X-Seppia-Worker") != "gpu0" || hE0.Get("X-Seppia-Route") != string(RouteSSDParked) {
+		t.Fatalf("expected evicted LRU slot extra-0 to return via gpu0/ssd_parked, got %s/%s", hE0.Get("X-Seppia-Worker"), hE0.Get("X-Seppia-Route"))
+	}
+
+	// 4. Continuous batching concurrency on gpu0 (max_batch=3):
+	//    Requests 1, 2, 3 matching a long prompt admit immediately (vram_hot),
+	//    Requests 4, 5 wait (queued=0,1 < MaxAffinityQueue=2 => vram_hot_wait),
+	//    Request 6 spills (queued=2 >= MaxAffinityQueue=2 => spill_busy).
+	//    Meanwhile a brand-new unrelated session still prefers truly idle gpu1 (load == 0).
+	longSess := makeSess("cb-long", 4500) // ~20K tokens
+	_, hInitLong, _ := postChat(t, tc.server.URL, buildChatBody(t, longSess, nil, nil), nil)
+	targetName := hInitLong.Get("X-Seppia-Worker")
+	var targetBackend *mockBackend
+	for _, b := range tc.backends {
+		if b.name == targetName {
+			targetBackend = b
+		}
+	}
+
+	entered := make(chan struct{}, 8)
+	release := make(chan struct{})
+	targetBackend.SetChatHandler(func(w http.ResponseWriter, r *http.Request, _ []byte) {
+		entered <- struct{}{}
+		select {
+		case <-release:
+		case <-r.Context().Done():
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"id": "cb", "choices": []any{}})
+	})
+
+	headers := make([]chan http.Header, 5)
+	for i := 0; i < 5; i++ {
+		idx := i
+		headers[idx] = make(chan http.Header, 1)
+		go func() {
+			m := append(append([]map[string]any{}, longSess...), map[string]any{"role": "assistant", "content": "a"}, map[string]any{"role": "user", "content": fmt.Sprintf("u%d", idx)})
+			_, hdr, _ := postChat(t, tc.server.URL, buildChatBody(t, m, nil, nil), nil)
+			headers[idx] <- hdr
+		}()
+		<-entered
+		if idx == 0 {
+			// While target has load=1 (< max_batch=3), a brand-new unrelated session must still prefer a truly idle GPU (load == 0).
+			_, hBrandNew, _ := postChat(t, tc.server.URL, buildChatBody(t, makeSess("brand-new-b1", 20), nil, nil), nil)
+			if hBrandNew.Get("X-Seppia-Worker") == targetName || hBrandNew.Get("X-Seppia-Route") != string(RouteIdleLRU) {
+				t.Fatalf("expected brand-new session to prefer truly idle GPU (load=0), got %s/%s (busy=%s)",
+					hBrandNew.Get("X-Seppia-Worker"), hBrandNew.Get("X-Seppia-Route"), targetName)
+			}
+		}
+	}
+
+	// 6th request on targetName (load=5 => queued=2 >= MaxAffinityQueue=2) must spill_busy to an idle GPU!
+	m6 := append(append([]map[string]any{}, longSess...), map[string]any{"role": "assistant", "content": "a"}, map[string]any{"role": "user", "content": "u6"})
+	_, h6, _ := postChat(t, tc.server.URL, buildChatBody(t, m6, nil, nil), nil)
+	if h6.Get("X-Seppia-Worker") == targetName || h6.Get("X-Seppia-Route") != string(RouteSpillBusy) {
+		t.Fatalf("expected 6th request to spill_busy off %s, got %s/%s", targetName, h6.Get("X-Seppia-Worker"), h6.Get("X-Seppia-Route"))
+	}
+
+	close(release)
+	for i := 0; i < 5; i++ {
+		h := <-headers[i]
+		wantRoute := RouteVRAMHot
+		if i >= 3 {
+			wantRoute = RouteVRAMHotWait
+		}
+		if h.Get("X-Seppia-Worker") != targetName || h.Get("X-Seppia-Route") != string(wantRoute) {
+			t.Fatalf("req %d expected %s/%s, got %s/%s", i, targetName, wantRoute, h.Get("X-Seppia-Worker"), h.Get("X-Seppia-Route"))
+		}
+	}
+}
+
+func TestInflightPrefixCoalescing_CooperativeFork(t *testing.T) {
+	tc := newTestCluster(t, nil)
+	for i := 0; i < 3; i++ {
+		tc.backends[i].SetHealthHandler(func(w http.ResponseWriter, _ *http.Request) {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"status": "ok", "model": "test-model-qwen", "running": false, "running_slots": 0, "max_batch": 3, "waiting": 0, "max_queue": 4,
+			})
+		})
+	}
+	probeCtx, probeCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	tc.router.ProbeAll(probeCtx)
+	probeCancel()
+
+	entered := make([]chan struct{}, 3)
+	release := make([]chan struct{}, 3)
+	for i := 0; i < 3; i++ {
+		idx := i
+		entered[idx] = make(chan struct{}, 8)
+		release[idx] = make(chan struct{})
+		tc.backends[idx].SetChatHandler(func(w http.ResponseWriter, r *http.Request, _ []byte) {
+			entered[idx] <- struct{}{}
+			select {
+			case <-release[idx]:
+			case <-r.Context().Done():
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"id": "fork", "choices": []any{}})
+		})
+	}
+
+	// Shared >=2048-token prefix (e.g., repo context) + divergent per-agent tasks.
+	sharedContext := strings.Repeat("shared-repo-context-block ", 500) // ~3.2K est tokens >= 2048
+	makeForkReq := func(task string) []byte {
+		return buildChatBody(t, []map[string]any{
+			{"role": "system", "content": "coding-agent"},
+			{"role": "user", "content": sharedContext},
+			{"role": "user", "content": task},
+		}, nil, nil)
+	}
+
+	// Launch 3 concurrent forks: gpu0 has max_batch=3 and has NOT committed vramSlots yet,
+	// so Request 2 and Request 3 must coalesce onto gpu0 via inflightPrefixes!
+	hdrs := make([]chan http.Header, 4)
+	for i := 0; i < 3; i++ {
+		idx := i
+		hdrs[idx] = make(chan http.Header, 1)
+		go func() {
+			_, h, _ := postChat(t, tc.server.URL, makeForkReq(fmt.Sprintf("agent-task-%d", idx)), nil)
+			hdrs[idx] <- h
+		}()
+		<-entered[0] // Proves all 3 landed on gpu0!
+	}
+
+	// 4th concurrent fork: gpu0 now has load=3 == max_batch=3 (no free slot!), so it overflows to idle gpu1!
+	hdrs[3] = make(chan http.Header, 1)
+	go func() {
+		_, h, _ := postChat(t, tc.server.URL, makeForkReq("agent-task-3"), nil)
+		hdrs[3] <- h
+	}()
+	<-entered[1]
+
+	for i := 0; i < 3; i++ {
+		close(release[i])
+	}
+	h0 := <-hdrs[0]
+	h1 := <-hdrs[1]
+	h2 := <-hdrs[2]
+	h3 := <-hdrs[3]
+	if h0.Get("X-Seppia-Worker") != "gpu0" || h0.Get("X-Seppia-Route") != string(RouteIdleLRU) {
+		t.Fatalf("req 0 expected gpu0/idle_lru, got %s/%s", h0.Get("X-Seppia-Worker"), h0.Get("X-Seppia-Route"))
+	}
+	if h1.Get("X-Seppia-Worker") != "gpu0" || h1.Get("X-Seppia-Route") != string(RouteVRAMHot) {
+		t.Fatalf("req 1 expected gpu0/vram_hot (in-flight coalesce), got %s/%s", h1.Get("X-Seppia-Worker"), h1.Get("X-Seppia-Route"))
+	}
+	if h2.Get("X-Seppia-Worker") != "gpu0" || h2.Get("X-Seppia-Route") != string(RouteVRAMHot) {
+		t.Fatalf("req 2 expected gpu0/vram_hot (in-flight coalesce), got %s/%s", h2.Get("X-Seppia-Worker"), h2.Get("X-Seppia-Route"))
+	}
+	if h3.Get("X-Seppia-Worker") != "gpu1" || h3.Get("X-Seppia-Route") != string(RouteIdleLRU) {
+		t.Fatalf("req 3 expected gpu1/idle_lru overflow once gpu0 full, got %s/%s", h3.Get("X-Seppia-Worker"), h3.Get("X-Seppia-Route"))
+	}
+
+	// Verify inflightPrefixes map is completely drained (zero refcount leaks).
+	tc.router.mu.Lock()
+	for _, w := range tc.router.workers {
+		if len(w.inflightPrefixes) != 0 {
+			tc.router.mu.Unlock()
+			t.Fatalf("worker %s leaked inflightPrefixes: %v", w.Name, w.inflightPrefixes)
+		}
+	}
+	tc.router.mu.Unlock()
+}
+
+func TestHealthFlappingHysteresisAndFastClose(t *testing.T) {
+	tc := newTestCluster(t, func(cfg *Config) {
+		cfg.HealthInterval = 20 * time.Millisecond
+	})
+
+	// Seed a >=1024-token Responses session + respOwner on gpu0.
+	respBody := mustMarshalJSON(t, map[string]any{
+		"instructions": "sys",
+		"input":        "flap-test " + strings.Repeat("payload ", 700),
+	})
+	_, hSeed, rawSeed := postJSON(t, tc.server.URL+"/v1/responses", respBody, nil)
+	if hSeed.Get("X-Seppia-Worker") != "gpu0" {
+		t.Fatalf("expected seed on gpu0, got %s", hSeed.Get("X-Seppia-Worker"))
+	}
+	var seedObj struct {
+		ID string `json:"id"`
+	}
+	_ = json.Unmarshal(rawSeed, &seedObj)
+
+	// 1 transient HTTP 500 health probe failure must NOT mark gpu0 unhealthy or wipe vramSlots / respOwners!
+	tc.backends[0].SetHealthHandler(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = io.WriteString(w, "transient overload")
+	})
+	tc.router.probeWorker(context.Background(), tc.router.workers[0])
+	hs1 := tc.router.HealthSnapshot()
+	if !hs1.Workers[0].Healthy {
+		t.Fatalf("single transient health failure should not mark gpu0 unhealthy: %+v", hs1.Workers[0])
+	}
+
+	// Recovery on next probe resets healthFailures and keeps vramSlots + respOwners intact!
+	tc.backends[0].SetHealthHandler(nil)
+	tc.router.probeWorker(context.Background(), tc.router.workers[0])
+	hsRec := tc.router.HealthSnapshot()
+	if !hsRec.Workers[0].Healthy || hsRec.Workers[0].VRAMHotSlots != 1 {
+		t.Fatalf("expected gpu0 healthy with intact vram_hot_slots=1 after transient blip, got %+v", hsRec.Workers[0])
+	}
+	if _, _, okHealthy, found := tc.router.LookupResponseOwner(seedObj.ID); !found || !okHealthy {
+		t.Fatalf("transient health blip should not purge respOwners")
+	}
+
+	// 2 consecutive health probe failures MUST mark gpu0 unhealthy, and subsequent recovery demotes VRAM & purges respOwners.
+	tc.backends[0].SetHealthHandler(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	})
+	tc.router.probeWorker(context.Background(), tc.router.workers[0])
+	if !tc.router.HealthSnapshot().Workers[0].Healthy {
+		t.Fatalf("1st failure after reset should still keep gpu0 healthy")
+	}
+	tc.router.probeWorker(context.Background(), tc.router.workers[0])
+	if tc.router.HealthSnapshot().Workers[0].Healthy {
+		t.Fatalf("2nd consecutive failure must mark gpu0 unhealthy")
+	}
+
+	tc.backends[0].SetHealthHandler(nil)
+	tc.router.probeWorker(context.Background(), tc.router.workers[0])
+	hsAfterRealDown := tc.router.HealthSnapshot()
+	if !hsAfterRealDown.Workers[0].Healthy || hsAfterRealDown.Workers[0].VRAMHotSlots != 0 || hsAfterRealDown.Workers[0].SSDParkedPrefixes == 0 {
+		t.Fatalf("expected recovery after real outage to demote vramSlots->ssdParked, got %+v", hsAfterRealDown.Workers[0])
+	}
+	if _, _, _, found := tc.router.LookupResponseOwner(seedObj.ID); found {
+		t.Fatalf("expected recovery after real outage to purge respOwners")
+	}
+
+	// Verify Close() cancels an in-flight slow /health probe promptly (<400ms, not 2s timeout).
+	hungEntered := make(chan struct{}, 2)
+	bSlow := newMockBackend("slow0")
+	defer bSlow.Close()
+	bSlow.SetHealthHandler(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case hungEntered <- struct{}{}:
+		default:
+		}
+		select {
+		case <-time.After(5 * time.Second):
+		case <-r.Context().Done():
+		}
+	})
+	cfgSlow := DefaultConfig()
+	cfgSlow.HealthInterval = 10 * time.Millisecond
+	cfgSlow.Backends = []BackendConfig{{Name: "slow0", URL: bSlow.server.URL}}
+	rSlow, err := NewRouter(cfgSlow, nil)
+	if err != nil {
+		t.Fatalf("NewRouter slow: %v", err)
+	}
+	rSlow.StartHealthLoop()
+	<-hungEntered
+
+	t0 := time.Now()
+	if err := rSlow.Close(); err != nil {
+		t.Fatalf("rSlow.Close: %v", err)
+	}
+	if elapsed := time.Since(t0); elapsed > 500*time.Millisecond {
+		t.Fatalf("Router.Close() blocked %s waiting for hung health probe (expected fast cancel)", elapsed)
+	}
+}
+
+func TestLongSSDParkedBeatsShortVRAMHot(t *testing.T) {
+	tc := newTestCluster(t, func(cfg *Config) {
+		cfg.ShortSpillTokens = 8192
+		cfg.LongAffinityTokens = 16384
+	})
+
+	fp := Fingerprint{
+		Prefixes: []PrefixEntry{
+			{Hash: "shared-short-root", EstTokens: 3000, MsgIdx: 1},
+			{Hash: "deep-ssd-turn", EstTokens: 40000, MsgIdx: 8},
+		},
+		TotalEstTokens: 41000,
+	}
+
+	now := time.Now()
+	tc.router.mu.Lock()
+	tc.router.workers[0].vramSlots = []vramSlot{{
+		rootHash:    "shared-short-root",
+		prefixes:    map[string]int{"shared-short-root": 3000},
+		lastUsedSeq: 10,
+	}}
+	tc.router.workers[1].ssdParked.Put("deep-ssd-turn", 40000, now)
+	tc.router.mu.Unlock()
+
+	sel, err := tc.router.Select(fp, nil)
+	if err != nil {
+		t.Fatalf("Select: %v", err)
+	}
+	tc.router.ReleaseReservation(sel.Worker, sel.InflightHashes...)
+	if sel.Worker.Name != "gpu1" || sel.Route != RouteSSDParked {
+		t.Fatalf("expected 40K ssd_parked on gpu1 to beat 3K vram_hot on gpu0, got %s/%s", sel.Worker.Name, sel.Route)
+	}
+
+	// Counter-case: 35K VRAM-hot vs 40K SSD-parked (40K <= 35K + 8K) must stay on VRAM-hot gpu0!
+	fpClose := Fingerprint{
+		Prefixes: []PrefixEntry{
+			{Hash: "vram-35k", EstTokens: 35000, MsgIdx: 7},
+			{Hash: "deep-ssd-turn", EstTokens: 40000, MsgIdx: 8},
+		},
+		TotalEstTokens: 41000,
+	}
+	tc.router.mu.Lock()
+	tc.router.workers[0].vramSlots = []vramSlot{{
+		rootHash:    "vram-35k",
+		prefixes:    map[string]int{"vram-35k": 35000},
+		lastUsedSeq: 11,
+	}}
+	tc.router.mu.Unlock()
+
+	sel2, err := tc.router.Select(fpClose, nil)
+	if err != nil {
+		t.Fatalf("Select close: %v", err)
+	}
+	tc.router.ReleaseReservation(sel2.Worker, sel2.InflightHashes...)
+	if sel2.Worker.Name != "gpu0" || sel2.Route != RouteVRAMHot {
+		t.Fatalf("expected 35K vram_hot on gpu0 to beat 40K ssd_parked (within ShortSpillTokens), got %s/%s", sel2.Worker.Name, sel2.Route)
+	}
+}
+
+func newMockBackendOnAddr(t *testing.T, name, listenAddr string) *mockBackend {
+	t.Helper()
+	ln, err := net.Listen("tcp", listenAddr)
+	if err != nil {
+		t.Skipf("cannot bind %s on this host: %v", listenAddr, err)
+	}
+	mb := &mockBackend{
+		name:            name,
+		model:           "test-model-qwen",
+		maxQueue:        4,
+		storedResponses: make(map[string]map[string]any),
+	}
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(mb.serveHTTP))
+	srv.Listener = ln
+	srv.Start()
+	mb.server = srv
+	return mb
+}
+
+func TestPerHostSSDRestoreSemaphoresRunInParallel(t *testing.T) {
+	bHostA0 := newMockBackendOnAddr(t, "hostA-gpu0", "127.0.0.1:0")
+	bHostA1 := newMockBackendOnAddr(t, "hostA-gpu1", "127.0.0.1:0")
+	bHostB0 := newMockBackendOnAddr(t, "hostB-gpu0", "127.0.0.2:0")
+	defer bHostA0.Close()
+	defer bHostA1.Close()
+	defer bHostB0.Close()
+
+	cfg := DefaultConfig()
+	cfg.MaxConcurrentSSDRestores = 1
+	cfg.Backends = []BackendConfig{
+		{Name: "hostA-gpu0", URL: bHostA0.server.URL},
+		{Name: "hostA-gpu1", URL: bHostA1.server.URL},
+		{Name: "hostB-gpu0", URL: bHostB0.server.URL},
+	}
+	router, err := NewRouter(cfg, nil)
+	if err != nil {
+		t.Fatalf("NewRouter: %v", err)
+	}
+	defer router.Close()
+	proxy := NewProxy(router, cfg, nil)
+	defer proxy.CloseIdleConnections()
+	srv := httptest.NewServer(proxy)
+	defer srv.Close()
+
+	make70K := func(tag string) []map[string]any {
+		return []map[string]any{
+			{"role": "system", "content": "sys"},
+			{"role": "user", "content": tag + " " + strings.Repeat("x", 280*1024)}, // ~70K tokens >= 65536
+		}
+	}
+	sA0 := make70K("hA0")
+	sA1 := make70K("hA1")
+	sB0 := make70K("hB0")
+	fpA0 := FingerprintRequest(buildChatBody(t, sA0, nil, nil), "")
+	fpA1 := FingerprintRequest(buildChatBody(t, sA1, nil, nil), "")
+	fpB0 := FingerprintRequest(buildChatBody(t, sB0, nil, nil), "")
+
+	now := time.Now()
+	router.mu.Lock()
+	router.workers[0].ssdParked.Put(fpA0.RootHash(), 70000, now)
+	router.workers[1].ssdParked.Put(fpA1.RootHash(), 70000, now)
+	router.workers[2].ssdParked.Put(fpB0.RootHash(), 70000, now)
+	router.mu.Unlock()
+
+	enteredA0 := make(chan struct{}, 2)
+	enteredA1 := make(chan struct{}, 2)
+	enteredB0 := make(chan struct{}, 2)
+	releaseA0 := make(chan struct{})
+	releaseB0 := make(chan struct{})
+
+	makeSSEHold := func(entered chan struct{}, rel chan struct{}) func(http.ResponseWriter, *http.Request, []byte) {
+		return func(w http.ResponseWriter, r *http.Request, _ []byte) {
+			entered <- struct{}{}
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			fl := w.(http.Flusher)
+			_, _ = io.WriteString(w, ": hydrating\n\n")
+			fl.Flush()
+			select {
+			case <-rel:
+			case <-r.Context().Done():
+				return
+			}
+			_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n")
+			_, _ = io.WriteString(w, "data: [DONE]\n\n")
+			fl.Flush()
+		}
+	}
+	bHostA0.SetChatHandler(makeSSEHold(enteredA0, releaseA0))
+	bHostB0.SetChatHandler(makeSSEHold(enteredB0, releaseB0))
+	bHostA1.SetChatHandler(func(w http.ResponseWriter, _ *http.Request, _ []byte) {
+		enteredA1 <- struct{}{}
+		writeJSON(w, http.StatusOK, map[string]any{"id": "a1", "choices": []any{}})
+	})
+
+	var wg sync.WaitGroup
+	// 1. Start 70K SSD restore on hostA-gpu0 (fills hostA sem 1/1).
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		postChat(t, srv.URL, buildChatBody(t, sA0, nil, map[string]any{"stream": true}), nil)
+	}()
+	<-enteredA0
+
+	// 2. Concurrently start 70K SSD restore on hostB-gpu0 (different host 127.0.0.2!) -> MUST enter immediately!
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		postChat(t, srv.URL, buildChatBody(t, sB0, nil, map[string]any{"stream": true}), nil)
+	}()
+	select {
+	case <-enteredB0:
+	case <-time.After(1 * time.Second):
+		t.Fatalf("hostB-gpu0 SSD restore was erroneously blocked by hostA's semaphore!")
+	}
+
+	// 3. Concurrently start 70K SSD restore on hostA-gpu1 (SAME host 127.0.0.1!) -> MUST block until hostA-gpu0 decodes!
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		postChat(t, srv.URL, buildChatBody(t, sA1, nil, nil), nil)
+	}()
+	select {
+	case <-enteredA1:
+		t.Fatalf("hostA-gpu1 bypassed hostA's per-host SSD semaphore!")
+	case <-time.After(120 * time.Millisecond):
+	}
+
+	close(releaseA0)
+	select {
+	case <-enteredA1:
+	case <-time.After(1 * time.Second):
+		t.Fatalf("hostA-gpu1 did not proceed after hostA-gpu0 released hostA semaphore")
+	}
+	close(releaseB0)
+	wg.Wait()
+}
+
+func TestStreamingJSONUnescaperBitIdenticalParityAndToolsCache(t *testing.T) {
+	refHash := func(tag string, raw []byte) (string, int64) {
+		h := sha256.New()
+		writeTag := func(b []byte) {
+			var lenBuf [8]byte
+			_, _ = h.Write([]byte(tag))
+			_, _ = h.Write([]byte{':'})
+			binary.BigEndian.PutUint64(lenBuf[:], uint64(len(b)))
+			_, _ = h.Write(lenBuf[:])
+			_, _ = h.Write(b)
+			_, _ = h.Write([]byte{0})
+		}
+		if len(raw) >= 2 && raw[0] == '"' && raw[len(raw)-1] == '"' {
+			inner := raw[1 : len(raw)-1]
+			if bytes.IndexByte(inner, '\\') < 0 {
+				writeTag(inner)
+				return hex.EncodeToString(h.Sum(nil)), int64(len(inner))
+			}
+			var s string
+			if err := json.Unmarshal(raw, &s); err == nil {
+				writeTag([]byte(s))
+				return hex.EncodeToString(h.Sum(nil)), int64(len(s))
+			}
+		}
+		writeTag(raw)
+		return hex.EncodeToString(h.Sum(nil)), int64(len(raw))
+	}
+
+	cases := []struct {
+		name string
+		raw  []byte
+	}{
+		{"plain", []byte(`"hello world"`)},
+		{"common_escapes", []byte(`"line1\n\t\"quoted\"\\slash\/\b\f\r"`)},
+		{"bmp_unicode", []byte(`"\u0000\u001f\u0041\u00e9\u65e5\uffff"`)},
+		{"surrogate_pairs", []byte(`"rocket:\uD83D\uDE80 party:\uD83C\uDF89"`)},
+		{"lone_high_surrogate", []byte(`"lone:\uD83D end"`)},
+		{"high_then_ascii", []byte(`"bad:\uD83D\u0041 ok"`)},
+		{"double_high_then_low", []byte(`"seq:\uD83D\uD83D\uDE80!"`)},
+		{"lone_low_surrogate", []byte(`"low:\uDE80!"`)},
+		{"raw_utf8_and_escapes", []byte("\"café — 日本語 — 🚀\\n\\\"ok\\\"\"")},
+		{"invalid_raw_utf8_fallback", []byte("\"bad\xff\xfe\\n\"")},
+		{"malformed_escape_fallback", []byte(`"bad\xescape"`)},
+		{"truncated_u_fallback", []byte(`"bad\u12"`)},
+		{"long_2pass_gt4k", []byte(`"` + strings.Repeat(`code\n\t\"diff\" \uD83D\uDE80 café 日本語 `, 200) + `"`)},
+		{"long_2pass_with_lone_surrogate", []byte(`"` + strings.Repeat(`abc\n`, 1200) + `\uD83D\u0041\uDE80` + `"`)},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ph := acquirePrefixHasher()
+			gotN := hashJSONStringSlice(ph, "cstr", tc.raw)
+			gotHash := hex.EncodeToString(ph.sum(nil))
+			releasePrefixHasher(ph)
+
+			wantHash, wantN := refHash("cstr", tc.raw)
+			if gotHash != wantHash || gotN != wantN {
+				t.Fatalf("mismatch for %s: got (%s, %d) want (%s, %d)", tc.name, gotHash, gotN, wantHash, wantN)
+			}
+		})
+	}
+
+	// Verify canonicalization with <, >, &, numbers + bounded tools cache (>64 distinct entries).
+	t1 := []byte(`{"tools":[{"z":"a<b>c&d","n":1.0,"a":true}],"messages":[{"role":"user","content":"hi"}]}`)
+	t2 := []byte(`{"tools":[{"a":true,"n":1.0,"z":"a<b>c&d"}],"messages":[{"role":"user","content":"hi"}]}`)
+	if FingerprintRequest(t1, "").RootHash() != FingerprintRequest(t2, "").RootHash() {
+		t.Fatalf("tools canonicalization mismatch on special chars/numbers")
+	}
+	for i := 0; i < 80; i++ {
+		raw := []byte(fmt.Sprintf(`{"tools":[{"name":"t%d","x":%d}],"messages":[{"role":"user","content":"u"}]}`, i, i))
+		fp := FingerprintRequest(raw, "")
+		if fp.Empty() {
+			t.Fatalf("empty fingerprint at i=%d", i)
+		}
+	}
+	defaultToolsCanonCache.mu.Lock()
+	cacheLen := len(defaultToolsCanonCache.index)
+	defaultToolsCanonCache.mu.Unlock()
+	if cacheLen > toolsCanonCacheCap {
+		t.Fatalf("tools cache exceeded cap %d: got %d", toolsCanonCacheCap, cacheLen)
+	}
+}
+
+func TestStaleHealthProbeDuringNewTurnAnd503SaturationRouting(t *testing.T) {
+	tc := newTestCluster(t, nil)
+
+	// Part A: Stale /health probe started during Turn 1 (reporting waiting=3), Turn 1 finishes
+	// and Turn 2 starts (inFlight=1, stateSeq advanced) BEFORE stale probe returns -> must NOT
+	// overwrite Turn 2's remoteWaiting with stale waiting=3!
+	healthEntered := make(chan struct{}, 2)
+	healthRelease := make(chan struct{})
+	tc.backends[0].SetHealthHandler(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case healthEntered <- struct{}{}:
+		default:
+		}
+		select {
+		case <-healthRelease:
+		case <-r.Context().Done():
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"status": "ok", "model": "test-model-qwen", "running": true, "running_slots": 1, "max_batch": 1, "waiting": 3, "max_queue": 4,
+		})
+	})
+
+	turnEntered := make(chan struct{}, 4)
+	turnRelease1 := make(chan struct{})
+	turnRelease2 := make(chan struct{})
+	var reqNum atomic.Int32
+	tc.backends[0].SetChatHandler(func(w http.ResponseWriter, r *http.Request, _ []byte) {
+		n := reqNum.Add(1)
+		turnEntered <- struct{}{}
+		if n == 1 {
+			<-turnRelease1
+		} else {
+			<-turnRelease2
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"id": fmt.Sprintf("t%d", n), "choices": []any{}})
+	})
+
+	sess := []map[string]any{{"role": "user", "content": "state-seq-test"}}
+	done1 := make(chan struct{})
+	go func() {
+		postChat(t, tc.server.URL, buildChatBody(t, sess, nil, nil), nil)
+		close(done1)
+	}()
+	<-turnEntered
+
+	// Launch health probe during Turn 1.
+	probeDone := make(chan struct{})
+	go func() {
+		tc.router.probeWorker(context.Background(), tc.router.workers[0])
+		close(probeDone)
+	}()
+	<-healthEntered
+
+	// Finish Turn 1, then immediately start Turn 2 (so gpu0.inFlight == 1 while stateSeq advanced!).
+	close(turnRelease1)
+	<-done1
+
+	done2 := make(chan struct{})
+	go func() {
+		postChat(t, tc.server.URL, buildChatBody(t, sess, nil, nil), nil)
+		close(done2)
+	}()
+	<-turnEntered
+
+	// Now let stale probe return!
+	close(healthRelease)
+	<-probeDone
+
+	tel := tc.router.TelemetrySnapshot()
+	if tel.Workers["gpu0"].RemoteWaiting != 0 {
+		t.Fatalf("stale health probe overwrote active Turn 2 remote_waiting=%d (want 0)", tel.Workers["gpu0"].RemoteWaiting)
+	}
+	close(turnRelease2)
+	<-done2
+
+	// Part B: 503 queue-full calls MarkQueueFull so concurrent/immediate requests route around gpu0!
+	tc503 := newTestCluster(t, nil)
+	var gpu0Hits atomic.Int32
+	tc503.backends[0].SetChatHandler(func(w http.ResponseWriter, _ *http.Request, _ []byte) {
+		gpu0Hits.Add(1)
+		writeOpenAIError(w, http.StatusServiceUnavailable, "queue full")
+	})
+
+	code1, h1, _ := postChat(t, tc503.server.URL, buildChatBody(t, []map[string]any{{"role": "user", "content": "hit-503-first"}}, nil, nil), nil)
+	if code1 != http.StatusOK || h1.Get("X-Seppia-Worker") != "gpu1" || h1.Get("X-Seppia-Route") != string(RouteFailover) {
+		t.Fatalf("expected failover to gpu1 after gpu0 503, got %d %s/%s", code1, h1.Get("X-Seppia-Worker"), h1.Get("X-Seppia-Route"))
+	}
+	hitsAfterFirst := gpu0Hits.Load()
+
+	// Next brand-new request BEFORE any health tick must route directly to idle gpu2 without hitting saturated gpu0!
+	code2, h2, _ := postChat(t, tc503.server.URL, buildChatBody(t, []map[string]any{{"role": "user", "content": "avoid-saturated-gpu0"}}, nil, nil), nil)
+	if code2 != http.StatusOK || h2.Get("X-Seppia-Worker") != "gpu2" {
+		t.Fatalf("expected direct route to idle gpu2 avoiding saturated gpu0, got %d %s/%s", code2, h2.Get("X-Seppia-Worker"), h2.Get("X-Seppia-Route"))
+	}
+	if gpu0Hits.Load() != hitsAfterFirst {
+		t.Fatalf("saturated gpu0 was hit again before health tick: before=%d after=%d", hitsAfterFirst, gpu0Hits.Load())
+	}
+}
+
+func TestCompactAffinityStateAndNoPerTurnSaveChurn(t *testing.T) {
+	stateFile := filepath.Join(t.TempDir(), "affinity.json")
+	tc := newTestCluster(t, func(cfg *Config) {
+		cfg.StateFile = stateFile
+	})
+
+	sess := []map[string]any{
+		{"role": "system", "content": "sys"},
+		{"role": "user", "content": "compact-state " + strings.Repeat("word ", 1000)},
+	}
+	postChat(t, tc.server.URL, buildChatBody(t, sess, nil, nil), nil)
+	triggersAfterTurn1 := tc.router.saveTriggersCount()
+	if triggersAfterTurn1 != 1 {
+		t.Fatalf("expected 1 async save trigger for new >=1024-token session, got %d", triggersAfterTurn1)
+	}
+
+	// Incremental Turn 2 on the same in-VRAM session must NOT trigger another async state save (no fsync churn!).
+	sessT2 := append(append([]map[string]any{}, sess...),
+		map[string]any{"role": "assistant", "content": "ok"},
+		map[string]any{"role": "user", "content": "incremental turn 2"},
+	)
+	postChat(t, tc.server.URL, buildChatBody(t, sessT2, nil, nil), nil)
+	if got := tc.router.saveTriggersCount(); got != triggersAfterTurn1 {
+		t.Fatalf("incremental in-VRAM turn unexpectedly triggered async state save churn: before=%d after=%d", triggersAfterTurn1, got)
+	}
+
+	// Synchronous SaveState produces compact (non-indented) valid JSON.
+	if err := tc.router.SaveState(); err != nil {
+		t.Fatalf("SaveState: %v", err)
+	}
+	raw, err := os.ReadFile(stateFile)
+	if err != nil {
+		t.Fatalf("ReadFile: %v", err)
+	}
+	if bytes.Contains(raw, []byte("\n  ")) {
+		t.Fatalf("expected compact affinity.json without MarshalIndent whitespace, got:\n%s", string(raw[:min(200, len(raw))]))
+	}
+	if !json.Valid(raw) {
+		t.Fatalf("affinity.json is not valid JSON")
+	}
+}
+
+func TestStaleKeepAliveRetry_OversizedSSELine_StatelessLeastLoaded(t *testing.T) {
+	// --- Part A1: Positive fast idle-close (<250ms) on reused keep-alive socket retries once on freshClient ---
+	var reqCount atomic.Int32
+	staleSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/health" {
+			writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "model": "m", "running": false, "max_queue": 4})
+			return
+		}
+		n := reqCount.Add(1)
+		if n == 2 {
+			hj, ok := w.(http.Hijacker)
+			if !ok {
+				t.Errorf("ResponseWriter does not support Hijacker")
+				return
+			}
+			conn, _, err := hj.Hijack()
+			if err != nil {
+				return
+			}
+			_ = conn.Close()
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"id": fmt.Sprintf("ok-%d", n), "choices": []any{}})
+	}))
+	defer staleSrv.Close()
+
+	cfg := DefaultConfig()
+	cfg.Backends = []BackendConfig{{Name: "gpu0", URL: staleSrv.URL}}
+	router, err := NewRouter(cfg, nil)
+	if err != nil {
+		t.Fatalf("NewRouter: %v", err)
+	}
+	defer router.Close()
+	proxy := NewProxy(router, cfg, nil)
+	defer proxy.CloseIdleConnections()
+	pSrv := httptest.NewServer(proxy)
+	defer pSrv.Close()
+
+	body := buildChatBody(t, []map[string]any{{"role": "user", "content": "keepalive-test"}}, nil, nil)
+	code1, _, _ := postChat(t, pSrv.URL, body, nil)
+	if code1 != http.StatusOK {
+		t.Fatalf("req 1 expected 200, got %d", code1)
+	}
+	code2, _, resp2 := postChat(t, pSrv.URL, body, nil)
+	if code2 != http.StatusOK || !bytes.Contains(resp2, []byte(`"ok-3"`)) {
+		t.Fatalf("stale keep-alive retry expected 200 ok-3, got %d %s", code2, string(resp2))
+	}
+
+	// --- Part A2: Negative mid-execution crash (>250ms after WroteRequest) on reused socket -> NO replay, NO failover to GPU 2 ---
+	var crash0Hits, crash1Hits atomic.Int32
+	crashSrv0 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/health" {
+			writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "model": "m", "running": false, "max_queue": 4})
+			return
+		}
+		n := crash0Hits.Add(1)
+		if n == 1 {
+			writeJSON(w, http.StatusOK, map[string]any{"id": "warm-1", "choices": []any{}})
+			return
+		}
+		// Simulate backend executing for >staleConnRetryWindow (250ms) then crashing before headers.
+		time.Sleep(320 * time.Millisecond)
+		if hj, ok := w.(http.Hijacker); ok {
+			if conn, _, err := hj.Hijack(); err == nil {
+				_ = conn.Close()
+			}
+		}
+	}))
+	defer crashSrv0.Close()
+	crashSrv1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/health" {
+			writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "model": "m", "running": false, "max_queue": 4})
+			return
+		}
+		crash1Hits.Add(1)
+		writeJSON(w, http.StatusOK, map[string]any{"id": "gpu1-unexpected", "choices": []any{}})
+	}))
+	defer crashSrv1.Close()
+
+	cfgCrash := DefaultConfig()
+	cfgCrash.Backends = []BackendConfig{
+		{Name: "gpu0", URL: crashSrv0.URL},
+		{Name: "gpu1", URL: crashSrv1.URL},
+	}
+	rCrash, err := NewRouter(cfgCrash, nil)
+	if err != nil {
+		t.Fatalf("NewRouter crash: %v", err)
+	}
+	defer rCrash.Close()
+	pCrash := NewProxy(rCrash, cfgCrash, nil)
+	defer pCrash.CloseIdleConnections()
+	sCrash := httptest.NewServer(pCrash)
+	defer sCrash.Close()
+
+	// Warm gpu0 keep-alive socket and pin session to gpu0.
+	cWarm, hWarm, _ := postChat(t, sCrash.URL, body, nil)
+	if cWarm != http.StatusOK || hWarm.Get("X-Seppia-Worker") != "gpu0" {
+		t.Fatalf("warm req expected 200 gpu0, got %d %s", cWarm, hWarm.Get("X-Seppia-Worker"))
+	}
+	// Request 2 reuses idle keep-alive socket, executes >250ms, then crashes -> must return 502 with NO replay and NO failover.
+	cMid, _, _ := postChat(t, sCrash.URL, body, nil)
+	if cMid != http.StatusBadGateway {
+		t.Fatalf("mid-execution crash expected 502, got %d", cMid)
+	}
+	if crash0Hits.Load() != 2 {
+		t.Fatalf("mid-execution crash must NOT replay on gpu0: got %d hits (want 2)", crash0Hits.Load())
+	}
+	if crash1Hits.Load() != 0 {
+		t.Fatalf("mid-execution crash must NOT failover to gpu1: got %d hits (want 0)", crash1Hits.Load())
+	}
+
+	// --- Part A3: Stale-retry freshClient ECONNREFUSED after request write must NOT cascade to GPU 2 ---
+	lnDead, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
+	var dead0Hits, dead1Hits atomic.Int32
+	deadSrv0 := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/health" {
+			writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "model": "m", "running": false, "max_queue": 4})
+			return
+		}
+		n := dead0Hits.Add(1)
+		if n == 1 {
+			writeJSON(w, http.StatusOK, map[string]any{"id": "warm-dead-1", "choices": []any{}})
+			return
+		}
+		// Close listening socket first so freshClient immediately sees ECONNREFUSED, then drop reused conn.
+		_ = lnDead.Close()
+		if hj, ok := w.(http.Hijacker); ok {
+			if conn, _, err := hj.Hijack(); err == nil {
+				_ = conn.Close()
+			}
+		}
+	}))
+	deadSrv0.Listener = lnDead
+	deadSrv0.Start()
+	defer deadSrv0.Close()
+
+	deadSrv1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/health" {
+			writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "model": "m", "running": false, "max_queue": 4})
+			return
+		}
+		dead1Hits.Add(1)
+		writeJSON(w, http.StatusOK, map[string]any{"id": "gpu1-cascade-forbidden", "choices": []any{}})
+	}))
+	defer deadSrv1.Close()
+
+	cfgDead := DefaultConfig()
+	cfgDead.Backends = []BackendConfig{
+		{Name: "gpu0", URL: deadSrv0.URL},
+		{Name: "gpu1", URL: deadSrv1.URL},
+	}
+	rDead, err := NewRouter(cfgDead, nil)
+	if err != nil {
+		t.Fatalf("NewRouter dead: %v", err)
+	}
+	defer rDead.Close()
+	pDead := NewProxy(rDead, cfgDead, nil)
+	defer pDead.CloseIdleConnections()
+	sDead := httptest.NewServer(pDead)
+	defer sDead.Close()
+
+	cDeadWarm, _, _ := postChat(t, sDead.URL, body, nil)
+	if cDeadWarm != http.StatusOK {
+		t.Fatalf("dead warm expected 200, got %d", cDeadWarm)
+	}
+	cDeadCrash, _, _ := postChat(t, sDead.URL, body, nil)
+	if cDeadCrash != http.StatusBadGateway {
+		t.Fatalf("post-write stale-retry dial failure expected 502, got %d", cDeadCrash)
+	}
+	if dead1Hits.Load() != 0 {
+		t.Fatalf("stale-retry failure after write must NOT cascade to gpu1: got %d hits", dead1Hits.Load())
+	}
+	if rDead.HealthSnapshot().Workers[0].Healthy {
+		t.Fatalf("expected gpu0 marked unhealthy after freshClient dial refusal")
+	}
+
+	// --- Part A4: Negative case: EOF on a brand-new connection (no pooled idle conn) must NOT retry ---
+	var freshHits atomic.Int32
+	freshDropSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		freshHits.Add(1)
+		if hj, ok := w.(http.Hijacker); ok {
+			if conn, _, err := hj.Hijack(); err == nil {
+				_ = conn.Close()
+			}
+		}
+	}))
+	defer freshDropSrv.Close()
+	cfgDrop := DefaultConfig()
+	cfgDrop.Backends = []BackendConfig{{Name: "drop0", URL: freshDropSrv.URL}}
+	rDrop, _ := NewRouter(cfgDrop, nil)
+	defer rDrop.Close()
+	pDrop := NewProxy(rDrop, cfgDrop, nil)
+	defer pDrop.CloseIdleConnections()
+	sDrop := httptest.NewServer(pDrop)
+	defer sDrop.Close()
+	codeDrop, _, _ := postChat(t, sDrop.URL, body, nil)
+	if codeDrop != http.StatusBadGateway || freshHits.Load() != 1 {
+		t.Fatalf("fresh-conn EOF must return 502 with 1 attempt (no unsafe replay), got code=%d hits=%d", codeDrop, freshHits.Load())
+	}
+
+	// --- Part B: sseInspector >2 MiB line overflow discards cleanly until newline and clears currentEvent ---
+	insp := newSSEInspector(protoOpenAIChat)
+	oversized := "data: " + strings.Repeat("a", maxNonStreamSniffBytes+64*1024) + `{"error":"must-not-parse"}[DONE]` + "\n"
+	for off := 0; off < len(oversized); off += 32 * 1024 {
+		end := off + 32*1024
+		if end > len(oversized) {
+			end = len(oversized)
+		}
+		insp.Feed([]byte(oversized[off:end]))
+	}
+	if insp.SawSSEError() || insp.SawDone() {
+		t.Fatalf("oversized >2 MiB line corrupted sseInspector state: err=%v done=%v", insp.SawSSEError(), insp.SawDone())
+	}
+	insp.Feed([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"real\"}}]}\n"))
+	insp.Feed([]byte("data: {\"choices\":[],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":20,\"prompt_tokens_details\":{\"cached_tokens\":80}}}\n"))
+	insp.Feed([]byte("data: [DONE]\n\n"))
+	insp.Finalize()
+	u, okUsage := insp.TakeUsage()
+	if !insp.SawRealDecode() || !insp.SawDone() || insp.SawSSEError() || !okUsage || u.promptTokens != 100 || u.cachedTokens != 80 {
+		t.Fatalf("lines following oversized SSE line failed to parse cleanly: decode=%v done=%v err=%v usage=%+v ok=%v",
+			insp.SawRealDecode(), insp.SawDone(), insp.SawSSEError(), u, okUsage)
+	}
+
+	// Verify currentEvent is cleared on >2 MiB line overflow so a prior "event: error" does not poison the next frame.
+	inspAnthro := newSSEInspector(protoAnthropic)
+	inspAnthro.Feed([]byte("event: error\n"))
+	oversizedAnthro := "data: " + strings.Repeat("b", maxNonStreamSniffBytes+64*1024) + "\n"
+	for off := 0; off < len(oversizedAnthro); off += 32 * 1024 {
+		end := off + 32*1024
+		if end > len(oversizedAnthro) {
+			end = len(oversizedAnthro)
+		}
+		inspAnthro.Feed([]byte(oversizedAnthro[off:end]))
+	}
+	inspAnthro.Feed([]byte("data: {\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n"))
+	inspAnthro.Finalize()
+	if inspAnthro.SawSSEError() {
+		t.Fatalf("stale currentEvent=\"error\" leaked past oversized SSE line overflow")
+	}
+
+	// --- Part C: Stateless count_tokens / input_tokens pick least-loaded GPU instead of pinning to busy gpu0 ---
+	tc := newTestCluster(t, nil)
+	gpu0Entered := make(chan struct{}, 2)
+	gpu0Release := make(chan struct{})
+	tc.backends[0].SetChatHandler(func(w http.ResponseWriter, r *http.Request, _ []byte) {
+		gpu0Entered <- struct{}{}
+		<-gpu0Release
+		writeJSON(w, http.StatusOK, map[string]any{"id": "busy", "choices": []any{}})
+	})
+	doneBusy := make(chan struct{})
+	go func() {
+		postChat(t, tc.server.URL, buildChatBody(t, []map[string]any{{"role": "user", "content": "occupy gpu0"}}, nil, nil), nil)
+		close(doneBusy)
+	}()
+	<-gpu0Entered
+
+	cAnthro, hAnthro, _ := postJSON(t, tc.server.URL+"/v1/messages/count_tokens", mustMarshalJSON(t, map[string]any{
+		"messages": []any{map[string]any{"role": "user", "content": "count me"}},
+	}), nil)
+	if cAnthro != http.StatusOK || hAnthro.Get("X-Seppia-Worker") != "gpu1" {
+		t.Fatalf("count_tokens should route to idle gpu1 when gpu0 is busy, got %d %s", cAnthro, hAnthro.Get("X-Seppia-Worker"))
+	}
+	cResp, hResp, _ := postJSON(t, tc.server.URL+"/v1/responses/input_tokens", mustMarshalJSON(t, map[string]any{
+		"input": "count me too",
+	}), nil)
+	if cResp != http.StatusOK || hResp.Get("X-Seppia-Worker") != "gpu1" {
+		t.Fatalf("input_tokens should route to idle gpu1 when gpu0 is busy, got %d %s", cResp, hResp.Get("X-Seppia-Worker"))
+	}
+
+	close(gpu0Release)
+	<-doneBusy
+}
+
+func TestGoldenPreUpgradeToolsHashParityAndIndentedStateCompat(t *testing.T) {
+	writeTagged := func(h io.Writer, tag string, val []byte) {
+		var lenBuf [8]byte
+		_, _ = h.Write([]byte(tag))
+		_, _ = h.Write([]byte{':'})
+		binary.BigEndian.PutUint64(lenBuf[:], uint64(len(val)))
+		_, _ = h.Write(lenBuf[:])
+		_, _ = h.Write(val)
+		_, _ = h.Write([]byte{0})
+	}
+	canonRef := func(raw string) []byte {
+		dec := json.NewDecoder(strings.NewReader(raw))
+		dec.UseNumber()
+		var v any
+		if err := dec.Decode(&v); err != nil {
+			t.Fatalf("decode ref json: %v", err)
+		}
+		out, err := json.Marshal(v)
+		if err != nil {
+			t.Fatalf("marshal ref json: %v", err)
+		}
+		return out
+	}
+
+	toolsRaw := `[{"type":"function","function":{"parameters":{"properties":{"z":{"type":"string"},"a":{"type":"integer"}},"type":"object"},"name":"read_file","description":"Reads a<b&c>d"}}]`
+	tcRaw := `{"function":{"name":"read_file"},"type":"function"}`
+	toolsCanon := canonRef(toolsRaw)
+	tcCanon := canonRef(tcRaw)
+
+	// 1. OpenAI Chat Completions with tools (cold miss + warm LRU hit).
+	chatBody := []byte(`{"model":"qwen4","tools":` + toolsRaw + `,"tool_choice":` + tcRaw + `,"messages":[{"role":"system","content":"sys-golden"},{"role":"user","content":"user-golden"}]}`)
+	hChat := sha256.New()
+	writeTagged(hChat, "dom", []byte(prefixHashDomain))
+	writeTagged(hChat, "tools", toolsCanon)
+	writeTagged(hChat, "tc", tcCanon)
+	writeTagged(hChat, "role", []byte("system"))
+	writeTagged(hChat, "cstr", []byte("sys-golden"))
+	writeTagged(hChat, "role", []byte("user"))
+	writeTagged(hChat, "cstr", []byte("user-golden"))
+	wantChatHash := hex.EncodeToString(hChat.Sum(nil))
+
+	fpChatCold := FingerprintRequest(chatBody, "")
+	fpChatWarm := FingerprintRequest(chatBody, "")
+	if fpChatCold.RootHash() != wantChatHash || fpChatWarm.RootHash() != wantChatHash {
+		t.Fatalf("Chat tools SHA-256 parity mismatch: cold=%s warm=%s want=%s", fpChatCold.RootHash(), fpChatWarm.RootHash(), wantChatHash)
+	}
+
+	// 2. Anthropic /v1/messages with tools (cold miss + warm LRU hit).
+	anthroBody := []byte(`{"model":"qwen4","tools":` + toolsRaw + `,"tool_choice":` + tcRaw + `,"system":"anthro-sys","messages":[{"role":"user","content":"anthro-user"}]}`)
+	hAnthro := sha256.New()
+	writeTagged(hAnthro, "dom", []byte(prefixHashDomainAnthropic))
+	writeTagged(hAnthro, "tools", toolsCanon)
+	writeTagged(hAnthro, "tc", tcCanon)
+	writeTagged(hAnthro, "systxt", []byte("anthro-sys"))
+	writeTagged(hAnthro, "role", []byte("user"))
+	writeTagged(hAnthro, "cstr", []byte("anthro-user"))
+	wantAnthroHash := hex.EncodeToString(hAnthro.Sum(nil))
+
+	fpAnthroCold := FingerprintAnthropicRequest(anthroBody, "")
+	fpAnthroWarm := FingerprintAnthropicRequest(anthroBody, "")
+	if fpAnthroCold.RootHash() != wantAnthroHash || fpAnthroWarm.RootHash() != wantAnthroHash {
+		t.Fatalf("Anthropic tools SHA-256 parity mismatch: cold=%s warm=%s want=%s", fpAnthroCold.RootHash(), fpAnthroWarm.RootHash(), wantAnthroHash)
+	}
+
+	// 3. OpenAI /v1/responses with tools (cold miss + warm LRU hit).
+	respBody := []byte(`{"model":"qwen4","tools":` + toolsRaw + `,"tool_choice":` + tcRaw + `,"instructions":"resp-instr","input":"resp-user"}`)
+	hResp := sha256.New()
+	writeTagged(hResp, "dom", []byte(prefixHashDomainResponses))
+	writeTagged(hResp, "tools", toolsCanon)
+	writeTagged(hResp, "tc", tcCanon)
+	writeTagged(hResp, "instr", []byte("resp-instr"))
+	writeTagged(hResp, "itype", []byte("message"))
+	writeTagged(hResp, "role", []byte("user"))
+	writeTagged(hResp, "cstr", []byte("resp-user"))
+	wantRespHash := hex.EncodeToString(hResp.Sum(nil))
+
+	fpRespCold := FingerprintResponsesRequest(respBody, "")
+	fpRespWarm := FingerprintResponsesRequest(respBody, "")
+	if fpRespCold.RootHash() != wantRespHash || fpRespWarm.RootHash() != wantRespHash {
+		t.Fatalf("Responses tools SHA-256 parity mismatch: cold=%s warm=%s want=%s", fpRespCold.RootHash(), fpRespWarm.RootHash(), wantRespHash)
+	}
+
+	// 4. Oversized >256 KiB tools payload computes exact canonical SHA-256 without caching in toolsCanonCache.
+	bigToolsRaw := `[{"name":"big","desc":"` + strings.Repeat("T", toolsCanonCacheMaxBytes+1024) + `"}]`
+	bigToolsCanon := canonRef(bigToolsRaw)
+	bigChatBody := []byte(`{"tools":` + bigToolsRaw + `,"messages":[{"role":"user","content":"big-tools-user"}]}`)
+	hBig := sha256.New()
+	writeTagged(hBig, "dom", []byte(prefixHashDomain))
+	writeTagged(hBig, "tools", bigToolsCanon)
+	writeTagged(hBig, "role", []byte("user"))
+	writeTagged(hBig, "cstr", []byte("big-tools-user"))
+	wantBigHash := hex.EncodeToString(hBig.Sum(nil))
+
+	fpBig := FingerprintRequest(bigChatBody, "")
+	if fpBig.RootHash() != wantBigHash {
+		t.Fatalf("oversized tools SHA-256 parity mismatch: got=%s want=%s", fpBig.RootHash(), wantBigHash)
+	}
+	bigKey := sha256.Sum256([]byte(bigToolsRaw))
+	if _, cached := defaultToolsCanonCache.get(bigKey); cached {
+		t.Fatalf("oversized tools (>256 KiB) must not be cached in toolsCanonCache")
+	}
+
+	// 5. Load a pre-upgrade indented affinity.json containing wantChatHash on gpu1 and hit RouteSSDParked.
+	stateFile := filepath.Join(t.TempDir(), "affinity.json")
+	legacyState := persistedState{
+		Version: stateFileVersion,
+		SavedAt: time.Now().UTC(),
+		Workers: map[string]persistedWorkerState{
+			"gpu1": {
+				SSDParked: []persistedParkedEntry{
+					{Hash: wantChatHash, EstTokens: 20480, LastUsedUnixNS: time.Now().UTC().UnixNano()},
+				},
+			},
+		},
+	}
+	indented, err := json.MarshalIndent(legacyState, "", "  ")
+	if err != nil {
+		t.Fatalf("MarshalIndent: %v", err)
+	}
+	if err := os.WriteFile(stateFile, indented, 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	cfg := DefaultConfig()
+	cfg.StateFile = stateFile
+	cfg.Backends = []BackendConfig{
+		{Name: "gpu0", URL: "http://127.0.0.1:18090"},
+		{Name: "gpu1", URL: "http://127.0.0.1:18091"},
+	}
+	r, err := NewRouter(cfg, nil)
+	if err != nil {
+		t.Fatalf("NewRouter legacy state: %v", err)
+	}
+	defer r.Close()
+
+	sel, err := r.Select(fpChatWarm, nil)
+	if err != nil {
+		t.Fatalf("Select legacy state: %v", err)
+	}
+	r.ReleaseReservation(sel.Worker, sel.InflightHashes...)
+	if sel.Worker.Name != "gpu1" || sel.Route != RouteSSDParked {
+		t.Fatalf("expected legacy indented affinity.json hit gpu1/ssd_parked, got %s/%s", sel.Worker.Name, sel.Route)
+	}
+}
+
+func TestMaxBatchShrinkImmediateVRAMTrimKeepsMRU(t *testing.T) {
+	stateFile := filepath.Join(t.TempDir(), "affinity.json")
+	tc := newTestCluster(t, func(cfg *Config) {
+		cfg.StateFile = stateFile
+	})
+
+	var maxBatch atomic.Int32
+	maxBatch.Store(3)
+	tc.backends[0].SetHealthHandler(func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"status":        "ok",
+			"model":         "test-model-qwen",
+			"running":       false,
+			"running_slots": 0,
+			"max_batch":     int(maxBatch.Load()),
+			"waiting":       0,
+			"max_queue":     4,
+		})
+	})
+	tc.router.probeWorker(context.Background(), tc.router.workers[0])
+
+	makeLong := func(tag string) Fingerprint {
+		body := buildChatBody(t, []map[string]any{
+			{"role": "system", "content": "sys"},
+			{"role": "user", "content": tag + " " + strings.Repeat("shrink-slot ", 500)},
+		}, nil, nil)
+		return FingerprintRequest(body, "")
+	}
+	fp0 := makeLong("slot0-mru")
+	fp1 := makeLong("slot1-mid")
+	fp2 := makeLong("slot2-lru-tail")
+
+	w0 := tc.router.workers[0]
+	tc.router.CommitSession(w0, fp0) // index 0
+	tc.router.CommitSession(w0, fp1) // index 1
+	tc.router.CommitSession(w0, fp2) // index 2 (tail)
+	// Touch index 1, then index 0 so lastUsedSeq order is: index 2 (tail, LRU) < index 1 < index 0 (MRU).
+	tc.router.CommitSession(w0, fp1)
+	tc.router.CommitSession(w0, fp0)
+
+	if hs := tc.router.HealthSnapshot(); hs.Workers[0].VRAMHotSlots != 3 {
+		t.Fatalf("expected 3 vram_hot_slots before shrink, got %+v", hs.Workers[0])
+	}
+	triggersBeforeShrink := tc.router.saveTriggersCount()
+
+	// Shrink max_batch from 3 -> 1 and probe gpu0.
+	maxBatch.Store(1)
+	tc.router.probeWorker(context.Background(), w0)
+
+	hsAfter := tc.router.HealthSnapshot()
+	if hsAfter.Workers[0].MaxBatch != 1 || hsAfter.Workers[0].VRAMHotSlots != 1 {
+		t.Fatalf("expected immediate trim to max_batch=1 vram_hot_slots=1, got %+v", hsAfter.Workers[0])
+	}
+	if got := tc.router.saveTriggersCount(); got <= triggersBeforeShrink {
+		t.Fatalf("expected async state save trigger when max_batch shrink demoted slots: before=%d after=%d", triggersBeforeShrink, got)
+	}
+
+	// MRU slot (fp0, originally at index 0) must remain vram_hot; fp1 and fp2 must be ssd_parked on gpu0.
+	sel0, err := tc.router.Select(fp0, nil)
+	if err != nil {
+		t.Fatalf("Select fp0: %v", err)
+	}
+	tc.router.ReleaseReservation(sel0.Worker, sel0.InflightHashes...)
+	if sel0.Worker.Name != "gpu0" || sel0.Route != RouteVRAMHot {
+		t.Fatalf("expected MRU fp0 to stay gpu0/vram_hot, got %s/%s", sel0.Worker.Name, sel0.Route)
+	}
+
+	for name, fp := range map[string]Fingerprint{"fp1": fp1, "fp2": fp2} {
+		sel, err := tc.router.Select(fp, nil)
+		if err != nil {
+			t.Fatalf("Select %s: %v", name, err)
+		}
+		tc.router.ReleaseReservation(sel.Worker, sel.InflightHashes...)
+		if sel.Worker.Name != "gpu0" || sel.Route != RouteSSDParked {
+			t.Fatalf("expected evicted %s to route gpu0/ssd_parked, got %s/%s", name, sel.Worker.Name, sel.Route)
+		}
+	}
+}
+
+func TestMarkQueueFullZeroRemoteMaxQueueSuppressesWaitAndRecovers(t *testing.T) {
+	tc := newTestCluster(t, func(cfg *Config) {
+		cfg.ShortSpillTokens = 8192
+		cfg.LongAffinityTokens = 16384
+		cfg.MaxAffinityQueue = 2
+	})
+
+	// Backend reports max_queue=0 (e.g., before/without max_queue telemetry).
+	tc.backends[0].SetHealthHandler(func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"status":        "ok",
+			"model":         "test-model-qwen",
+			"running":       false,
+			"running_slots": 0,
+			"max_batch":     1,
+			"waiting":       0,
+			"max_queue":     0,
+		})
+	})
+	tc.router.probeWorker(context.Background(), tc.router.workers[0])
+
+	longBody := buildChatBody(t, []map[string]any{
+		{"role": "system", "content": "sys"},
+		{"role": "user", "content": "mq0-long " + strings.Repeat("token-block ", 6500)}, // ~20K tokens
+	}, nil, nil)
+	fpLong := FingerprintRequest(longBody, "")
+	tc.router.CommitSession(tc.router.workers[0], fpLong)
+
+	// MarkQueueFull with remoteMaxQueue=0 must set remoteWaiting >= MaxAffinityQueue (2),
+	// immediately suppressing RouteVRAMHotWait and spilling to idle gpu1!
+	tc.router.MarkQueueFull(tc.router.workers[0])
+	selSpill, err := tc.router.Select(fpLong, nil)
+	if err != nil {
+		t.Fatalf("Select after MarkQueueFull: %v", err)
+	}
+	tc.router.ReleaseReservation(selSpill.Worker, selSpill.InflightHashes...)
+	if selSpill.Worker.Name == "gpu0" || selSpill.Route != RouteSpillBusy {
+		t.Fatalf("expected spill_busy off saturated gpu0 (remoteMaxQueue=0), got %s/%s", selSpill.Worker.Name, selSpill.Route)
+	}
+
+	// Next /health probe reporting idle recovers gpu0 cleanly back to vram_hot.
+	tc.router.probeWorker(context.Background(), tc.router.workers[0])
+	selRec, err := tc.router.Select(fpLong, nil)
+	if err != nil {
+		t.Fatalf("Select after recovery probe: %v", err)
+	}
+	tc.router.ReleaseReservation(selRec.Worker, selRec.InflightHashes...)
+	if selRec.Worker.Name != "gpu0" || selRec.Route != RouteVRAMHot {
+		t.Fatalf("expected gpu0/vram_hot after idle health recovery, got %s/%s", selRec.Worker.Name, selRec.Route)
+	}
+}
+
+func TestParallelForkMultiSlotVRAMOccupancy(t *testing.T) {
+	tc := newTestCluster(t, nil)
+	for i := 0; i < 3; i++ {
+		tc.backends[i].SetHealthHandler(func(w http.ResponseWriter, _ *http.Request) {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"status": "ok", "model": "test-model-qwen", "running": false, "running_slots": 0, "max_batch": 3, "waiting": 0, "max_queue": 4,
+			})
+		})
+	}
+	probeCtx, probeCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	tc.router.ProbeAll(probeCtx)
+	probeCancel()
+
+	sharedPrefix := strings.Repeat("shared-fork-context ", 600) // ~3K tokens
+	makeFork := func(branchMsgs ...map[string]any) []byte {
+		msgs := []map[string]any{
+			{"role": "system", "content": "sys"},
+			{"role": "user", "content": sharedPrefix},
+		}
+		msgs = append(msgs, branchMsgs...)
+		return buildChatBody(t, msgs, nil, nil)
+	}
+
+	entered0 := make(chan struct{}, 4)
+	release0 := make(chan struct{})
+	tc.backends[0].SetChatHandler(func(w http.ResponseWriter, r *http.Request, _ []byte) {
+		entered0 <- struct{}{}
+		select {
+		case <-release0:
+		case <-r.Context().Done():
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"id": "fork-ok", "choices": []any{}})
+	})
+
+	// 3 concurrent forks sharing H0 with divergent H1, H2, H3 coalesce onto gpu0 (max_batch=3).
+	var wg sync.WaitGroup
+	for i := 1; i <= 3; i++ {
+		wg.Add(1)
+		body := makeFork(map[string]any{"role": "user", "content": fmt.Sprintf("divergent-branch-%d", i)})
+		go func() {
+			defer wg.Done()
+			postChat(t, tc.server.URL, body, nil)
+		}()
+		<-entered0
+	}
+	close(release0)
+	wg.Wait()
+	tc.backends[0].SetChatHandler(nil)
+
+	// All 3 divergent forks must occupy 3 distinct vramSlots on gpu0 (vram_hot_slots == 3, hasFreeVRAMSlot == false).
+	hs := tc.router.HealthSnapshot()
+	if hs.Workers[0].VRAMHotSlots != 3 {
+		t.Fatalf("expected 3 distinct vram_hot_slots for 3 parallel forks on gpu0, got %+v", hs.Workers[0])
+	}
+	tc.router.mu.Lock()
+	hasFree := tc.router.workers[0].hasFreeVRAMSlotLocked()
+	tc.router.mu.Unlock()
+	if hasFree {
+		t.Fatalf("expected gpu0 hasFreeVRAMSlotLocked() == false when 3/3 parallel forks occupy slots")
+	}
+
+	// Extending Fork 2 ([H0, H2, H2_reply, H2_next]) updates Fork 2's slot in-place (still 3 slots, 0 evictions).
+	fork2Next := makeFork(
+		map[string]any{"role": "user", "content": "divergent-branch-2"},
+		map[string]any{"role": "assistant", "content": "reply-2"},
+		map[string]any{"role": "user", "content": "follow-up-2"},
+	)
+	_, hF2, _ := postChat(t, tc.server.URL, fork2Next, nil)
+	if hF2.Get("X-Seppia-Worker") != "gpu0" || hF2.Get("X-Seppia-Route") != string(RouteVRAMHot) {
+		t.Fatalf("expected fork 2 extension gpu0/vram_hot, got %s/%s", hF2.Get("X-Seppia-Worker"), hF2.Get("X-Seppia-Route"))
+	}
+	hsAfterExt := tc.router.HealthSnapshot()
+	if hsAfterExt.Workers[0].VRAMHotSlots != 3 || hsAfterExt.Workers[0].SSDParkedPrefixes != 0 {
+		t.Fatalf("fork 2 extension should update in-place with 0 evictions, got %+v", hsAfterExt.Workers[0])
+	}
+
+	// A 4th divergent fork on gpu0 allocates a new slot and evicts only 1 LRU fork to ssdParked.
+	fork4 := makeFork(map[string]any{"role": "user", "content": "divergent-branch-4"})
+	_, hF4, _ := postChat(t, tc.server.URL, fork4, nil)
+	if hF4.Get("X-Seppia-Worker") != "gpu0" {
+		t.Fatalf("expected fork 4 to route to gpu0 via shared H0, got %s", hF4.Get("X-Seppia-Worker"))
+	}
+	hsAfter4 := tc.router.HealthSnapshot()
+	if hsAfter4.Workers[0].VRAMHotSlots != 3 || hsAfter4.Workers[0].SSDParkedPrefixes == 0 {
+		t.Fatalf("expected 4th fork to keep 3 vram_hot_slots and evict LRU fork to ssdParked, got %+v", hsAfter4.Workers[0])
+	}
+}
+
+func TestShortTurn1ToLongTurn2PersistenceSurvivesRestart(t *testing.T) {
+	stateFile := filepath.Join(t.TempDir(), "affinity.json")
+	b0 := newMockBackend("gpu0")
+	b1 := newMockBackend("gpu1")
+	defer b0.Close()
+	defer b1.Close()
+
+	makeCfg := func() Config {
+		cfg := DefaultConfig()
+		cfg.StateFile = stateFile
+		cfg.Backends = []BackendConfig{
+			{Name: "gpu0", URL: b0.server.URL},
+			{Name: "gpu1", URL: b1.server.URL},
+		}
+		return cfg
+	}
+
+	r1, err := NewRouter(makeCfg(), nil)
+	if err != nil {
+		t.Fatalf("NewRouter #1: %v", err)
+	}
+	p1 := NewProxy(r1, makeCfg(), nil)
+	srv1 := httptest.NewServer(p1)
+
+	// Turn 1: short (<1024 tokens) -> should NOT trigger async state save.
+	turn1 := []map[string]any{
+		{"role": "system", "content": "sys"},
+		{"role": "user", "content": "short hello turn 1"},
+	}
+	_, h1, _ := postChat(t, srv1.URL, buildChatBody(t, turn1, nil, nil), nil)
+	if h1.Get("X-Seppia-Worker") != "gpu0" {
+		t.Fatalf("expected turn 1 on gpu0, got %s", h1.Get("X-Seppia-Worker"))
+	}
+	if got := r1.saveTriggersCount(); got != 0 {
+		t.Fatalf("short <1024-token turn 1 unexpectedly triggered async state save: %d", got)
+	}
+
+	// Turn 2: same session crosses >=2048 tokens -> MUST set persisted=true and trigger async save!
+	turn2 := append(append([]map[string]any{}, turn1...),
+		map[string]any{"role": "assistant", "content": "ok"},
+		map[string]any{"role": "user", "content": "long turn 2 " + strings.Repeat("persist-crossing ", 600)}, // ~2.5K tokens
+	)
+	_, h2, _ := postChat(t, srv1.URL, buildChatBody(t, turn2, nil, nil), nil)
+	if h2.Get("X-Seppia-Worker") != "gpu0" || h2.Get("X-Seppia-Route") != string(RouteVRAMHot) {
+		t.Fatalf("expected turn 2 gpu0/vram_hot, got %s/%s", h2.Get("X-Seppia-Worker"), h2.Get("X-Seppia-Route"))
+	}
+	if got := r1.saveTriggersCount(); got != 1 {
+		t.Fatalf("turn 2 crossing <1024 -> >=1024 tokens expected 1 async save trigger, got %d", got)
+	}
+
+	// Turn 3: already persisted -> must NOT trigger per-turn async save churn.
+	turn3 := append(append([]map[string]any{}, turn2...),
+		map[string]any{"role": "assistant", "content": "ok2"},
+		map[string]any{"role": "user", "content": "turn 3 incremental"},
+	)
+	postChat(t, srv1.URL, buildChatBody(t, turn3, nil, nil), nil)
+	if got := r1.saveTriggersCount(); got != 1 {
+		t.Fatalf("turn 3 on already-persisted slot unexpectedly triggered save churn: got %d (want 1)", got)
+	}
+
+	// Also verify CommitPinnedResponse crossing <1024 -> >=1024 triggers async save once.
+	respTurn1 := mustMarshalJSON(t, map[string]any{"instructions": "sys", "input": "short resp turn 1"})
+	_, hR1, rawR1 := postJSON(t, srv1.URL+"/v1/responses", respTurn1, nil)
+	if hR1.Get("X-Seppia-Worker") != "gpu1" {
+		t.Fatalf("expected resp turn 1 on gpu1, got %s", hR1.Get("X-Seppia-Worker"))
+	}
+	var respObj struct {
+		ID string `json:"id"`
+	}
+	_ = json.Unmarshal(rawR1, &respObj)
+	if got := r1.saveTriggersCount(); got != 1 {
+		t.Fatalf("short <1024-token responses turn 1 unexpectedly triggered async save: %d", got)
+	}
+	respTurn2 := mustMarshalJSON(t, map[string]any{
+		"previous_response_id": respObj.ID,
+		"input":                "long resp delta " + strings.Repeat("delta-payload ", 600),
+	})
+	postJSON(t, srv1.URL+"/v1/responses", respTurn2, nil)
+	if got := r1.saveTriggersCount(); got != 2 {
+		t.Fatalf("CommitPinnedResponse crossing <1024 -> >=1024 expected 2 async save triggers, got %d", got)
+	}
+
+	// Wait for debounced stateSaverLoop to flush affinity.json autonomously (even before Close/SaveState),
+	// then verify a freshly started router loads it and routes Turn 4 to gpu0/ssd_parked!
+	waitUntil(t, 4*time.Second, "async stateSaverLoop wrote affinity.json", func() bool {
+		raw, err := os.ReadFile(stateFile)
+		return err == nil && len(raw) > 0 && json.Valid(raw)
+	})
+
+	r2, err := NewRouter(makeCfg(), nil)
+	if err != nil {
+		t.Fatalf("NewRouter #2: %v", err)
+	}
+	defer r2.Close()
+
+	turn4 := append(append([]map[string]any{}, turn3...),
+		map[string]any{"role": "assistant", "content": "ok3"},
+		map[string]any{"role": "user", "content": "after restart"},
+	)
+	selAfter, err := r2.Select(FingerprintRequest(buildChatBody(t, turn4, nil, nil), ""), nil)
+	if err != nil {
+		t.Fatalf("Select after restart: %v", err)
+	}
+	r2.ReleaseReservation(selAfter.Worker, selAfter.InflightHashes...)
+	if selAfter.Worker.Name != "gpu0" || selAfter.Route != RouteSSDParked {
+		t.Fatalf("expected long turn-2 session to survive restart as gpu0/ssd_parked, got %s/%s", selAfter.Worker.Name, selAfter.Route)
+	}
+
+	srv1.Close()
+	p1.CloseIdleConnections()
+	if err := r1.Close(); err != nil {
+		t.Fatalf("r1.Close: %v", err)
+	}
+}
+
+func TestInflightPrefixesZeroLeakAndHealthDialOneStrikeAndUnescaperEdges(t *testing.T) {
+	assertNoInflightLeaks := func(t *testing.T, r *Router, label string) {
+		t.Helper()
+		waitUntil(t, 2*time.Second, label+" drained", func() bool {
+			r.mu.Lock()
+			defer r.mu.Unlock()
+			for _, w := range r.workers {
+				if w.inFlight != 0 || len(w.inflightPrefixes) != 0 {
+					return false
+				}
+			}
+			return true
+		})
+	}
+
+	longPrefixBody := buildChatBody(t, []map[string]any{
+		{"role": "system", "content": "sys"},
+		{"role": "user", "content": "inflight-leak-check " + strings.Repeat("prefix-word ", 900)}, // ~3K tokens >= 2048
+	}, nil, map[string]any{"stream": true})
+
+	// --- Part A1: Client cancel mid-stream leaks zero inflightPrefixes ---
+	tc := newTestCluster(t, nil)
+	entered := make(chan struct{}, 2)
+	tc.backends[0].SetChatHandler(func(w http.ResponseWriter, r *http.Request, _ []byte) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		fl := w.(http.Flusher)
+		_, _ = io.WriteString(w, ": waiting\n\n")
+		fl.Flush()
+		entered <- struct{}{}
+		<-r.Context().Done()
+	})
+	cancelCtx, cancelReq := context.WithCancel(context.Background())
+	req, _ := http.NewRequestWithContext(cancelCtx, http.MethodPost, tc.server.URL+"/v1/chat/completions", bytes.NewReader(longPrefixBody))
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("cancel req Do: %v", err)
+	}
+	<-entered
+	cancelReq()
+	resp.Body.Close()
+	assertNoInflightLeaks(t, tc.router, "client cancel")
+
+	// --- Part A2: 503 failover leaks zero inflightPrefixes ---
+	tc.backends[0].SetChatHandler(func(w http.ResponseWriter, _ *http.Request, _ []byte) {
+		writeOpenAIError(w, http.StatusServiceUnavailable, "queue full")
+	})
+	tc.backends[1].SetChatHandler(nil)
+	code503, h503, _ := postChat(t, tc.server.URL, longPrefixBody, nil)
+	if code503 != http.StatusOK || h503.Get("X-Seppia-Worker") != "gpu1" {
+		t.Fatalf("expected 503 failover to gpu1, got %d %s", code503, h503.Get("X-Seppia-Worker"))
+	}
+	assertNoInflightLeaks(t, tc.router, "503 failover")
+
+	// --- Part A3: Dial ECONNREFUSED failover leaks zero inflightPrefixes ---
+	tcDial := newTestCluster(t, nil)
+	tcDial.backends[0].Close() // forces immediate ECONNREFUSED on gpu0
+	codeDial, hDial, _ := postChat(t, tcDial.server.URL, longPrefixBody, nil)
+	if codeDial != http.StatusOK || hDial.Get("X-Seppia-Worker") != "gpu1" {
+		t.Fatalf("expected dial failover to gpu1, got %d %s", codeDial, hDial.Get("X-Seppia-Worker"))
+	}
+	assertNoInflightLeaks(t, tcDial.router, "dial failover")
+
+	// --- Part A4: SSD restore semaphore step-aside leaks zero inflightPrefixes and doesn't double-count SSDRestoresTotal ---
+	tcSem := newTestCluster(t, func(cfg *Config) {
+		cfg.MaxConcurrentSSDRestores = 1
+	})
+	body70K1 := buildChatBody(t, []map[string]any{
+		{"role": "system", "content": "sys"},
+		{"role": "user", "content": "sem-step-1 " + strings.Repeat("z", 280*1024)},
+	}, nil, map[string]any{"stream": true})
+	body70K2 := buildChatBody(t, []map[string]any{
+		{"role": "system", "content": "sys"},
+		{"role": "user", "content": "sem-step-2 " + strings.Repeat("y", 280*1024)},
+	}, nil, map[string]any{"stream": true})
+	fp70K1 := FingerprintRequest(body70K1, "")
+	fp70K2 := FingerprintRequest(body70K2, "")
+
+	now := time.Now()
+	tcSem.router.mu.Lock()
+	tcSem.router.workers[0].ssdParked.Put(fp70K1.RootHash(), 70000, now)
+	tcSem.router.workers[1].ssdParked.Put(fp70K2.RootHash(), 70000, now)
+	tcSem.router.mu.Unlock()
+
+	holdEntered := make(chan struct{}, 2)
+	holdRelease := make(chan struct{})
+	tcSem.backends[0].SetChatHandler(func(w http.ResponseWriter, r *http.Request, _ []byte) {
+		holdEntered <- struct{}{}
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		fl := w.(http.Flusher)
+		_, _ = io.WriteString(w, ": hydrating\n\n")
+		fl.Flush()
+		select {
+		case <-holdRelease:
+		case <-r.Context().Done():
+			return
+		}
+		_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"done\"}}]}\n\n")
+		_, _ = io.WriteString(w, "data: [DONE]\n\n")
+		fl.Flush()
+	})
+
+	done1 := make(chan struct{})
+	go func() {
+		postChat(t, tcSem.server.URL, body70K1, nil)
+		close(done1)
+	}()
+	<-holdEntered
+
+	// Request 2 hits ssd_parked on gpu1 (same host as gpu0), steps aside for sem, and while waiting
+	// we warm fp70K2 in gpu1 VRAM so after acquiring sem it sees !needsSSDRestoreSlot and releases sem!
+	waitCtx, waitCancel := context.WithCancel(context.Background())
+	done2 := make(chan struct{})
+	go func() {
+		defer close(done2)
+		req2, _ := http.NewRequestWithContext(waitCtx, http.MethodPost, tcSem.server.URL+"/v1/chat/completions", bytes.NewReader(body70K2))
+		req2.Header.Set("Content-Type", "application/json")
+		resp2, err2 := http.DefaultClient.Do(req2)
+		if err2 == nil {
+			_, _ = io.Copy(io.Discard, resp2.Body)
+			resp2.Body.Close()
+		}
+	}()
+	// Wait briefly until Request 2 has stepped aside (gpu1 in_flight == 0, inflightPrefixes empty).
+	time.Sleep(60 * time.Millisecond)
+	tcSem.router.mu.Lock()
+	g1Inflight := tcSem.router.workers[1].inFlight
+	g1Prefixes := len(tcSem.router.workers[1].inflightPrefixes)
+	tcSem.router.mu.Unlock()
+	if g1Inflight != 0 || g1Prefixes != 0 {
+		t.Fatalf("expected gpu1 inFlight=0 and inflightPrefixes=0 while waiting on ssdRestoreSem, got %d/%d", g1Inflight, g1Prefixes)
+	}
+	// Promote fp70K2 into gpu1 VRAM while Request 2 is waiting, then release Request 1!
+	tcSem.router.CommitSession(tcSem.router.workers[1], fp70K2)
+	close(holdRelease)
+	<-done1
+	<-done2
+	waitCancel()
+	assertNoInflightLeaks(t, tcSem.router, "ssd sem step-aside")
+	if gotTotal := tcSem.router.TelemetrySnapshot().SSDRestoresTotal; gotTotal != 1 {
+		t.Fatalf("expected SSDRestoresTotal == 1 (stepped-aside non-SSD dispatch must not increment), got %d", gotTotal)
+	}
+
+	// --- Part B: ECONNREFUSED 1-strike immediate unhealthy on single probeWorker call ---
+	tcOneStrike := newTestCluster(t, nil)
+	tcOneStrike.backends[0].Close()
+	tcOneStrike.router.probeWorker(context.Background(), tcOneStrike.router.workers[0])
+	if tcOneStrike.router.HealthSnapshot().Workers[0].Healthy {
+		t.Fatalf("expected ECONNREFUSED to mark worker unhealthy on 1st probe strike immediately")
+	}
+
+	// --- Part C: Streaming unescaper edge cases & hashAnthropicSystemText <=4 KiB and >4 KiB ---
+	refHash := func(tag string, raw []byte) (string, int64) {
+		h := sha256.New()
+		writeTag := func(b []byte) {
+			var lenBuf [8]byte
+			_, _ = h.Write([]byte(tag))
+			_, _ = h.Write([]byte{':'})
+			binary.BigEndian.PutUint64(lenBuf[:], uint64(len(b)))
+			_, _ = h.Write(lenBuf[:])
+			_, _ = h.Write(b)
+			_, _ = h.Write([]byte{0})
+		}
+		if len(raw) >= 2 && raw[0] == '"' && raw[len(raw)-1] == '"' {
+			inner := raw[1 : len(raw)-1]
+			if bytes.IndexByte(inner, '\\') < 0 {
+				writeTag(inner)
+				return hex.EncodeToString(h.Sum(nil)), int64(len(inner))
+			}
+			var s string
+			if err := json.Unmarshal(raw, &s); err == nil {
+				writeTag([]byte(s))
+				return hex.EncodeToString(h.Sum(nil)), int64(len(s))
+			}
+		}
+		writeTag(raw)
+		return hex.EncodeToString(h.Sum(nil)), int64(len(raw))
+	}
+
+	edgeCases := []struct {
+		name string
+		raw  []byte
+	}{
+		{"exact_4096_boundary", []byte(`"` + strings.Repeat("a", 4094) + `\n` + `"`)},
+		{"exact_4097_boundary", []byte(`"` + strings.Repeat("a", 4095) + `\n` + `"`)},
+		{"unescaped_ctrl_le4k", []byte("\"abc\x01def\\n\"")},
+		{"unescaped_ctrl_gt4k", []byte("\"" + strings.Repeat("x", 4100) + "\x1f\\n\"")},
+		{"lone_high_surrogate_eof_le4k", []byte(`"prefix\uD83D"`)},
+		{"lone_high_surrogate_eof_gt4k", []byte(`"` + strings.Repeat("p", 4100) + `\uD83D"`)},
+		{"high_surrogate_bad_hex_le4k", []byte(`"\uD83D\uZZZZ"`)},
+		{"high_surrogate_bad_hex_gt4k", []byte(`"` + strings.Repeat("q", 4100) + `\uD83D\uZZZZ"`)},
+	}
+	for _, ec := range edgeCases {
+		t.Run("unescaper_"+ec.name, func(t *testing.T) {
+			ph := acquirePrefixHasher()
+			gotN := hashJSONStringSlice(ph, "cstr", ec.raw)
+			gotHash := hex.EncodeToString(ph.sum(nil))
+			releasePrefixHasher(ph)
+
+			wantHash, wantN := refHash("cstr", ec.raw)
+			if gotHash != wantHash || gotN != wantN {
+				t.Fatalf("mismatch for %s: got (%s, %d) want (%s, %d)", ec.name, gotHash, gotN, wantHash, wantN)
+			}
+		})
+	}
+
+	// hashAnthropicSystemText with escapes <=4 KiB and >4 KiB (with billing header, \u-escaped billing header, and plain escapes).
+	anthroSysRef := func(raw []byte) (string, int64) {
+		var s string
+		if err := json.Unmarshal(raw, &s); err != nil {
+			t.Fatalf("unmarshal ref sys: %v", err)
+		}
+		norm := normalizeAnthropicBillingHeader(s)
+		ph := acquirePrefixHasher()
+		ph.writeTaggedString("systxt", norm)
+		h := hex.EncodeToString(ph.sum(nil))
+		releasePrefixHasher(ph)
+		return h, int64(len(norm))
+	}
+
+	sysCases := []struct {
+		name string
+		raw  []byte
+	}{
+		{"le4k_billing_escaped_nl", []byte(`"intro\nx-anthropic-billing-header: cc_version=2.1; cch=a1b2c; other=1\nbody \"quoted\""`)},
+		{"gt4k_billing_escaped_nl", []byte(`"` + strings.Repeat("s", 4200) + `\nx-anthropic-billing-header: cc_version=2.1; cch=deadbeef; other=1\nend"`)},
+		{"le4k_billing_unicode_colon", []byte(`"x-anthropic-billing-header\u003a cch=99aa1; tail\t\u00e9"`)},
+		{"gt4k_billing_unicode_colon", []byte(`"` + strings.Repeat("u", 4200) + `\nx-anthropic-billing-header\u003a cch=99aa1; tail\t\u00e9"`)},
+		{"le4k_no_billing_escapes", []byte(`"plain system prompt\n\t\"escaped\""`)},
+		{"gt4k_no_billing_escapes", []byte(`"` + strings.Repeat(`line\n`, 900) + `"`)},
+	}
+	for _, sc := range sysCases {
+		t.Run("anthro_sys_"+sc.name, func(t *testing.T) {
+			ph := acquirePrefixHasher()
+			gotN := hashAnthropicSystemText(ph, "systxt", sc.raw)
+			gotHash := hex.EncodeToString(ph.sum(nil))
+			releasePrefixHasher(ph)
+
+			wantHash, wantN := anthroSysRef(sc.raw)
+			if gotHash != wantHash || gotN != wantN {
+				t.Fatalf("hashAnthropicSystemText mismatch for %s: got (%s, %d) want (%s, %d)", sc.name, gotHash, gotN, wantHash, wantN)
+			}
+		})
 	}
 }

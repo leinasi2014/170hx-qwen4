@@ -29,9 +29,9 @@ flowchart LR
 | `go.mod` | Standard-library-only Go 1.21 module (`module seppia-router`, zero third-party packages). |
 | `main.go` | CLI flag parsing, initial synchronous `/health` probe, HTTP server lifecycle, and graceful `SIGINT`/`SIGTERM` drain with final state flush. |
 | `prefix.go` | Zero-copy streaming JSON byte scanner computing cumulative rolling SHA-256 prefix chains and token estimates (`4 B/tok` text + `2,000 tok/image`) for `/v1/chat/completions`, `/v1/messages`, and `/v1/responses`. |
-| `router.go` | 5-tier worker selection engine, `/health` polling loop with `releaseSeq` stale-probe protection, NVMe SSD restore concurrency semaphore (`ssdRestoreSem`), and router telemetry counters. |
-| `state.go` | O(1) `ParkedLRU` and `RespOwnerLRU` tables, `<= 17`-checkpoint session demotion compaction (`selectDemoteCheckpoints`), and debounced atomic temp-file + `fsync` + `rename` JSON state persistence. |
-| `proxy.go` | Streaming SSE / JSON reverse proxy, protocol-native error formatting, SSE first-decode-token inspector, dial-error & HTTP `503` failover, and aggregated `GET /health` & `GET /v1/stats` endpoints. |
+| `router.go` | 5-tier worker selection engine, continuous-batching multi-slot `vramSlots` & in-flight prefix coalescing, `/health` polling loop with `stateSeq` stale-probe protection and hysteresis, per-host NVMe SSD restore concurrency semaphores (`ssdRestoreSems`), and router telemetry counters. |
+| `state.go` | O(1) `ParkedLRU` and `RespOwnerLRU` tables, `<= 17`-checkpoint session demotion compaction (`selectDemoteCheckpoints`), and debounced atomic temp-file + `fsync` + `rename` compact JSON state persistence. |
+| `proxy.go` | Streaming SSE / JSON reverse proxy, protocol-native error formatting, SSE first-decode-token inspector, stale idle keep-alive 1-shot retry, dial-error & HTTP `503` failover, and aggregated `GET /health` & `GET /v1/stats` endpoints. |
 | `router_test.go` | Unit & integration tests covering zero-copy prefix hashing, Anthropic billing-header normalization, affinity spill rules, `previous_response_id` pinning, SSE promotion, and failover. |
 
 ### Key Routing Mechanisms
@@ -43,18 +43,19 @@ flowchart LR
    - Hashes `/v1/responses` string-shorthand `"input": "..."` identically to single user message items so turn-1 string inputs match turn-2 item-array continuations.
 2. **5-Tier Prefix-Affinity & Spill Selection (`Router.Select` in `router.go`):**
    - **Priority 0 — `resp_pin`:** Requests with `previous_response_id` (plus `GET`/`DELETE /v1/responses/{id}`) hard-pin to the owning worker recorded in `RespOwnerLRU` because only that `seppia serve` replica holds the in-memory `ResponsesStore` chain.
-   - **Priority 1 — `vram_hot` / `vram_hot_wait`:** Scans rolling prefixes from longest to shortest against each healthy worker's live `vramHot` table. Idle matches dispatch immediately (`vram_hot`). If the affinity worker is busy:
+   - **Priority 1 — `vram_hot` / `vram_hot_wait`:** Scans rolling prefixes from longest to shortest against each healthy worker's live multi-slot `vramSlots` table (bounded by `/health`-reported `max_batch`) and active `inflightPrefixes` (coalescing concurrent shared-prefix requests while free batch slots exist). Matches on a worker with a free batch slot (`load < max_batch`) dispatch immediately (`vram_hot`). If the affinity worker has no free batch slot:
      - Prompts shorter than `--short-spill-tokens` (`8192`) spill to an idle GPU (`spill_short`) rather than queueing.
-     - Matched prefixes `>= --long-affinity-tokens` (`16384`) wait on the affinity GPU (`vram_hot_wait`) while its effective load `< --max-affinity-queue` (`2`); otherwise they spill to an idle GPU (`spill_busy`) or least-loaded worker (`least_loaded`).
-   - **Priority 2 — `ssd_parked` / `ssd_parked_wait`:** Scans per-worker `ParkedLRU` tables for the longest previously demoted prefix (`>= 1024` tokens). Applies the same short-spill / long-affinity queue trade-off, even preferring a busy worker's deep `>= 16384`-token parked prefix over a tiny `< 16384`-token idle match when within `--max-affinity-queue`.
-   - **Priority 3 — `idle_lru`:** New sessions prefer an idle GPU with an empty `vramHot` table first, and otherwise evict the oldest `lastActiveSeq` (LRU) idle GPU so recently active VRAM caches remain undisturbed.
-   - **Priority 4 — `least_loaded` & `failover`:** When all GPUs are busy, selects the lowest effective load (`max(inFlight, remoteRunning + remoteWaiting)`), tie-breaking by oldest `lastActiveSeq`.
-3. **First-Real-Decode SSE Promotion & NVMe Restore Semaphore (`proxy.go`):**
-   - `seppia serve` returns HTTP `200 text/event-stream` upon queue admission before prefill begins. `seppia-router` inspects SSE frames in flight (`sseInspector`) and promotes prefixes into `vramHot` **only after the first real decode token** arrives without an SSE error.
-   - Idle `ssd_parked` restores with `>= 65,536` estimated tokens acquire `--max-concurrent-ssd-restores` (`2` default) without holding `inFlight` while waiting, and release the semaphore immediately once prefill finishes and the first decode token streams—protecting shared NVMe bandwidth under bursty long-context restores.
-4. **Health Probing & Automatic Failover:**
-   - Polls `GET /health` on every backend every `--health-interval` (`1s`). If a worker recovers from unhealthy → healthy (indicating a process restart), `seppia-router` automatically demotes its stale `vramHot` entries to `ssdParked` and purges its volatile `RespOwnerLRU` entries.
-   - Connection dial errors mark the backend unhealthy immediately and retry remaining healthy workers (`RouteFailover`); upstream HTTP `503` (worker queue full) also retries remaining healthy workers before surfacing `503` to the client.
+     - Matched prefixes `>= --long-affinity-tokens` (`16384`) wait on the affinity GPU (`vram_hot_wait`) while its queued depth behind active batch slots (`max(0, load - max_batch)`) `< --max-affinity-queue` (`2`); otherwise they spill to an idle GPU (`spill_busy`) or least-loaded worker (`least_loaded`).
+   - **Priority 2 — `ssd_parked` / `ssd_parked_wait`:** Scans per-worker `ParkedLRU` tables for the longest previously demoted prefix (`>= 1024` tokens). Applies the same short-spill / long-affinity queue trade-off, preferring a deep SSD-parked match over a much shorter VRAM-hot match (`ssd > vram + short_spill_tokens`) or a busy worker's deep `>= 16384`-token parked prefix over a tiny `< 16384`-token free-slot match when within `--max-affinity-queue`.
+   - **Priority 3 — `idle_lru`:** New sessions prefer a truly idle GPU (`load == 0`) with a free VRAM slot (fewest occupied slots first), and otherwise evict the oldest `lastActiveSeq` (LRU) idle GPU so recently active VRAM caches remain undisturbed.
+   - **Priority 4 — `least_loaded` & `failover`:** When all GPUs are busy, prefers workers with a free batch slot, then lowest queued depth behind active batch slots, then lowest effective load (`max(inFlight, remoteRunningSlots + remoteWaiting)`), tie-breaking by free VRAM slot and oldest `lastActiveSeq`.
+3. **First-Real-Decode SSE Promotion & Per-Host NVMe Restore Semaphores (`proxy.go`):**
+   - `seppia serve` returns HTTP `200 text/event-stream` upon queue admission before prefill begins. `seppia-router` inspects SSE frames in flight (`sseInspector`) and promotes prefixes into `vramSlots` **only after the first real decode token** arrives without an SSE error.
+   - Idle `ssd_parked` restores with `>= 65,536` estimated tokens acquire `--max-concurrent-ssd-restores` (`2` default **per backend host**) without holding `inFlight` while waiting, and release the semaphore immediately once prefill finishes and the first decode token streams—protecting per-host NVMe bandwidth without serializing restores across distinct hosts.
+4. **Health Probing, Stale Keep-Alive Guard & Automatic Failover:**
+   - Polls `GET /health` on every backend every `--health-interval` (`1s`) with 2-strike hysteresis for transient HTTP/decode failures and immediate unhealthy marking on TCP dial connect refusals. If a worker recovers from unhealthy → healthy (indicating a process restart), `seppia-router` automatically demotes its stale `vramSlots` entries to `ssdParked` and purges its volatile `RespOwnerLRU` entries.
+   - Reused idle keep-alive sockets that return `io.EOF` / connection reset before execution (write failed or within `250ms` of `WroteRequest`) get a 1-shot fresh-connection retry on the same worker; mid-execution crashes never replay or cascade to another GPU.
+   - Connection dial errors mark the backend unhealthy immediately and retry remaining healthy workers (`RouteFailover`); upstream HTTP `503` (worker queue full) marks the rejecting worker saturated and retries remaining healthy workers before surfacing `503` to the client.
    - Every proxied inference response includes `X-Seppia-Worker: <name>` and `X-Seppia-Route: <reason>` headers.
 
 ---
@@ -81,11 +82,11 @@ go build -trimpath -ldflags="-s -w" -o seppia-router .
 |---|---|---|
 | `--listen ADDR` | `0.0.0.0:8099` | HTTP listen address (`host:port`). |
 | `--backends LIST` | *(required)* | Comma-separated `name=url` worker list, e.g. `gpu0=http://127.0.0.1:18090,gpu1=http://127.0.0.1:18091`. |
-| `--state-file PATH` | `""` (disabled) | Optional JSON file path to persist per-worker `ssd_parked` prefix affinity across router restarts (debounced `250 ms` / `2 s` max-age atomic `fsync` + `rename`). |
+| `--state-file PATH` | `""` (disabled) | Optional JSON file path to persist per-worker `ssd_parked` prefix affinity across router restarts (debounced `2 s` / `15 s` max-age atomic compact JSON `fsync` + `rename`). |
 | `--short-spill-tokens N` | `8192` | Spill busy-affinity requests shorter than `N` estimated tokens to an idle GPU (`spill_short`). |
 | `--long-affinity-tokens N` | `16384` | Minimum matched prefix estimated tokens required to wait on a busy affinity GPU (`vram_hot_wait` / `ssd_parked_wait`). |
-| `--max-affinity-queue N` | `2` | Maximum effective load allowed on a busy affinity GPU before spilling to an idle GPU (`spill_busy`). |
-| `--max-concurrent-ssd-restores N` | `2` | Maximum concurrent `>= 65,536` est-token idle `ssd_parked` restores across the cluster. |
+| `--max-affinity-queue N` | `2` | Spill a saturated affinity GPU when queued requests behind active batch slots (`max(0, load - max_batch)`) `>= N` and another GPU is idle (`spill_busy`). |
+| `--max-concurrent-ssd-restores N` | `2` | Maximum concurrent `>= 65,536` est-token idle `ssd_parked` restores **per backend host**. |
 | `--max-body-mb N` | `256` | Maximum HTTP request body size in MiB (returns `413` when exceeded). |
 | `--health-interval DUR` | `1s` | Backend `GET /health` polling interval. |
 | `--request-timeout DUR` | `0` (unlimited) | Upstream response header / request timeout (`0` allows unbounded long-thinking streaming generations). |
@@ -123,9 +124,12 @@ Returns HTTP `200` when `healthy_workers > 0` and HTTP `503` when all workers ar
       "healthy": true,
       "model": "qwen4-35b-a3b",
       "running": true,
+      "running_slots": 1,
+      "max_batch": 4,
       "waiting": 0,
       "max_queue": 4,
       "in_flight": 1,
+      "vram_hot_slots": 2,
       "vram_hot_prefixes": 14,
       "ssd_parked_prefixes": 82
     }

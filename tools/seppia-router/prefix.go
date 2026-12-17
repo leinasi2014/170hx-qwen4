@@ -6,9 +6,11 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
-	"io"
-	"sort"
+	"hash"
 	"strings"
+	"sync"
+	"unicode/utf16"
+	"unicode/utf8"
 )
 
 const (
@@ -43,6 +45,13 @@ func (f Fingerprint) RootHash() string {
 		return ""
 	}
 	return f.Prefixes[0].Hash
+}
+
+func (f Fingerprint) DeepestHash() string {
+	if len(f.Prefixes) == 0 {
+		return ""
+	}
+	return f.Prefixes[len(f.Prefixes)-1].Hash
 }
 
 // FingerprintRequest extracts rolling SHA-256 prefix keys and cumulative token
@@ -90,20 +99,18 @@ func FingerprintRequest(rawBody []byte, sessionIDHeader string) Fingerprint {
 		return fp
 	}
 
-	type msgSpan struct {
-		raw  []byte
-		role string
-	}
-	var msgs []msgSpan
+	var msgs [][]byte
 	minPrefixIdx := -1
 
 	msgArr := jsonScanner{data: messagesRaw}
 	if !msgArr.scanArray(func(elem []byte) bool {
-		role := extractMessageRole(elem)
 		idx := len(msgs)
-		msgs = append(msgs, msgSpan{raw: elem, role: role})
-		if minPrefixIdx < 0 && role != "system" && role != "developer" {
-			minPrefixIdx = idx
+		msgs = append(msgs, elem)
+		if minPrefixIdx < 0 {
+			role := extractMessageRole(elem)
+			if role != "system" && role != "developer" {
+				minPrefixIdx = idx
+			}
 		}
 		return true
 	}) {
@@ -120,22 +127,23 @@ func FingerprintRequest(rawBody []byte, sessionIDHeader string) Fingerprint {
 	}
 	fp.MinPrefixIdx = minPrefixIdx
 
-	h := sha256.New()
-	writeTaggedString(h, "dom", prefixHashDomain)
+	h := acquirePrefixHasher()
+	defer releasePrefixHasher(h)
+	h.writeTaggedString("dom", prefixHashDomain)
 
 	sid := strings.TrimSpace(sessionIDHeader)
 	if fp.PromptCacheKey != "" {
-		writeTaggedString(h, "pck", fp.PromptCacheKey)
+		h.writeTaggedString("pck", fp.PromptCacheKey)
 	}
 	if sid != "" {
-		writeTaggedString(h, "sid", sid)
+		h.writeTaggedString("sid", sid)
 	}
 
 	var cumTextBytes int64
 	var cumImages int
 
 	if !isEmptyJSONListOrNull(toolsRaw) {
-		n := writeTaggedCanonicalJSON(h, "tools", toolsRaw)
+		n := writeTaggedCanonicalToolsJSON(h, "tools", toolsRaw)
 		cumTextBytes += int64(n)
 	}
 	if !isNullOrEmpty(toolChoiceRaw) {
@@ -144,22 +152,24 @@ func FingerprintRequest(rawBody []byte, sessionIDHeader string) Fingerprint {
 	}
 
 	for i := 0; i < minPrefixIdx; i++ {
-		tb, imgs := hashMessageRaw(h, msgs[i].raw)
+		tb, imgs := hashMessageRaw(h, msgs[i])
 		cumTextBytes += tb
 		cumImages += imgs
 	}
 
 	fp.Prefixes = make([]PrefixEntry, 0, len(msgs)-minPrefixIdx)
 	var sumBuf [sha256.Size]byte
+	var hexBuf [sha256.Size * 2]byte
 	for i := minPrefixIdx; i < len(msgs); i++ {
-		tb, imgs := hashMessageRaw(h, msgs[i].raw)
+		tb, imgs := hashMessageRaw(h, msgs[i])
 		cumTextBytes += tb
 		cumImages += imgs
 
-		sum := h.Sum(sumBuf[:0])
+		sum := h.sum(sumBuf[:0])
+		hex.Encode(hexBuf[:], sum)
 		est := int(cumTextBytes/estBytesPerTextToken) + cumImages*estTokensPerImage
 		fp.Prefixes = append(fp.Prefixes, PrefixEntry{
-			Hash:      hex.EncodeToString(sum),
+			Hash:      string(hexBuf[:]),
 			EstTokens: est,
 			MsgIdx:    i,
 		})
@@ -211,20 +221,18 @@ func FingerprintAnthropicRequest(rawBody []byte, sessionIDHeader string) Fingerp
 		return fp
 	}
 
-	type msgSpan struct {
-		raw  []byte
-		role string
-	}
-	var msgs []msgSpan
+	var msgs [][]byte
 	minPrefixIdx := -1
 
 	msgArr := jsonScanner{data: messagesRaw}
 	if !msgArr.scanArray(func(elem []byte) bool {
-		role := extractMessageRole(elem)
 		idx := len(msgs)
-		msgs = append(msgs, msgSpan{raw: elem, role: role})
-		if minPrefixIdx < 0 && role != "system" && role != "developer" {
-			minPrefixIdx = idx
+		msgs = append(msgs, elem)
+		if minPrefixIdx < 0 {
+			role := extractMessageRole(elem)
+			if role != "system" && role != "developer" {
+				minPrefixIdx = idx
+			}
 		}
 		return true
 	}) {
@@ -241,18 +249,19 @@ func FingerprintAnthropicRequest(rawBody []byte, sessionIDHeader string) Fingerp
 	}
 	fp.MinPrefixIdx = minPrefixIdx
 
-	h := sha256.New()
-	writeTaggedString(h, "dom", prefixHashDomainAnthropic)
+	h := acquirePrefixHasher()
+	defer releasePrefixHasher(h)
+	h.writeTaggedString("dom", prefixHashDomainAnthropic)
 
 	if sid := strings.TrimSpace(sessionIDHeader); sid != "" {
-		writeTaggedString(h, "sid", sid)
+		h.writeTaggedString("sid", sid)
 	}
 
 	var cumTextBytes int64
 	var cumImages int
 
 	if !isEmptyJSONListOrNull(toolsRaw) {
-		n := writeTaggedCanonicalJSON(h, "tools", toolsRaw)
+		n := writeTaggedCanonicalToolsJSON(h, "tools", toolsRaw)
 		cumTextBytes += int64(n)
 	}
 	if !isNullOrEmpty(toolChoiceRaw) {
@@ -264,22 +273,24 @@ func FingerprintAnthropicRequest(rawBody []byte, sessionIDHeader string) Fingerp
 	}
 
 	for i := 0; i < minPrefixIdx; i++ {
-		tb, imgs := hashAnthropicMessageRaw(h, msgs[i].raw)
+		tb, imgs := hashAnthropicMessageRaw(h, msgs[i])
 		cumTextBytes += tb
 		cumImages += imgs
 	}
 
 	fp.Prefixes = make([]PrefixEntry, 0, len(msgs)-minPrefixIdx)
 	var sumBuf [sha256.Size]byte
+	var hexBuf [sha256.Size * 2]byte
 	for i := minPrefixIdx; i < len(msgs); i++ {
-		tb, imgs := hashAnthropicMessageRaw(h, msgs[i].raw)
+		tb, imgs := hashAnthropicMessageRaw(h, msgs[i])
 		cumTextBytes += tb
 		cumImages += imgs
 
-		sum := h.Sum(sumBuf[:0])
+		sum := h.sum(sumBuf[:0])
+		hex.Encode(hexBuf[:], sum)
 		est := int(cumTextBytes/estBytesPerTextToken) + cumImages*estTokensPerImage
 		fp.Prefixes = append(fp.Prefixes, PrefixEntry{
-			Hash:      hex.EncodeToString(sum),
+			Hash:      string(hexBuf[:]),
 			EstTokens: est,
 			MsgIdx:    i,
 		})
@@ -346,21 +357,22 @@ func FingerprintResponsesRequest(rawBody []byte, sessionIDHeader string) Fingerp
 		return fp
 	}
 
-	h := sha256.New()
-	writeTaggedString(h, "dom", prefixHashDomainResponses)
+	h := acquirePrefixHasher()
+	defer releasePrefixHasher(h)
+	h.writeTaggedString("dom", prefixHashDomainResponses)
 
 	if fp.PromptCacheKey != "" {
-		writeTaggedString(h, "pck", fp.PromptCacheKey)
+		h.writeTaggedString("pck", fp.PromptCacheKey)
 	}
 	if sid := strings.TrimSpace(sessionIDHeader); sid != "" {
-		writeTaggedString(h, "sid", sid)
+		h.writeTaggedString("sid", sid)
 	}
 
 	var cumTextBytes int64
 	var cumImages int
 
 	if !isEmptyJSONListOrNull(toolsRaw) {
-		n := writeTaggedCanonicalJSON(h, "tools", toolsRaw)
+		n := writeTaggedCanonicalToolsJSON(h, "tools", toolsRaw)
 		cumTextBytes += int64(n)
 	}
 	if !isNullOrEmpty(toolChoiceRaw) {
@@ -372,20 +384,22 @@ func FingerprintResponsesRequest(rawBody []byte, sessionIDHeader string) Fingerp
 	}
 
 	var sumBuf [sha256.Size]byte
+	var hexBuf [sha256.Size * 2]byte
 	switch input[0] {
 	case '"':
 		// Hash string shorthand identically to a single user message item so a client
 		// using string input on turn 1 and item array on turn 2 preserves prefix affinity.
-		writeTaggedString(h, "itype", "message")
-		writeTaggedString(h, "role", "user")
+		h.writeTaggedString("itype", "message")
+		h.writeTaggedString("role", "user")
 		cumTextBytes += int64(len("user"))
 		cumTextBytes += hashJSONStringSlice(h, "cstr", input)
 
-		sum := h.Sum(sumBuf[:0])
+		sum := h.sum(sumBuf[:0])
+		hex.Encode(hexBuf[:], sum)
 		est := int(cumTextBytes/estBytesPerTextToken) + cumImages*estTokensPerImage
 		fp.MinPrefixIdx = 0
 		fp.Prefixes = []PrefixEntry{{
-			Hash:      hex.EncodeToString(sum),
+			Hash:      string(hexBuf[:]),
 			EstTokens: est,
 			MsgIdx:    0,
 		}}
@@ -396,11 +410,12 @@ func FingerprintResponsesRequest(rawBody []byte, sessionIDHeader string) Fingerp
 		tb, imgs := hashResponsesItemRaw(h, input)
 		cumTextBytes += tb
 		cumImages += imgs
-		sum := h.Sum(sumBuf[:0])
+		sum := h.sum(sumBuf[:0])
+		hex.Encode(hexBuf[:], sum)
 		est := int(cumTextBytes/estBytesPerTextToken) + cumImages*estTokensPerImage
 		fp.MinPrefixIdx = 0
 		fp.Prefixes = []PrefixEntry{{
-			Hash:      hex.EncodeToString(sum),
+			Hash:      string(hexBuf[:]),
 			EstTokens: est,
 			MsgIdx:    0,
 		}}
@@ -408,20 +423,17 @@ func FingerprintResponsesRequest(rawBody []byte, sessionIDHeader string) Fingerp
 		return fp
 
 	case '[':
-		type itemSpan struct {
-			raw      []byte
-			isSystem bool
-		}
-		var items []itemSpan
+		var items [][]byte
 		minPrefixIdx := -1
 
 		arrSc := jsonScanner{data: input}
 		if !arrSc.scanArray(func(elem []byte) bool {
-			isSys := isResponsesSystemItem(elem)
 			idx := len(items)
-			items = append(items, itemSpan{raw: elem, isSystem: isSys})
-			if minPrefixIdx < 0 && !isSys {
-				minPrefixIdx = idx
+			items = append(items, elem)
+			if minPrefixIdx < 0 {
+				if !isResponsesSystemItem(elem) {
+					minPrefixIdx = idx
+				}
 			}
 			return true
 		}) {
@@ -439,21 +451,22 @@ func FingerprintResponsesRequest(rawBody []byte, sessionIDHeader string) Fingerp
 		fp.MinPrefixIdx = minPrefixIdx
 
 		for i := 0; i < minPrefixIdx; i++ {
-			tb, imgs := hashResponsesItemRaw(h, items[i].raw)
+			tb, imgs := hashResponsesItemRaw(h, items[i])
 			cumTextBytes += tb
 			cumImages += imgs
 		}
 
 		fp.Prefixes = make([]PrefixEntry, 0, len(items)-minPrefixIdx)
 		for i := minPrefixIdx; i < len(items); i++ {
-			tb, imgs := hashResponsesItemRaw(h, items[i].raw)
+			tb, imgs := hashResponsesItemRaw(h, items[i])
 			cumTextBytes += tb
 			cumImages += imgs
 
-			sum := h.Sum(sumBuf[:0])
+			sum := h.sum(sumBuf[:0])
+			hex.Encode(hexBuf[:], sum)
 			est := int(cumTextBytes/estBytesPerTextToken) + cumImages*estTokensPerImage
 			fp.Prefixes = append(fp.Prefixes, PrefixEntry{
-				Hash:      hex.EncodeToString(sum),
+				Hash:      string(hexBuf[:]),
 				EstTokens: est,
 				MsgIdx:    i,
 			})
@@ -522,24 +535,63 @@ func normalizeAnthropicBillingHeader(s string) string {
 	return s
 }
 
-func hashAnthropicSystemText(h io.Writer, tag string, raw []byte) int64 {
+func writeNormalizedBillingHeaderBytes(h *prefixHasher, tag string, b []byte) int64 {
+	const prefix = "x-anthropic-billing-header:"
+	idxPrefix := bytes.Index(b, []byte(prefix))
+	if idxPrefix >= 0 && (idxPrefix == 0 || b[idxPrefix-1] == '\n' || b[idxPrefix-1] == '\r') {
+		searchFrom := idxPrefix + len(prefix)
+		lineEnd := len(b)
+		if nl := bytes.IndexByte(b[searchFrom:], '\n'); nl >= 0 {
+			lineEnd = searchFrom + nl
+		}
+		if relCch := bytes.Index(b[searchFrom:lineEnd], []byte("cch=")); relCch >= 0 {
+			valStart := searchFrom + relCch + len("cch=")
+			valEnd := valStart
+			for valEnd < lineEnd && isHexByte(b[valEnd]) {
+				valEnd++
+			}
+			if valEnd > valStart && valEnd < lineEnd && b[valEnd] == ';' {
+				normLen := valStart + len("fffff") + (len(b) - valEnd)
+				h.writeTagLen(tag, uint64(normLen))
+				h.writeBytes(b[:valStart])
+				h.writeString("fffff")
+				h.writeBytes(b[valEnd:])
+				h.writeByte(0)
+				return int64(normLen)
+			}
+		}
+	}
+	h.writeTaggedBytes(tag, b)
+	return int64(len(b))
+}
+
+func hashAnthropicSystemText(h *prefixHasher, tag string, raw []byte) int64 {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) >= 2 && trimmed[0] == '"' && trimmed[len(trimmed)-1] == '"' {
 		inner := trimmed[1 : len(trimmed)-1]
-		if bytes.IndexByte(inner, '\\') < 0 && !bytes.Contains(inner, []byte("x-anthropic-billing-header:")) {
-			writeTaggedBytes(h, tag, inner)
-			return int64(len(inner))
+		hasBillingHint := bytes.Contains(inner, []byte("x-anthropic-billing-header:")) ||
+			bytes.Contains(inner, []byte(`\u`))
+		if !hasBillingHint {
+			return hashJSONStringSlice(h, tag, trimmed)
+		}
+		if bytes.IndexByte(inner, '\\') < 0 {
+			return writeNormalizedBillingHeaderBytes(h, tag, inner)
+		}
+		if len(inner) <= len(h.scratch) {
+			if n, ok := unescapeJSONStringToBuf(h.scratch[:], inner); ok {
+				return writeNormalizedBillingHeaderBytes(h, tag, h.scratch[:n])
+			}
 		}
 		s := decodeJSONStringSlice(trimmed)
 		norm := normalizeAnthropicBillingHeader(s)
-		writeTaggedString(h, tag, norm)
+		h.writeTaggedString(tag, norm)
 		return int64(len(norm))
 	}
-	writeTaggedBytes(h, tag, trimmed)
+	h.writeTaggedBytes(tag, trimmed)
 	return int64(len(trimmed))
 }
 
-func hashAnthropicSystemRaw(h io.Writer, systemRaw []byte) int64 {
+func hashAnthropicSystemRaw(h *prefixHasher, systemRaw []byte) int64 {
 	trimmed := bytes.TrimSpace(systemRaw)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
 		return 0
@@ -587,7 +639,7 @@ func hashAnthropicSystemRaw(h io.Writer, systemRaw []byte) int64 {
 	return int64(writeTaggedCanonicalJSON(h, "sysraw", trimmed))
 }
 
-func hashAnthropicMessageRaw(h io.Writer, rawMsg []byte) (int64, int) {
+func hashAnthropicMessageRaw(h *prefixHasher, rawMsg []byte) (int64, int) {
 	trimmed := bytes.TrimSpace(rawMsg)
 	if len(trimmed) == 0 || trimmed[0] != '{' {
 		n := writeTaggedCanonicalJSON(h, "mraw", trimmed)
@@ -615,18 +667,18 @@ func hashAnthropicMessageRaw(h io.Writer, rawMsg []byte) (int64, int) {
 	var textBytes int64
 	var images int
 
-	role := strings.ToLower(strings.TrimSpace(decodeJSONStringSlice(roleRaw)))
-	writeTaggedString(h, "role", role)
+	role := decodeLowerTrimmedRole(roleRaw)
+	h.writeTaggedString("role", role)
 	textBytes += int64(len(role))
 
 	content := bytes.TrimSpace(contentRaw)
 	switch {
 	case len(content) == 0 || bytes.Equal(content, []byte("null")):
-		writeTaggedBytes(h, "cnull", nil)
+		h.writeTaggedBytes("cnull", nil)
 	case content[0] == '"':
 		textBytes += hashJSONStringSlice(h, "cstr", content)
 	case content[0] == '[':
-		writeTaggedString(h, "carr", "start")
+		h.writeTaggedString("carr", "start")
 		arrSc := jsonScanner{data: content}
 		if arrSc.scanArray(func(elem []byte) bool {
 			tb, imgs := hashAnthropicContentPartRaw(h, elem)
@@ -634,9 +686,9 @@ func hashAnthropicMessageRaw(h io.Writer, rawMsg []byte) (int64, int) {
 			images += imgs
 			return true
 		}) {
-			writeTaggedString(h, "carr", "end")
+			h.writeTaggedString("carr", "end")
 		} else {
-			writeTaggedBytes(h, "craw", content)
+			h.writeTaggedBytes("craw", content)
 			textBytes += int64(len(content))
 		}
 	default:
@@ -647,7 +699,7 @@ func hashAnthropicMessageRaw(h io.Writer, rawMsg []byte) (int64, int) {
 	return textBytes, images
 }
 
-func hashAnthropicContentPartRaw(h io.Writer, rawPart []byte) (int64, int) {
+func hashAnthropicContentPartRaw(h *prefixHasher, rawPart []byte) (int64, int) {
 	trimmed := bytes.TrimSpace(rawPart)
 	if len(trimmed) == 0 || trimmed[0] != '{' {
 		n := writeTaggedCanonicalJSON(h, "part", trimmed)
@@ -705,56 +757,47 @@ func hashAnthropicContentPartRaw(h io.Writer, rawPart []byte) (int64, int) {
 		return int64(n), 0
 	}
 
-	ptype := decodeJSONStringSlice(typeRaw)
+	ptype := decodeCommonToken(typeRaw)
 	switch ptype {
 	case "text":
-		writeTaggedString(h, "ptype", "text")
+		h.writeTaggedString("ptype", "text")
 		return hashJSONStringSlice(h, "ptext", bytes.TrimSpace(textRaw)), 0
 
 	case "thinking":
-		writeTaggedString(h, "ptype", "thinking")
+		h.writeTaggedString("ptype", "thinking")
 		return hashJSONStringSlice(h, "pthink", bytes.TrimSpace(thinkingRaw)), 0
 
 	case "image", "image_url", "input_image":
-		writeTaggedString(h, "pimg", ptype)
+		h.writeTaggedString("pimg", ptype)
 		hashImageFieldsRaw(h, imageURLRaw, imageRaw, urlRaw, sourceRaw)
 		return 0, 1
 
 	case "tool_use":
-		writeTaggedString(h, "ptype", "tool_use")
+		h.writeTaggedString("ptype", "tool_use")
 		var tb int64
-		if id := decodeJSONStringSlice(idRaw); id != "" {
-			writeTaggedString(h, "tuid", id)
-			tb += int64(len(id))
-		}
-		if name := decodeJSONStringSlice(nameRaw); name != "" {
-			writeTaggedString(h, "tuname", name)
-			tb += int64(len(name))
-		}
+		tb += hashOptionalJSONStringSlice(h, "tuid", idRaw)
+		tb += hashOptionalJSONStringSlice(h, "tuname", nameRaw)
 		if !isNullOrEmpty(inputRaw) {
 			tb += int64(writeTaggedCanonicalJSON(h, "tuin", inputRaw))
 		}
 		return tb, 0
 
 	case "tool_result":
-		writeTaggedString(h, "ptype", "tool_result")
+		h.writeTaggedString("ptype", "tool_result")
 		var tb int64
 		var imgs int
-		if tuid := decodeJSONStringSlice(toolUseIDRaw); tuid != "" {
-			writeTaggedString(h, "trid", tuid)
-			tb += int64(len(tuid))
-		}
+		tb += hashOptionalJSONStringSlice(h, "trid", toolUseIDRaw)
 		if bytes.Equal(bytes.TrimSpace(isErrorRaw), []byte("true")) {
-			writeTaggedString(h, "trerr", "1")
+			h.writeTaggedString("trerr", "1")
 		}
 		ct := bytes.TrimSpace(contentRaw)
 		switch {
 		case len(ct) == 0 || bytes.Equal(ct, []byte("null")):
-			writeTaggedBytes(h, "trnull", nil)
+			h.writeTaggedBytes("trnull", nil)
 		case ct[0] == '"':
 			tb += hashJSONStringSlice(h, "trstr", ct)
 		case ct[0] == '[':
-			writeTaggedString(h, "trarr", "start")
+			h.writeTaggedString("trarr", "start")
 			arrSc := jsonScanner{data: ct}
 			if arrSc.scanArray(func(elem []byte) bool {
 				etb, eimgs := hashAnthropicContentPartRaw(h, elem)
@@ -762,9 +805,9 @@ func hashAnthropicContentPartRaw(h io.Writer, rawPart []byte) (int64, int) {
 				imgs += eimgs
 				return true
 			}) {
-				writeTaggedString(h, "trarr", "end")
+				h.writeTaggedString("trarr", "end")
 			} else {
-				writeTaggedBytes(h, "trraw", ct)
+				h.writeTaggedBytes("trraw", ct)
 				tb += int64(len(ct))
 			}
 		default:
@@ -788,16 +831,16 @@ func isResponsesSystemItem(rawItem []byte) bool {
 	sc.scanObject(func(key, val []byte) bool {
 		switch string(key) {
 		case "type":
-			itype = decodeJSONStringSlice(val)
+			itype = decodeCommonToken(val)
 		case "role":
-			role = strings.ToLower(strings.TrimSpace(decodeJSONStringSlice(val)))
+			role = decodeLowerTrimmedRole(val)
 		}
 		return true
 	})
 	return (itype == "" || itype == "message") && (role == "system" || role == "developer")
 }
 
-func hashResponsesItemRaw(h io.Writer, rawItem []byte) (int64, int) {
+func hashResponsesItemRaw(h *prefixHasher, rawItem []byte) (int64, int) {
 	trimmed := bytes.TrimSpace(rawItem)
 	if len(trimmed) == 0 || trimmed[0] != '{' {
 		n := writeTaggedCanonicalJSON(h, "item", trimmed)
@@ -858,24 +901,24 @@ func hashResponsesItemRaw(h io.Writer, rawItem []byte) (int64, int) {
 		return int64(n), 0
 	}
 
-	itype := decodeJSONStringSlice(typeRaw)
+	itype := decodeCommonToken(typeRaw)
 	switch itype {
 	case "", "message":
-		writeTaggedString(h, "itype", "message")
+		h.writeTaggedString("itype", "message")
 		var tb int64
 		var imgs int
-		role := strings.ToLower(strings.TrimSpace(decodeJSONStringSlice(roleRaw)))
-		writeTaggedString(h, "role", role)
+		role := decodeLowerTrimmedRole(roleRaw)
+		h.writeTaggedString("role", role)
 		tb += int64(len(role))
 
 		content := bytes.TrimSpace(contentRaw)
 		switch {
 		case len(content) == 0 || bytes.Equal(content, []byte("null")):
-			writeTaggedBytes(h, "cnull", nil)
+			h.writeTaggedBytes("cnull", nil)
 		case content[0] == '"':
 			tb += hashJSONStringSlice(h, "cstr", content)
 		case content[0] == '[':
-			writeTaggedString(h, "carr", "start")
+			h.writeTaggedString("carr", "start")
 			arrSc := jsonScanner{data: content}
 			if arrSc.scanArray(func(elem []byte) bool {
 				etb, eimgs := hashResponsesContentPartRaw(h, elem)
@@ -883,9 +926,9 @@ func hashResponsesItemRaw(h io.Writer, rawItem []byte) (int64, int) {
 				imgs += eimgs
 				return true
 			}) {
-				writeTaggedString(h, "carr", "end")
+				h.writeTaggedString("carr", "end")
 			} else {
-				writeTaggedBytes(h, "craw", content)
+				h.writeTaggedBytes("craw", content)
 				tb += int64(len(content))
 			}
 		default:
@@ -894,16 +937,10 @@ func hashResponsesItemRaw(h io.Writer, rawItem []byte) (int64, int) {
 		return tb, imgs
 
 	case "function_call":
-		writeTaggedString(h, "itype", "function_call")
+		h.writeTaggedString("itype", "function_call")
 		var tb int64
-		if cid := decodeJSONStringSlice(callIDRaw); cid != "" {
-			writeTaggedString(h, "cid", cid)
-			tb += int64(len(cid))
-		}
-		if name := decodeJSONStringSlice(nameRaw); name != "" {
-			writeTaggedString(h, "fname", name)
-			tb += int64(len(name))
-		}
+		tb += hashOptionalJSONStringSlice(h, "cid", callIDRaw)
+		tb += hashOptionalJSONStringSlice(h, "fname", nameRaw)
 		args := bytes.TrimSpace(argumentsRaw)
 		if len(args) > 0 && args[0] == '"' {
 			tb += hashJSONStringSlice(h, "fargs", args)
@@ -913,21 +950,18 @@ func hashResponsesItemRaw(h io.Writer, rawItem []byte) (int64, int) {
 		return tb, 0
 
 	case "function_call_output":
-		writeTaggedString(h, "itype", "function_call_output")
+		h.writeTaggedString("itype", "function_call_output")
 		var tb int64
 		var imgs int
-		if cid := decodeJSONStringSlice(callIDRaw); cid != "" {
-			writeTaggedString(h, "cid", cid)
-			tb += int64(len(cid))
-		}
+		tb += hashOptionalJSONStringSlice(h, "cid", callIDRaw)
 		out := bytes.TrimSpace(outputRaw)
 		switch {
 		case len(out) == 0 || bytes.Equal(out, []byte("null")):
-			writeTaggedBytes(h, "fout_null", nil)
+			h.writeTaggedBytes("fout_null", nil)
 		case out[0] == '"':
 			tb += hashJSONStringSlice(h, "fout_s", out)
 		case out[0] == '[':
-			writeTaggedString(h, "fout_a", "start")
+			h.writeTaggedString("fout_a", "start")
 			arrSc := jsonScanner{data: out}
 			if arrSc.scanArray(func(elem []byte) bool {
 				etb, eimgs := hashResponsesContentPartRaw(h, elem)
@@ -935,9 +969,9 @@ func hashResponsesItemRaw(h io.Writer, rawItem []byte) (int64, int) {
 				imgs += eimgs
 				return true
 			}) {
-				writeTaggedString(h, "fout_a", "end")
+				h.writeTaggedString("fout_a", "end")
 			} else {
-				writeTaggedBytes(h, "fout_raw", out)
+				h.writeTaggedBytes("fout_raw", out)
 				tb += int64(len(out))
 			}
 		default:
@@ -946,12 +980,12 @@ func hashResponsesItemRaw(h io.Writer, rawItem []byte) (int64, int) {
 		return tb, imgs
 
 	case "reasoning":
-		writeTaggedString(h, "itype", "reasoning")
+		h.writeTaggedString("itype", "reasoning")
 		var tb int64
 		var imgs int
 		hashedAny := false
 		if ct := bytes.TrimSpace(contentRaw); len(ct) > 0 && ct[0] == '[' {
-			writeTaggedString(h, "rcarr", "start")
+			h.writeTaggedString("rcarr", "start")
 			arrSc := jsonScanner{data: ct}
 			if arrSc.scanArray(func(elem []byte) bool {
 				etb, eimgs := hashResponsesContentPartRaw(h, elem)
@@ -959,12 +993,12 @@ func hashResponsesItemRaw(h io.Writer, rawItem []byte) (int64, int) {
 				imgs += eimgs
 				return true
 			}) {
-				writeTaggedString(h, "rcarr", "end")
+				h.writeTaggedString("rcarr", "end")
 				hashedAny = true
 			}
 		}
 		if sm := bytes.TrimSpace(summaryRaw); len(sm) > 0 && sm[0] == '[' {
-			writeTaggedString(h, "rsarr", "start")
+			h.writeTaggedString("rsarr", "start")
 			arrSc := jsonScanner{data: sm}
 			if arrSc.scanArray(func(elem []byte) bool {
 				etb, eimgs := hashResponsesContentPartRaw(h, elem)
@@ -972,7 +1006,7 @@ func hashResponsesItemRaw(h io.Writer, rawItem []byte) (int64, int) {
 				imgs += eimgs
 				return true
 			}) {
-				writeTaggedString(h, "rsarr", "end")
+				h.writeTaggedString("rsarr", "end")
 				hashedAny = true
 			}
 		}
@@ -982,17 +1016,15 @@ func hashResponsesItemRaw(h io.Writer, rawItem []byte) (int64, int) {
 		return tb, imgs
 
 	case "item_reference":
-		writeTaggedString(h, "itype", "item_reference")
+		h.writeTaggedString("itype", "item_reference")
 		id := decodeJSONStringSlice(idRaw)
-		writeTaggedString(h, "refid", id)
+		h.writeTaggedString("refid", id)
 		return int64(len(id)), 0
 
 	case "input_image", "image_url", "image":
-		writeTaggedString(h, "pimg", itype)
+		h.writeTaggedString("pimg", itype)
 		hashImageFieldsRaw(h, imageURLRaw, imageRaw, urlRaw, sourceRaw)
-		if det := decodeJSONStringSlice(detailRaw); det != "" {
-			writeTaggedString(h, "pdet", det)
-		}
+		hashOptionalJSONStringSlice(h, "pdet", detailRaw)
 		return 0, 1
 
 	default:
@@ -1001,7 +1033,7 @@ func hashResponsesItemRaw(h io.Writer, rawItem []byte) (int64, int) {
 	}
 }
 
-func hashResponsesContentPartRaw(h io.Writer, rawPart []byte) (int64, int) {
+func hashResponsesContentPartRaw(h *prefixHasher, rawPart []byte) (int64, int) {
 	trimmed := bytes.TrimSpace(rawPart)
 	if len(trimmed) == 0 || trimmed[0] != '{' {
 		n := writeTaggedCanonicalJSON(h, "part", trimmed)
@@ -1044,23 +1076,21 @@ func hashResponsesContentPartRaw(h io.Writer, rawPart []byte) (int64, int) {
 		return int64(n), 0
 	}
 
-	ptype := decodeJSONStringSlice(typeRaw)
+	ptype := decodeCommonToken(typeRaw)
 	switch ptype {
 	case "text", "input_text", "output_text", "reasoning_text", "summary_text":
-		writeTaggedString(h, "ptype", ptype)
+		h.writeTaggedString("ptype", ptype)
 		return hashJSONStringSlice(h, "ptext", bytes.TrimSpace(textRaw)), 0
 	case "refusal":
-		writeTaggedString(h, "ptype", "refusal")
+		h.writeTaggedString("ptype", "refusal")
 		if !isNullOrEmpty(refusalRaw) {
 			return hashJSONStringSlice(h, "pref", bytes.TrimSpace(refusalRaw)), 0
 		}
 		return hashJSONStringSlice(h, "pref", bytes.TrimSpace(textRaw)), 0
 	case "input_image", "image_url", "image":
-		writeTaggedString(h, "pimg", ptype)
+		h.writeTaggedString("pimg", ptype)
 		hashImageFieldsRaw(h, imageURLRaw, imageRaw, urlRaw, sourceRaw)
-		if det := decodeJSONStringSlice(detailRaw); det != "" {
-			writeTaggedString(h, "pdet", det)
-		}
+		hashOptionalJSONStringSlice(h, "pdet", detailRaw)
 		return 0, 1
 	default:
 		n := writeTaggedCanonicalJSON(h, "part", trimmed)
@@ -1076,7 +1106,7 @@ func extractMessageRole(rawMsg []byte) string {
 	sc := jsonScanner{data: rawMsg}
 	sc.scanObject(func(key, val []byte) bool {
 		if len(key) == 4 && string(key) == "role" {
-			role = strings.ToLower(strings.TrimSpace(decodeJSONStringSlice(val)))
+			role = decodeLowerTrimmedRole(val)
 			return false
 		}
 		return true
@@ -1084,7 +1114,7 @@ func extractMessageRole(rawMsg []byte) string {
 	return role
 }
 
-func hashMessageRaw(h io.Writer, rawMsg []byte) (int64, int) {
+func hashMessageRaw(h *prefixHasher, rawMsg []byte) (int64, int) {
 	if len(rawMsg) == 0 || rawMsg[0] != '{' {
 		n := writeTaggedCanonicalJSON(h, "mraw", rawMsg)
 		return int64(n), 0
@@ -1120,28 +1150,21 @@ func hashMessageRaw(h io.Writer, rawMsg []byte) (int64, int) {
 	var textBytes int64
 	var images int
 
-	role := strings.ToLower(strings.TrimSpace(decodeJSONStringSlice(roleRaw)))
-	writeTaggedString(h, "role", role)
+	role := decodeLowerTrimmedRole(roleRaw)
+	h.writeTaggedString("role", role)
 	textBytes += int64(len(role))
 
-	if name := decodeJSONStringSlice(nameRaw); name != "" {
-		writeTaggedString(h, "name", name)
-		textBytes += int64(len(name))
-	}
-	if tcid := decodeJSONStringSlice(toolCallIDRaw); tcid != "" {
-		writeTaggedString(h, "tcid", tcid)
-		textBytes += int64(len(tcid))
-	}
+	textBytes += hashOptionalJSONStringSlice(h, "name", nameRaw)
+	textBytes += hashOptionalJSONStringSlice(h, "tcid", toolCallIDRaw)
 
 	content := bytes.TrimSpace(contentRaw)
 	switch {
 	case len(content) == 0 || bytes.Equal(content, []byte("null")):
-		writeTaggedBytes(h, "cnull", nil)
+		h.writeTaggedBytes("cnull", nil)
 	case content[0] == '"':
 		textBytes += hashJSONStringSlice(h, "cstr", content)
 	case content[0] == '[':
-		// Count parts first? Stream with start/end delimiters to avoid slice allocation.
-		writeTaggedString(h, "carr", "start")
+		h.writeTaggedString("carr", "start")
 		arrSc := jsonScanner{data: content}
 		if arrSc.scanArray(func(elem []byte) bool {
 			tb, imgs := hashContentPartRaw(h, elem)
@@ -1149,9 +1172,9 @@ func hashMessageRaw(h io.Writer, rawMsg []byte) (int64, int) {
 			images += imgs
 			return true
 		}) {
-			writeTaggedString(h, "carr", "end")
+			h.writeTaggedString("carr", "end")
 		} else {
-			writeTaggedBytes(h, "craw", content)
+			h.writeTaggedBytes("craw", content)
 			textBytes += int64(len(content))
 		}
 	default:
@@ -1172,7 +1195,7 @@ func hashMessageRaw(h io.Writer, rawMsg []byte) (int64, int) {
 	return textBytes, images
 }
 
-func hashContentPartRaw(h io.Writer, rawPart []byte) (int64, int) {
+func hashContentPartRaw(h *prefixHasher, rawPart []byte) (int64, int) {
 	trimmed := bytes.TrimSpace(rawPart)
 	if len(trimmed) == 0 || trimmed[0] != '{' {
 		n := writeTaggedCanonicalJSON(h, "part", trimmed)
@@ -1209,14 +1232,14 @@ func hashContentPartRaw(h io.Writer, rawPart []byte) (int64, int) {
 		return int64(n), 0
 	}
 
-	ptype := decodeJSONStringSlice(typeRaw)
+	ptype := decodeCommonToken(typeRaw)
 	switch ptype {
 	case "text", "input_text":
-		writeTaggedString(h, "ptype", ptype)
+		h.writeTaggedString("ptype", ptype)
 		tb := hashJSONStringSlice(h, "ptext", bytes.TrimSpace(textRaw))
 		return tb, 0
 	case "image_url", "input_image", "image":
-		writeTaggedString(h, "pimg", ptype)
+		h.writeTaggedString("pimg", ptype)
 		hashImageFieldsRaw(h, imageURLRaw, imageRaw, urlRaw, sourceRaw)
 		return 0, 1
 	default:
@@ -1227,7 +1250,7 @@ func hashContentPartRaw(h io.Writer, rawPart []byte) (int64, int) {
 
 // hashImageFieldsRaw hashes image URL or base64 slices directly from rawBody
 // with zero heap copies and zero base64 decoding.
-func hashImageFieldsRaw(h io.Writer, imageURLRaw, imageRaw, urlRaw, sourceRaw []byte) {
+func hashImageFieldsRaw(h *prefixHasher, imageURLRaw, imageRaw, urlRaw, sourceRaw []byte) {
 	if raw := bytes.TrimSpace(imageURLRaw); len(raw) > 0 && !bytes.Equal(raw, []byte("null")) {
 		if raw[0] == '{' {
 			var uRaw, detRaw []byte
@@ -1241,22 +1264,20 @@ func hashImageFieldsRaw(h io.Writer, imageURLRaw, imageRaw, urlRaw, sourceRaw []
 				}
 				return true
 			}) {
-				writeTaggedBytes(h, "iurl", bytes.TrimSpace(uRaw))
-				if det := decodeJSONStringSlice(detRaw); det != "" {
-					writeTaggedString(h, "idet", det)
-				}
+				h.writeTaggedBytes("iurl", bytes.TrimSpace(uRaw))
+				hashOptionalJSONStringSlice(h, "idet", detRaw)
 				return
 			}
 		}
-		writeTaggedBytes(h, "iurl", raw)
+		h.writeTaggedBytes("iurl", raw)
 		return
 	}
 	if raw := bytes.TrimSpace(imageRaw); len(raw) > 0 && !bytes.Equal(raw, []byte("null")) {
-		writeTaggedBytes(h, "iimg", raw)
+		h.writeTaggedBytes("iimg", raw)
 		return
 	}
 	if raw := bytes.TrimSpace(urlRaw); len(raw) > 0 && !bytes.Equal(raw, []byte("null")) {
-		writeTaggedBytes(h, "iurl2", raw)
+		h.writeTaggedBytes("iurl2", raw)
 		return
 	}
 	if raw := bytes.TrimSpace(sourceRaw); len(raw) > 0 && !bytes.Equal(raw, []byte("null")) {
@@ -1276,40 +1297,335 @@ func hashImageFieldsRaw(h io.Writer, imageURLRaw, imageRaw, urlRaw, sourceRaw []
 				}
 				return true
 			}) {
-				writeTaggedString(h, "stype", decodeJSONStringSlice(sTypeRaw))
-				if mime := decodeJSONStringSlice(sMimeRaw); mime != "" {
-					writeTaggedString(h, "smime", mime)
-				}
+				h.writeTaggedString("stype", decodeCommonToken(sTypeRaw))
+				hashOptionalJSONStringSlice(h, "smime", sMimeRaw)
 				if d := bytes.TrimSpace(sDataRaw); len(d) > 0 {
-					writeTaggedBytes(h, "sdata", d)
+					h.writeTaggedBytes("sdata", d)
 				}
 				if u := bytes.TrimSpace(sURLRaw); len(u) > 0 {
-					writeTaggedBytes(h, "surl", u)
+					h.writeTaggedBytes("surl", u)
 				}
 				return
 			}
 		}
-		writeTaggedBytes(h, "isrc", raw)
+		h.writeTaggedBytes("isrc", raw)
 	}
 }
 
-// hashJSONStringSlice hashes a JSON string literal directly from raw bytes when
-// unescaped (zero alloc), falling back to json.Unmarshal when escapes exist.
-func hashJSONStringSlice(h io.Writer, tag string, raw []byte) int64 {
+func parseHex4(b []byte) (rune, bool) {
+	var v rune
+	for k := 0; k < 4; k++ {
+		c := b[k]
+		v <<= 4
+		switch {
+		case c >= '0' && c <= '9':
+			v |= rune(c - '0')
+		case c >= 'a' && c <= 'f':
+			v |= rune(c - 'a' + 10)
+		case c >= 'A' && c <= 'F':
+			v |= rune(c - 'A' + 10)
+		default:
+			return 0, false
+		}
+	}
+	return v, true
+}
+
+// decodeJSONEscape decodes one JSON string escape starting at inner[i] == '\\',
+// matching encoding/json.Unmarshal bit-for-bit (including UTF-16 surrogate pairs
+// and U+FFFD replacement of lone surrogates).
+func decodeJSONEscape(inner []byte, i int) (rune, int, bool) {
+	if i+1 >= len(inner) {
+		return 0, i, false
+	}
+	switch inner[i+1] {
+	case '"':
+		return '"', i + 2, true
+	case '\\':
+		return '\\', i + 2, true
+	case '/':
+		return '/', i + 2, true
+	case 'b':
+		return '\b', i + 2, true
+	case 'f':
+		return '\f', i + 2, true
+	case 'n':
+		return '\n', i + 2, true
+	case 'r':
+		return '\r', i + 2, true
+	case 't':
+		return '\t', i + 2, true
+	case 'u':
+		if i+6 > len(inner) {
+			return 0, i, false
+		}
+		r1, ok := parseHex4(inner[i+2 : i+6])
+		if !ok {
+			return 0, i, false
+		}
+		next := i + 6
+		if utf16.IsSurrogate(r1) {
+			if r1 >= 0xD800 && r1 <= 0xDBFF && next+6 <= len(inner) && inner[next] == '\\' && inner[next+1] == 'u' {
+				if r2, ok2 := parseHex4(inner[next+2 : next+6]); ok2 && r2 >= 0xDC00 && r2 <= 0xDFFF {
+					return utf16.DecodeRune(r1, r2), next + 6, true
+				}
+			}
+			return utf8.RuneError, next, true
+		}
+		return r1, next, true
+	default:
+		return 0, i, false
+	}
+}
+
+func unescapeJSONStringToBuf(dst, inner []byte) (int, bool) {
+	out := 0
+	i := 0
+	n := len(inner)
+	for i < n {
+		start := i
+		for i < n {
+			b := inner[i]
+			if b < 0x20 || b >= 0x80 || b == '\\' || b == '"' {
+				break
+			}
+			i++
+		}
+		if i > start {
+			out += copy(dst[out:], inner[start:i])
+			if i >= n {
+				break
+			}
+		}
+		b := inner[i]
+		if b == '\\' {
+			r, next, ok := decodeJSONEscape(inner, i)
+			if !ok {
+				return 0, false
+			}
+			if r < utf8.RuneSelf {
+				dst[out] = byte(r)
+				out++
+			} else {
+				out += utf8.EncodeRune(dst[out:], r)
+			}
+			i = next
+			continue
+		}
+		if b >= 0x80 {
+			r, size := utf8.DecodeRune(inner[i:])
+			if r == utf8.RuneError && size == 1 {
+				return 0, false
+			}
+			out += copy(dst[out:], inner[i:i+size])
+			i += size
+			continue
+		}
+		return 0, false
+	}
+	return out, true
+}
+
+func measureUnescapedJSONString(inner []byte) (int, bool) {
+	out := 0
+	i := 0
+	n := len(inner)
+	for i < n {
+		start := i
+		for i < n {
+			b := inner[i]
+			if b < 0x20 || b >= 0x80 || b == '\\' || b == '"' {
+				break
+			}
+			i++
+		}
+		out += i - start
+		if i >= n {
+			break
+		}
+		b := inner[i]
+		if b == '\\' {
+			r, next, ok := decodeJSONEscape(inner, i)
+			if !ok {
+				return 0, false
+			}
+			if r < utf8.RuneSelf {
+				out++
+			} else {
+				out += utf8.RuneLen(r)
+			}
+			i = next
+			continue
+		}
+		if b >= 0x80 {
+			r, size := utf8.DecodeRune(inner[i:])
+			if r == utf8.RuneError && size == 1 {
+				return 0, false
+			}
+			out += size
+			i += size
+			continue
+		}
+		return 0, false
+	}
+	return out, true
+}
+
+func streamUnescapeJSONString(h *prefixHasher, inner []byte) {
+	var runeBuf [utf8.UTFMax]byte
+	i := 0
+	n := len(inner)
+	for i < n {
+		start := i
+		for i < n {
+			b := inner[i]
+			if b < 0x20 || b >= 0x80 || b == '\\' || b == '"' {
+				break
+			}
+			i++
+		}
+		if i > start {
+			h.writeBytes(inner[start:i])
+			if i >= n {
+				break
+			}
+		}
+		b := inner[i]
+		if b == '\\' {
+			r, next, _ := decodeJSONEscape(inner, i)
+			if r < utf8.RuneSelf {
+				h.writeByte(byte(r))
+			} else {
+				k := utf8.EncodeRune(runeBuf[:], r)
+				h.writeBytes(runeBuf[:k])
+			}
+			i = next
+			continue
+		}
+		_, size := utf8.DecodeRune(inner[i:])
+		h.writeBytes(inner[i : i+size])
+		i += size
+	}
+}
+
+// hashJSONStringSlice streams a JSON string literal into h with zero heap
+// allocations (1-pass into scratch for <=4 KiB, 2-pass streaming for larger
+// strings), matching json.Unmarshal bit-for-bit and falling back to
+// json.Unmarshal only on malformed input or invalid UTF-8 sequences.
+func hashJSONStringSlice(h *prefixHasher, tag string, raw []byte) int64 {
 	if len(raw) >= 2 && raw[0] == '"' && raw[len(raw)-1] == '"' {
 		inner := raw[1 : len(raw)-1]
 		if bytes.IndexByte(inner, '\\') < 0 {
-			writeTaggedBytes(h, tag, inner)
+			h.writeTaggedBytes(tag, inner)
 			return int64(len(inner))
+		}
+		if len(inner) <= len(h.scratch) {
+			if n, ok := unescapeJSONStringToBuf(h.scratch[:], inner); ok {
+				h.writeTaggedBytes(tag, h.scratch[:n])
+				return int64(n)
+			}
+		} else if unescLen, ok := measureUnescapedJSONString(inner); ok {
+			h.writeTagLen(tag, uint64(unescLen))
+			streamUnescapeJSONString(h, inner)
+			h.writeByte(0)
+			return int64(unescLen)
 		}
 		var s string
 		if err := json.Unmarshal(raw, &s); err == nil {
-			writeTaggedString(h, tag, s)
+			h.writeTaggedString(tag, s)
 			return int64(len(s))
 		}
 	}
-	writeTaggedBytes(h, tag, raw)
+	h.writeTaggedBytes(tag, raw)
 	return int64(len(raw))
+}
+
+func hashOptionalJSONStringSlice(h *prefixHasher, tag string, raw []byte) int64 {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) < 2 || trimmed[0] != '"' || trimmed[len(trimmed)-1] != '"' {
+		return 0
+	}
+	inner := trimmed[1 : len(trimmed)-1]
+	if len(inner) == 0 {
+		return 0
+	}
+	if bytes.IndexByte(inner, '\\') < 0 {
+		h.writeTaggedBytes(tag, inner)
+		return int64(len(inner))
+	}
+	if s := decodeJSONStringSlice(trimmed); s != "" {
+		h.writeTaggedString(tag, s)
+		return int64(len(s))
+	}
+	return 0
+}
+
+func decodeLowerTrimmedRole(raw []byte) string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) >= 2 && trimmed[0] == '"' && trimmed[len(trimmed)-1] == '"' {
+		switch string(trimmed[1 : len(trimmed)-1]) {
+		case "user":
+			return "user"
+		case "assistant":
+			return "assistant"
+		case "tool":
+			return "tool"
+		case "system":
+			return "system"
+		case "developer":
+			return "developer"
+		}
+	}
+	return strings.ToLower(strings.TrimSpace(decodeJSONStringSlice(trimmed)))
+}
+
+func decodeCommonToken(raw []byte) string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) >= 2 && trimmed[0] == '"' && trimmed[len(trimmed)-1] == '"' {
+		switch string(trimmed[1 : len(trimmed)-1]) {
+		case "":
+			return ""
+		case "text":
+			return "text"
+		case "input_text":
+			return "input_text"
+		case "output_text":
+			return "output_text"
+		case "reasoning_text":
+			return "reasoning_text"
+		case "summary_text":
+			return "summary_text"
+		case "thinking":
+			return "thinking"
+		case "image":
+			return "image"
+		case "image_url":
+			return "image_url"
+		case "input_image":
+			return "input_image"
+		case "tool_use":
+			return "tool_use"
+		case "tool_result":
+			return "tool_result"
+		case "message":
+			return "message"
+		case "function_call":
+			return "function_call"
+		case "function_call_output":
+			return "function_call_output"
+		case "reasoning":
+			return "reasoning"
+		case "item_reference":
+			return "item_reference"
+		case "refusal":
+			return "refusal"
+		case "base64":
+			return "base64"
+		case "url":
+			return "url"
+		}
+	}
+	return decodeJSONStringSlice(trimmed)
 }
 
 func decodeJSONStringSlice(raw []byte) string {
@@ -1550,29 +1866,203 @@ func unquoteKey(raw []byte) []byte {
 	return []byte(s)
 }
 
-func writeTagLen(h io.Writer, tag string, n uint64) {
-	var lenBuf [8]byte
-	_, _ = io.WriteString(h, tag)
-	_, _ = h.Write([]byte{':'})
-	binary.BigEndian.PutUint64(lenBuf[:], n)
-	_, _ = h.Write(lenBuf[:])
+var prefixHasherPool = sync.Pool{
+	New: func() any {
+		return &prefixHasher{h: sha256.New()}
+	},
 }
 
-func writeTaggedString(h io.Writer, tag, s string) {
-	writeTagLen(h, tag, uint64(len(s)))
-	_, _ = io.WriteString(h, s)
-	_, _ = h.Write([]byte{0})
+type prefixHasher struct {
+	h       hash.Hash
+	buf     [4096]byte
+	n       int
+	scratch [4096]byte
 }
 
-func writeTaggedBytes(h io.Writer, tag string, b []byte) {
-	writeTagLen(h, tag, uint64(len(b)))
-	_, _ = h.Write(b)
-	_, _ = h.Write([]byte{0})
+func acquirePrefixHasher() *prefixHasher {
+	ph := prefixHasherPool.Get().(*prefixHasher)
+	ph.h.Reset()
+	ph.n = 0
+	return ph
 }
 
-func writeTaggedCanonicalJSON(h io.Writer, tag string, raw []byte) int {
+func releasePrefixHasher(ph *prefixHasher) {
+	prefixHasherPool.Put(ph)
+}
+
+func (p *prefixHasher) flush() {
+	if p.n > 0 {
+		_, _ = p.h.Write(p.buf[:p.n])
+		p.n = 0
+	}
+}
+
+func (p *prefixHasher) writeByte(b byte) {
+	if p.n == len(p.buf) {
+		p.flush()
+	}
+	p.buf[p.n] = b
+	p.n++
+}
+
+func (p *prefixHasher) writeBytes(b []byte) {
+	if len(b) == 0 {
+		return
+	}
+	if p.n+len(b) <= len(p.buf) {
+		copy(p.buf[p.n:], b)
+		p.n += len(b)
+		return
+	}
+	p.flush()
+	if len(b) >= len(p.buf) {
+		_, _ = p.h.Write(b)
+		return
+	}
+	copy(p.buf[:], b)
+	p.n = len(b)
+}
+
+func (p *prefixHasher) writeString(s string) {
+	for len(s) > 0 {
+		avail := len(p.buf) - p.n
+		if avail == 0 {
+			p.flush()
+			avail = len(p.buf)
+		}
+		k := copy(p.buf[p.n:], s)
+		p.n += k
+		s = s[k:]
+	}
+}
+
+func (p *prefixHasher) writeTagLen(tag string, n uint64) {
+	p.writeString(tag)
+	p.writeByte(':')
+	if len(p.buf)-p.n < 8 {
+		p.flush()
+	}
+	binary.BigEndian.PutUint64(p.buf[p.n:p.n+8], n)
+	p.n += 8
+}
+
+func (p *prefixHasher) writeTaggedString(tag, s string) {
+	p.writeTagLen(tag, uint64(len(s)))
+	p.writeString(s)
+	p.writeByte(0)
+}
+
+func (p *prefixHasher) writeTaggedBytes(tag string, b []byte) {
+	p.writeTagLen(tag, uint64(len(b)))
+	p.writeBytes(b)
+	p.writeByte(0)
+}
+
+func (p *prefixHasher) sum(dst []byte) []byte {
+	p.flush()
+	return p.h.Sum(dst)
+}
+
+const (
+	toolsCanonCacheCap      = 64
+	toolsCanonCacheMaxBytes = 256 * 1024
+)
+
+type toolsCanonEntry struct {
+	key     [sha256.Size]byte
+	canon   []byte
+	usedSeq uint64
+	valid   bool
+}
+
+type toolsCanonCache struct {
+	mu      sync.Mutex
+	seq     uint64
+	index   map[[sha256.Size]byte]int
+	entries [toolsCanonCacheCap]toolsCanonEntry
+}
+
+var defaultToolsCanonCache toolsCanonCache
+
+func (c *toolsCanonCache) get(key [sha256.Size]byte) ([]byte, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.index == nil {
+		return nil, false
+	}
+	idx, ok := c.index[key]
+	if !ok {
+		return nil, false
+	}
+	c.seq++
+	c.entries[idx].usedSeq = c.seq
+	return c.entries[idx].canon, true
+}
+
+func (c *toolsCanonCache) put(key [sha256.Size]byte, canon []byte) {
+	if len(canon) > toolsCanonCacheMaxBytes {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.index == nil {
+		c.index = make(map[[sha256.Size]byte]int, toolsCanonCacheCap)
+	}
+	c.seq++
+	if idx, ok := c.index[key]; ok {
+		c.entries[idx].canon = canon
+		c.entries[idx].usedSeq = c.seq
+		return
+	}
+	slot := -1
+	var minSeq uint64
+	for i := range c.entries {
+		if !c.entries[i].valid {
+			slot = i
+			break
+		}
+		if slot < 0 || c.entries[i].usedSeq < minSeq {
+			slot = i
+			minSeq = c.entries[i].usedSeq
+		}
+	}
+	if c.entries[slot].valid {
+		delete(c.index, c.entries[slot].key)
+	}
+	c.entries[slot] = toolsCanonEntry{
+		key:     key,
+		canon:   canon,
+		usedSeq: c.seq,
+		valid:   true,
+	}
+	c.index[key] = slot
+}
+
+func writeTaggedCanonicalToolsJSON(h *prefixHasher, tag string, raw []byte) int {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		h.writeTaggedBytes(tag, nil)
+		return 0
+	}
+	rawKey := sha256.Sum256(trimmed)
+	canon, hit := defaultToolsCanonCache.get(rawKey)
+	if !hit {
+		canon = canonicalizeJSON(trimmed)
+		if len(canon) <= toolsCanonCacheMaxBytes {
+			cached := canon
+			if len(cached) > 0 && &cached[0] == &trimmed[0] {
+				cached = append([]byte(nil), cached...)
+			}
+			defaultToolsCanonCache.put(rawKey, cached)
+		}
+	}
+	h.writeTaggedBytes(tag, canon)
+	return len(canon)
+}
+
+func writeTaggedCanonicalJSON(h *prefixHasher, tag string, raw []byte) int {
 	canon := canonicalizeJSON(raw)
-	writeTaggedBytes(h, tag, canon)
+	h.writeTaggedBytes(tag, canon)
 	return len(canon)
 }
 
@@ -1587,55 +2077,9 @@ func canonicalizeJSON(raw []byte) []byte {
 	if err := dec.Decode(&v); err != nil {
 		return trimmed
 	}
-	var buf bytes.Buffer
-	buf.Grow(len(trimmed))
-	encodeCanonical(&buf, v)
-	return buf.Bytes()
-}
-
-func encodeCanonical(buf *bytes.Buffer, v any) {
-	switch val := v.(type) {
-	case nil:
-		buf.WriteString("null")
-	case bool:
-		if val {
-			buf.WriteString("true")
-		} else {
-			buf.WriteString("false")
-		}
-	case json.Number:
-		buf.WriteString(val.String())
-	case string:
-		b, _ := json.Marshal(val)
-		buf.Write(b)
-	case []any:
-		buf.WriteByte('[')
-		for i, elem := range val {
-			if i > 0 {
-				buf.WriteByte(',')
-			}
-			encodeCanonical(buf, elem)
-		}
-		buf.WriteByte(']')
-	case map[string]any:
-		keys := make([]string, 0, len(val))
-		for k := range val {
-			keys = append(keys, k)
-		}
-		sort.Strings(keys)
-		buf.WriteByte('{')
-		for i, k := range keys {
-			if i > 0 {
-				buf.WriteByte(',')
-			}
-			kb, _ := json.Marshal(k)
-			buf.Write(kb)
-			buf.WriteByte(':')
-			encodeCanonical(buf, val[k])
-		}
-		buf.WriteByte('}')
-	default:
-		b, _ := json.Marshal(val)
-		buf.Write(b)
+	out, err := json.Marshal(v)
+	if err != nil {
+		return trimmed
 	}
+	return out
 }

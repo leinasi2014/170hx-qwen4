@@ -10,19 +10,34 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
 )
 
+var sseBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 32*1024)
+		return &b
+	},
+}
+
+const (
+	staleConnRetryWindow = 250 * time.Millisecond
+	maxSSDRestoreRebinds = 16
+)
+
 type Proxy struct {
-	router      *Router
-	cfg         Config
-	client      *http.Client
-	statsClient *http.Client
-	logger      *log.Logger
-	maxBody     int64
+	router           *Router
+	cfg              Config
+	client           *http.Client
+	freshClient      *http.Client
+	statsClient      *http.Client
+	logger           *log.Logger
+	maxBody          int64
+	staleRetryWindow time.Duration
 }
 
 func NewProxy(router *Router, cfg Config, logger *log.Logger) *Proxy {
@@ -31,16 +46,30 @@ func NewProxy(router *Router, cfg Config, logger *log.Logger) *Proxy {
 		respHeaderTimeout = cfg.RequestTimeout
 	}
 
+	dialer := &net.Dialer{
+		Timeout:   5 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}
+
 	transport := &http.Transport{
-		Proxy: nil,
-		DialContext: (&net.Dialer{
-			Timeout:   5 * time.Second,
-			KeepAlive: 30 * time.Second,
-		}).DialContext,
+		Proxy:                 nil,
+		DialContext:           dialer.DialContext,
 		ForceAttemptHTTP2:     false,
-		MaxIdleConns:          128,
-		MaxIdleConnsPerHost:   32,
-		IdleConnTimeout:       4 * time.Second,
+		MaxIdleConns:          32,
+		MaxIdleConnsPerHost:   4,
+		IdleConnTimeout:       3 * time.Second,
+		ResponseHeaderTimeout: respHeaderTimeout,
+		ExpectContinueTimeout: 1 * time.Second,
+		DisableCompression:    true,
+	}
+
+	// Dedicated fresh-connection transport used solely for 1-shot retries when a
+	// reused keep-alive socket returns io.EOF / connection reset before headers.
+	freshTransport := &http.Transport{
+		Proxy:                 nil,
+		DialContext:           dialer.DialContext,
+		ForceAttemptHTTP2:     false,
+		DisableKeepAlives:     true,
 		ResponseHeaderTimeout: respHeaderTimeout,
 		ExpectContinueTimeout: 1 * time.Second,
 		DisableCompression:    true,
@@ -51,10 +80,8 @@ func NewProxy(router *Router, cfg Config, logger *log.Logger) *Proxy {
 		DialContext: (&net.Dialer{
 			Timeout: 1 * time.Second,
 		}).DialContext,
-		MaxIdleConns:        32,
-		MaxIdleConnsPerHost: 4,
-		IdleConnTimeout:     60 * time.Second,
-		DisableCompression:  true,
+		DisableKeepAlives:  true,
+		DisableCompression: true,
 	}
 
 	maxBodyMB := cfg.MaxBodyMB
@@ -68,17 +95,22 @@ func NewProxy(router *Router, cfg Config, logger *log.Logger) *Proxy {
 		client: &http.Client{
 			Transport: transport,
 		},
+		freshClient: &http.Client{
+			Transport: freshTransport,
+		},
 		statsClient: &http.Client{
 			Transport: statsTransport,
 			Timeout:   2 * time.Second,
 		},
-		logger:  logger,
-		maxBody: int64(maxBodyMB) * 1024 * 1024,
+		logger:           logger,
+		maxBody:          int64(maxBodyMB) * 1024 * 1024,
+		staleRetryWindow: staleConnRetryWindow,
 	}
 }
 
 func (p *Proxy) CloseIdleConnections() {
 	p.client.CloseIdleConnections()
+	p.freshClient.CloseIdleConnections()
 	p.statsClient.CloseIdleConnections()
 }
 
@@ -362,12 +394,11 @@ func (p *Proxy) handleStatelessPost(w http.ResponseWriter, r *http.Request, prot
 					writeProtocolError(w, proto, http.StatusServiceUnavailable, "response owner worker is unavailable")
 					return
 				}
-				upReq, reqErr := p.buildUpstreamRequest(ctx, wk, targetPath, r.Header, rawBody)
+				resp, _, _, reqErr, doErr := p.doPostWithStaleRetry(ctx, r.Context(), wk, targetPath, r.Header, rawBody)
 				if reqErr != nil {
 					writeProtocolError(w, proto, http.StatusInternalServerError, reqErr.Error())
 					return
 				}
-				resp, doErr := p.client.Do(upReq)
 				if doErr != nil {
 					if r.Context().Err() != nil {
 						p.router.RecordClientCancel()
@@ -411,17 +442,19 @@ func (p *Proxy) handleStatelessPost(w http.ResponseWriter, r *http.Request, prot
 		last503Worker string
 	)
 	for attempt := 0; attempt < maxAttempts; attempt++ {
-		wk = p.router.FirstHealthyWorkerExcluding(excluded)
+		wk = p.router.LeastLoadedHealthyWorkerExcluding(excluded)
 		if wk == nil {
 			break
 		}
-		upReq, reqErr := p.buildUpstreamRequest(ctx, wk, targetPath, r.Header, rawBody)
+		var (
+			allowFailover bool
+			reqErr, doErr error
+		)
+		resp, _, allowFailover, reqErr, doErr = p.doPostWithStaleRetry(ctx, r.Context(), wk, targetPath, r.Header, rawBody)
 		if reqErr != nil {
 			writeProtocolError(w, proto, http.StatusInternalServerError, reqErr.Error())
 			return
 		}
-		var doErr error
-		resp, doErr = p.client.Do(upReq)
 		if doErr != nil {
 			if r.Context().Err() != nil {
 				p.router.RecordClientCancel()
@@ -430,8 +463,12 @@ func (p *Proxy) handleStatelessPost(w http.ResponseWriter, r *http.Request, prot
 			lastErr = doErr
 			if isDialConnectError(doErr) {
 				p.router.MarkUnhealthy(wk, doErr.Error())
-				excluded[wk.Name] = true
-				continue
+				if allowFailover {
+					excluded[wk.Name] = true
+					continue
+				}
+				writeProtocolError(w, proto, http.StatusBadGateway, "upstream request failed: "+doErr.Error())
+				return
 			}
 			if errors.Is(doErr, context.DeadlineExceeded) {
 				writeProtocolError(w, proto, http.StatusGatewayTimeout, "upstream request timed out")
@@ -581,6 +618,7 @@ func (p *Proxy) handleInference(w http.ResponseWriter, r *http.Request, proto ap
 	// Panic-safe resource guards for the active attempt & stream.
 	var (
 		activeWorker     *Worker
+		activeInflight   []string
 		activeSemRelease func()
 	)
 	releaseSem := func() {
@@ -593,15 +631,19 @@ func (p *Proxy) handleInference(w http.ResponseWriter, r *http.Request, proto ap
 	releaseWorker := func() {
 		if activeWorker != nil {
 			wk := activeWorker
+			hashes := activeInflight
 			activeWorker = nil
-			p.router.Release(wk)
+			activeInflight = nil
+			p.router.Release(wk, hashes...)
 		}
 	}
 	releaseReservation := func() {
 		if activeWorker != nil {
 			wk := activeWorker
+			hashes := activeInflight
 			activeWorker = nil
-			p.router.ReleaseReservation(wk)
+			activeInflight = nil
+			p.router.ReleaseReservation(wk, hashes...)
 		}
 	}
 	defer func() {
@@ -627,51 +669,73 @@ func (p *Proxy) handleInference(w http.ResponseWriter, r *http.Request, proto ap
 			break
 		}
 		activeWorker = sel.Worker
+		activeInflight = sel.InflightHashes
 
-		// P1-4: Only gate idle SSD-parked restores (>=64K); never hold inFlight while blocked on sem.
-		if needsSSDRestoreSlot(sel) {
-			if rel, ok := p.router.TryAcquireSSDRestore(); ok {
+		// Gate only large (>=64K) SSD-parked restores on the selected worker's host semaphore;
+		// never hold inFlight or inflightPrefixes while blocked on the semaphore.
+		for rebinds := 0; needsSSDRestoreSlot(sel); rebinds++ {
+			if rel, ok := p.router.TryAcquireSSDRestore(sel.Worker); ok {
 				activeSemRelease = rel
-			} else {
-				releaseReservation()
-				rel, semErr := p.router.AcquireSSDRestore(reqCtx)
-				if semErr != nil {
-					if r.Context().Err() != nil {
-						p.router.RecordClientCancel()
-						return
-					}
-					writeProtocolError(w, proto, http.StatusGatewayTimeout, "timed out waiting for SSD restore slot")
+				p.router.RecordSSDRestore()
+				break
+			}
+			if rebinds >= maxSSDRestoreRebinds {
+				break
+			}
+			waitWorker := sel.Worker
+			releaseReservation()
+			rel, semErr := p.router.AcquireSSDRestore(reqCtx, waitWorker)
+			if semErr != nil {
+				if r.Context().Err() != nil {
+					p.router.RecordClientCancel()
 					return
 				}
-				activeSemRelease = rel
-
-				sel, selErr = p.router.Select(fp, excluded)
-				if selErr != nil {
-					lastSelErr = selErr
-					releaseSem()
-					break
-				}
-				activeWorker = sel.Worker
-				if !needsSSDRestoreSlot(sel) {
-					releaseSem()
-				}
+				writeProtocolError(w, proto, http.StatusGatewayTimeout, "timed out waiting for SSD restore slot")
+				return
 			}
+			activeSemRelease = rel
+
+			sel, selErr = p.router.Select(fp, excluded)
+			if selErr != nil {
+				lastSelErr = selErr
+				releaseSem()
+				break
+			}
+			activeWorker = sel.Worker
+			activeInflight = sel.InflightHashes
+			if !needsSSDRestoreSlot(sel) {
+				releaseSem()
+				break
+			}
+			if sel.Worker.HostKey == waitWorker.HostKey {
+				p.router.RecordSSDRestore()
+				break
+			}
+			// Selected worker moved to a different host while waiting; release old host slot and re-check.
+			releaseSem()
+		}
+		if selErr != nil {
+			break
 		}
 
-		upReq, reqErr := p.buildUpstreamRequest(reqCtx, sel.Worker, targetPath, r.Header, rawBody)
+		var (
+			upReq         *http.Request
+			allowFailover bool
+			reqErr        error
+			doErr         error
+		)
+		resp, upReq, allowFailover, reqErr, doErr = p.doPostWithStaleRetry(reqCtx, r.Context(), sel.Worker, targetPath, r.Header, rawBody)
 		if reqErr != nil {
 			releaseSem()
-			releaseWorker()
+			releaseReservation()
 			writeProtocolError(w, proto, http.StatusInternalServerError, reqErr.Error())
 			return
 		}
 
-		var doErr error
-		resp, doErr = p.client.Do(upReq)
 		if doErr != nil {
 			releaseSem()
 			wk := activeWorker
-			releaseWorker()
+			releaseReservation()
 
 			if r.Context().Err() != nil {
 				p.router.RecordClientCancel()
@@ -679,8 +743,12 @@ func (p *Proxy) handleInference(w http.ResponseWriter, r *http.Request, proto ap
 			}
 			if isDialConnectError(doErr) {
 				p.router.MarkUnhealthy(wk, doErr.Error())
-				excluded[wk.Name] = true
-				continue
+				if allowFailover {
+					excluded[wk.Name] = true
+					continue
+				}
+				writeProtocolError(w, proto, http.StatusBadGateway, "upstream request failed: "+doErr.Error())
+				return
 			}
 			if errors.Is(doErr, context.DeadlineExceeded) {
 				writeProtocolError(w, proto, http.StatusGatewayTimeout, "upstream request timed out")
@@ -690,7 +758,8 @@ func (p *Proxy) handleInference(w http.ResponseWriter, r *http.Request, proto ap
 			return
 		}
 
-		// P1-3: Retry on backend 503 (seppia queue full) across remaining healthy workers.
+		// Retry on backend 503 (seppia queue full) across remaining healthy workers,
+		// marking the rejecting worker saturated so concurrent traffic routes around it.
 		if resp.StatusCode == http.StatusServiceUnavailable {
 			saw503 = true
 			last503Header = resp.Header.Clone()
@@ -702,7 +771,8 @@ func (p *Proxy) handleInference(w http.ResponseWriter, r *http.Request, proto ap
 
 			releaseSem()
 			wk := activeWorker
-			releaseWorker()
+			releaseReservation()
+			p.router.MarkQueueFull(wk)
 			excluded[wk.Name] = true
 			continue
 		}
@@ -711,7 +781,7 @@ func (p *Proxy) handleInference(w http.ResponseWriter, r *http.Request, proto ap
 			sel.Route = RouteFailover
 		}
 
-		// P1-2: Release large request body immediately for GC now that retries are finished.
+		// Release large request body immediately for GC now that retries are finished.
 		rawBody = nil
 		upReq.Body = nil
 		upReq.GetBody = nil
@@ -765,7 +835,7 @@ func (p *Proxy) handleInference(w http.ResponseWriter, r *http.Request, proto ap
 		return
 	}
 
-	// P0-3: Do NOT promote vramHot on raw SSE 200 headers because seppia returns 200 upon
+	// Do not promote vramSlots on raw SSE 200 headers because seppia returns 200 upon
 	// queue admission before running. Wait for first real decode frame without SSE error.
 	copyResponseHeaders(w.Header(), resp.Header)
 	w.Header().Set("X-Seppia-Worker", sel.Worker.Name)
@@ -786,7 +856,7 @@ func (p *Proxy) handleInference(w http.ResponseWriter, r *http.Request, proto ap
 	clientAborted := false
 
 	syncInspectorState := func() {
-		// P0-1: Hold ssdRestoreSem until first real decode token (or error / terminal event),
+		// Hold ssdRestoreSem until first real decode token (or error / terminal event),
 		// ignoring empty role frames, keep-alive comments, message_start, ping, response.created.
 		if insp.SawRealDecode() || insp.SawSSEError() || insp.SawDone() {
 			releaseSem()
@@ -818,7 +888,7 @@ func (p *Proxy) handleInference(w http.ResponseWriter, r *http.Request, proto ap
 				usageRecorded = true
 			}
 		}
-		// P2-3: Release worker immediately upon terminal SSE event ([DONE], message_stop,
+		// Release worker immediately upon terminal SSE event ([DONE], message_stop,
 		// response.completed/incomplete/failed), before TCP EOF and before flushing the
 		// terminal chunk so immediate client follow-ups never observe stale in_flight/respOwners.
 		if insp.SawDone() {
@@ -826,7 +896,9 @@ func (p *Proxy) handleInference(w http.ResponseWriter, r *http.Request, proto ap
 		}
 	}
 
-	buf := make([]byte, 32*1024)
+	bufPtr := sseBufPool.Get().(*[]byte)
+	defer sseBufPool.Put(bufPtr)
+	buf := *bufPtr
 	for {
 		n, readErr := resp.Body.Read(buf)
 		if n > 0 {
@@ -979,6 +1051,90 @@ func (p *Proxy) buildUpstreamRequest(ctx context.Context, wk *Worker, targetPath
 	}
 	req.ContentLength = int64(len(rawBody))
 	return req, nil
+}
+
+// doPostWithStaleRetry sends a POST request via p.client and performs a 1-shot retry
+// over p.freshClient (fresh TCP dial) only when a reused idle keep-alive socket fails
+// with a stale-connection error before execution (write failed or within staleRetryWindow).
+// allowFailover is true only when it is safe to retry another worker (connection never executed).
+func (p *Proxy) doPostWithStaleRetry(
+	reqCtx context.Context,
+	clientCtx context.Context,
+	wk *Worker,
+	targetPath string,
+	srcHdr http.Header,
+	rawBody []byte,
+) (*http.Response, *http.Request, bool, error, error) {
+	var (
+		traceMu    sync.Mutex
+		reusedConn bool
+		wasIdle    bool
+		wroteReq   bool
+		wroteErr   error
+		wroteAt    time.Time
+	)
+	traceCtx := httptrace.WithClientTrace(reqCtx, &httptrace.ClientTrace{
+		GotConn: func(info httptrace.GotConnInfo) {
+			traceMu.Lock()
+			reusedConn = info.Reused
+			wasIdle = info.WasIdle
+			traceMu.Unlock()
+		},
+		WroteRequest: func(info httptrace.WroteRequestInfo) {
+			traceMu.Lock()
+			wroteReq = true
+			wroteErr = info.Err
+			wroteAt = time.Now()
+			traceMu.Unlock()
+		},
+	})
+	upReq, reqErr := p.buildUpstreamRequest(traceCtx, wk, targetPath, srcHdr, rawBody)
+	if reqErr != nil {
+		return nil, nil, false, reqErr, nil
+	}
+	resp, doErr := p.client.Do(upReq)
+	if doErr == nil {
+		return resp, upReq, false, nil, nil
+	}
+
+	traceMu.Lock()
+	gotReused := reusedConn
+	gotIdle := wasIdle
+	gotWrote := wroteReq
+	gotWroteErr := wroteErr
+	gotWroteAt := wroteAt
+	traceMu.Unlock()
+
+	window := p.staleRetryWindow
+	if window <= 0 {
+		window = staleConnRetryWindow
+	}
+	if reqCtx.Err() == nil && clientCtx.Err() == nil && gotReused && gotIdle && rawBody != nil &&
+		!isDialConnectError(doErr) && isStaleConnError(doErr) &&
+		(!gotWrote || gotWroteErr != nil || time.Since(gotWroteAt) < window) {
+		retryReq, retryReqErr := p.buildUpstreamRequest(reqCtx, wk, targetPath, srcHdr, rawBody)
+		if retryReqErr != nil {
+			return nil, nil, false, retryReqErr, nil
+		}
+		resp, doErr = p.freshClient.Do(retryReq)
+		allowFailover := doErr != nil && isDialConnectError(doErr) && (!gotWrote || gotWroteErr != nil)
+		return resp, retryReq, allowFailover, nil, doErr
+	}
+	return resp, upReq, isDialConnectError(doErr), nil, doErr
+}
+
+func isStaleConnError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "connection reset by peer") ||
+		strings.Contains(msg, "broken pipe") ||
+		strings.Contains(msg, "wsarecv: an existing connection was forcibly closed")
 }
 
 var errBodyTooLarge = errors.New("request body too large")
@@ -1267,6 +1423,7 @@ const maxNonStreamSniffBytes = 2 * 1024 * 1024
 type sseInspector struct {
 	proto            apiProtocol
 	lineBuf          bytes.Buffer
+	skipUntilNewline bool
 	currentEvent     string
 	sawRealDecode    bool
 	sawSSEError      bool
@@ -1300,11 +1457,29 @@ func (s *sseInspector) PromptTokens() int      { return s.promptTokens }
 func (s *sseInspector) Feed(chunk []byte) {
 	for len(chunk) > 0 {
 		idx := bytes.IndexByte(chunk, '\n')
-		if idx < 0 {
-			if s.lineBuf.Len()+len(chunk) <= maxNonStreamSniffBytes {
-				_, _ = s.lineBuf.Write(chunk)
+		if s.skipUntilNewline {
+			if idx < 0 {
+				return
 			}
+			s.skipUntilNewline = false
+			chunk = chunk[idx+1:]
+			continue
+		}
+		if idx < 0 {
+			if s.lineBuf.Len()+len(chunk) > maxNonStreamSniffBytes {
+				s.lineBuf.Reset()
+				s.currentEvent = ""
+				s.skipUntilNewline = true
+				return
+			}
+			_, _ = s.lineBuf.Write(chunk)
 			return
+		}
+		if s.lineBuf.Len()+idx > maxNonStreamSniffBytes {
+			s.lineBuf.Reset()
+			s.currentEvent = ""
+			chunk = chunk[idx+1:]
+			continue
 		}
 		if s.lineBuf.Len() > 0 {
 			_, _ = s.lineBuf.Write(chunk[:idx])
@@ -1318,7 +1493,10 @@ func (s *sseInspector) Feed(chunk []byte) {
 }
 
 func (s *sseInspector) Finalize() {
-	if s.lineBuf.Len() > 0 {
+	if s.skipUntilNewline {
+		s.lineBuf.Reset()
+		s.skipUntilNewline = false
+	} else if s.lineBuf.Len() > 0 {
 		s.parseSSELine(s.lineBuf.Bytes())
 		s.lineBuf.Reset()
 	}

@@ -14,8 +14,8 @@ import (
 const (
 	stateFileVersion      = 1
 	minParkDemoteTokens   = 1024
-	stateSaveDebounceWait = 250 * time.Millisecond
-	stateSaveMaxAgeWait   = 2 * time.Second
+	stateSaveDebounceWait = 2 * time.Second
+	stateSaveMaxAgeWait   = 15 * time.Second
 	maxDemoteRecentTail   = 8
 	maxDemoteMidSample    = 8
 	maxDemoteTotalPerSess = 1 + maxDemoteRecentTail + maxDemoteMidSample
@@ -222,47 +222,154 @@ func (c *RespOwnerLRU) DeleteByWorker(workerName string) int {
 	return removed
 }
 
+type vramSlot struct {
+	rootHash    string
+	leafHash    string
+	prefixes    map[string]int
+	lastUsedSeq uint64
+	persisted   bool
+}
+
 type Worker struct {
 	Index   int
 	Name    string
 	BaseURL string
+	HostKey string
 
 	// Protected by Router.mu:
-	healthy        bool
-	remoteModel    string
-	remoteRunning  bool
-	remoteWaiting  int
-	remoteMaxQueue int
-	inFlight       int
-	releaseSeq     uint64
-	lastActiveAt   time.Time
-	lastActiveSeq  uint64
-	lastHealthErr  string
+	healthy            bool
+	healthFailures     int
+	remoteModel        string
+	remoteRunning      bool
+	remoteRunningSlots int
+	remoteMaxBatch     int
+	remoteWaiting      int
+	remoteMaxQueue     int
+	inFlight           int
+	stateSeq           uint64
+	lastActiveAt       time.Time
+	lastActiveSeq      uint64
+	lastHealthErr      string
 
-	vramHot     map[string]int
-	vramHotRoot string
-	ssdParked   *ParkedLRU
+	vramSlots        []vramSlot
+	inflightPrefixes map[string]int
+	ssdParked        *ParkedLRU
 }
 
-func boolToInt(b bool) int {
-	if b {
-		return 1
+func (w *Worker) effectiveMaxBatchLocked() int {
+	if w.remoteMaxBatch > 1 {
+		return w.remoteMaxBatch
 	}
-	return 0
-}
-
-func (w *Worker) isIdleLocked() bool {
-	return w.inFlight == 0 && !w.remoteRunning
+	return 1
 }
 
 // loadLocked computes total effective load without double-counting router inFlight
-// and /health-reported remote running/waiting state.
+// and /health-reported remote running_slots/waiting state.
 func (w *Worker) loadLocked() int {
-	remoteLoad := w.remoteWaiting + boolToInt(w.remoteRunning)
+	remoteRunning := w.remoteRunningSlots
+	if remoteRunning <= 0 && w.remoteRunning {
+		remoteRunning = 1
+	}
+	remoteLoad := w.remoteWaiting + remoteRunning
 	if w.inFlight > remoteLoad {
 		return w.inFlight
 	}
 	return remoteLoad
+}
+
+func (w *Worker) isIdleLocked() bool {
+	return w.loadLocked() == 0
+}
+
+func (w *Worker) hasFreeSlotLocked() bool {
+	return w.loadLocked() < w.effectiveMaxBatchLocked()
+}
+
+func (w *Worker) queuedLocked() int {
+	q := w.loadLocked() - w.effectiveMaxBatchLocked()
+	if q < 0 {
+		return 0
+	}
+	return q
+}
+
+func (w *Worker) vramHotContainsLocked(hash string) bool {
+	for i := range w.vramSlots {
+		if _, ok := w.vramSlots[i].prefixes[hash]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+// matchVRAMSlotLocked finds an existing vramSlot on w whose lineage matches fp.
+// A slot matches when slot.leafHash appears in fp.Prefixes (fp extends or repeats
+// that slot's branch, preferring the deepest prefix match then MRU), or when
+// fp.DeepestHash() is already in slot.prefixes (fp re-queries an ancestor prefix
+// on that branch, preferring MRU). Returns (-1, false) when fp diverges onto a
+// new branch/fork and must occupy its own VRAM slot.
+func (w *Worker) matchVRAMSlotLocked(fp Fingerprint) (int, bool) {
+	if len(w.vramSlots) == 0 || len(fp.Prefixes) == 0 {
+		return -1, false
+	}
+
+	bestExtIdx := -1
+	bestExtDepth := -1
+	for i := range w.vramSlots {
+		leaf := w.vramSlots[i].leafHash
+		if leaf == "" {
+			continue
+		}
+		for pi := len(fp.Prefixes) - 1; pi >= 0; pi-- {
+			if fp.Prefixes[pi].Hash == leaf {
+				if bestExtIdx < 0 ||
+					pi > bestExtDepth ||
+					(pi == bestExtDepth && w.vramSlots[i].lastUsedSeq > w.vramSlots[bestExtIdx].lastUsedSeq) {
+					bestExtIdx = i
+					bestExtDepth = pi
+				}
+				break
+			}
+		}
+	}
+	if bestExtIdx >= 0 {
+		return bestExtIdx, true
+	}
+
+	deepest := fp.DeepestHash()
+	bestSubIdx := -1
+	for i := range w.vramSlots {
+		if _, ok := w.vramSlots[i].prefixes[deepest]; ok {
+			if bestSubIdx < 0 || w.vramSlots[i].lastUsedSeq > w.vramSlots[bestSubIdx].lastUsedSeq {
+				bestSubIdx = i
+			}
+		}
+	}
+	return bestSubIdx, false
+}
+
+func (w *Worker) vramHotSlotByRootLocked(rootHash string) int {
+	best := -1
+	for i := range w.vramSlots {
+		if w.vramSlots[i].rootHash == rootHash {
+			if best < 0 || w.vramSlots[i].lastUsedSeq > w.vramSlots[best].lastUsedSeq {
+				best = i
+			}
+		}
+	}
+	return best
+}
+
+func (w *Worker) vramHotPrefixCountLocked() int {
+	n := 0
+	for i := range w.vramSlots {
+		n += len(w.vramSlots[i].prefixes)
+	}
+	return n
+}
+
+func (w *Worker) hasFreeVRAMSlotLocked() bool {
+	return len(w.vramSlots) < w.effectiveMaxBatchLocked()
 }
 
 type demoteItem struct {
@@ -401,7 +508,7 @@ func (r *Router) loadStateFile() error {
 }
 
 // snapshotPersistedState captures ssdParked plus compacted checkpoints of live
-// vramHot sessions (P2-1) so a clean router restart preserves active affinity.
+// vramSlots sessions so a clean router restart preserves active affinity.
 func (r *Router) snapshotPersistedState() persistedState {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -412,40 +519,68 @@ func (r *Router) snapshotPersistedState() persistedState {
 		Workers: make(map[string]persistedWorkerState, len(r.workers)),
 	}
 	for _, w := range r.workers {
-		// Merge live vramHot checkpoints at MRU front on top of ssdParked without mutating w.
-		vramCkpts := selectDemoteCheckpoints(w.vramHot, w.vramHotRoot)
-		seen := make(map[string]bool, len(vramCkpts)+w.ssdParked.Len())
-		persisted := make([]persistedParkedEntry, 0, len(vramCkpts)+w.ssdParked.Len())
-
 		vramTS := w.lastActiveAt
 		if vramTS.IsZero() {
 			vramTS = now
 		}
-		// Emit vramHot longest -> shortest at MRU front.
-		for i := len(vramCkpts) - 1; i >= 0; i-- {
-			item := vramCkpts[i]
-			if seen[item.hash] {
-				continue
+		vramTSNano := vramTS.UnixNano()
+
+		// Order active vramSlots from most-recently-used to oldest without mutating w.vramSlots.
+		var orderedSlots []vramSlot
+		if len(w.vramSlots) > 0 {
+			orderedSlots = make([]vramSlot, len(w.vramSlots))
+			copy(orderedSlots, w.vramSlots)
+			if len(orderedSlots) > 1 {
+				sort.Slice(orderedSlots, func(i, j int) bool {
+					return orderedSlots[i].lastUsedSeq > orderedSlots[j].lastUsedSeq
+				})
 			}
-			seen[item.hash] = true
-			persisted = append(persisted, persistedParkedEntry{
-				Hash:           item.hash,
-				EstTokens:      item.tok,
-				LastUsedUnixNS: vramTS.UnixNano(),
-			})
 		}
-		for _, e := range w.ssdParked.Snapshot() {
-			if seen[e.Hash] {
-				continue
+
+		estCap := len(orderedSlots)*maxDemoteTotalPerSess + w.ssdParked.Len()
+		if estCap > w.ssdParked.cap {
+			estCap = w.ssdParked.cap
+		}
+		seen := make(map[string]struct{}, estCap)
+		persisted := make([]persistedParkedEntry, 0, estCap)
+
+		for si := range orderedSlots {
+			vramCkpts := selectDemoteCheckpoints(orderedSlots[si].prefixes, orderedSlots[si].rootHash)
+			for i := len(vramCkpts) - 1; i >= 0; i-- {
+				item := vramCkpts[i]
+				if _, dup := seen[item.hash]; dup {
+					continue
+				}
+				seen[item.hash] = struct{}{}
+				persisted = append(persisted, persistedParkedEntry{
+					Hash:           item.hash,
+					EstTokens:      item.tok,
+					LastUsedUnixNS: vramTSNano,
+				})
+				if len(persisted) >= w.ssdParked.cap {
+					break
+				}
 			}
-			seen[e.Hash] = true
-			persisted = append(persisted, persistedParkedEntry{
-				Hash:           e.Hash,
-				EstTokens:      e.EstTokens,
-				LastUsedUnixNS: e.LastUsed.UnixNano(),
-			})
 			if len(persisted) >= w.ssdParked.cap {
 				break
+			}
+		}
+
+		if len(persisted) < w.ssdParked.cap {
+			for el := w.ssdParked.ll.Front(); el != nil; el = el.Next() {
+				e := el.Value.(ParkedEntry)
+				if _, dup := seen[e.Hash]; dup {
+					continue
+				}
+				seen[e.Hash] = struct{}{}
+				persisted = append(persisted, persistedParkedEntry{
+					Hash:           e.Hash,
+					EstTokens:      e.EstTokens,
+					LastUsedUnixNS: e.LastUsed.UnixNano(),
+				})
+				if len(persisted) >= w.ssdParked.cap {
+					break
+				}
 			}
 		}
 
@@ -465,7 +600,7 @@ func (r *Router) SaveState() error {
 	defer r.saveMu.Unlock()
 
 	st := r.snapshotPersistedState()
-	data, err := json.MarshalIndent(st, "", "  ")
+	data, err := json.Marshal(st)
 	if err != nil {
 		return fmt.Errorf("marshal state: %w", err)
 	}
@@ -508,6 +643,7 @@ func (r *Router) triggerAsyncSaveLocked() {
 	if r.cfg.StateFile == "" || r.saveCh == nil {
 		return
 	}
+	r.saveTriggers++
 	select {
 	case r.saveCh <- struct{}{}:
 	default:
