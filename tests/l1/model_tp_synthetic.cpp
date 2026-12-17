@@ -676,14 +676,15 @@ void write_synthetic_dflash2(const std::filesystem::path& dir) {
     f.write(dir / "model.safetensors");
 }
 
-Options synthetic_options(const std::filesystem::path& path, bool graphs, bool tp,
+Options synthetic_options(const std::filesystem::path& path, bool graphs, int tp_ranks,
                           AllReduceMode ar_mode = AllReduceMode::auto_pick,
                           bool force_bf16_dense = false) {
     Options opt = make_base_options(path, 2048, graphs, false);
     opt.overrides.prefill_chunk_tokens = 96;
     if (force_bf16_dense) opt.overrides.dense = weights::DenseFormat::bf16;
-    if (tp) {
-        opt.devices = {0, 1};
+    if (tp_ranks > 1) {
+        opt.devices.clear();
+        for (int r = 0; r < tp_ranks; ++r) opt.devices.push_back(r);
         opt.parallel = ParallelMode::tp;
         opt.allreduce = ar_mode;
     }
@@ -742,13 +743,13 @@ std::vector<std::vector<float>> collect_logits(const Options& opt,
     return out;
 }
 
-void compare_logits_matrix(const char* fmt_tag, const std::filesystem::path& path,
+void compare_logits_matrix(const char* fmt_tag, const std::filesystem::path& path, int tp_ranks,
                            AllReduceMode primary_ar, bool force_bf16_dense) {
     const std::vector<int32_t> prompt = synth_ids(137, 300);
     std::vector<std::vector<float>> single_logits;
     std::vector<int32_t> fed;
     {
-        validate::LogitsSession s(synthetic_options(path, true, false, AllReduceMode::auto_pick,
+        validate::LogitsSession s(synthetic_options(path, true, 1, AllReduceMode::auto_pick,
                                                     force_bf16_dense));
         single_logits.push_back(s.prefill_logits(prompt));
         int pos = static_cast<int>(prompt.size());
@@ -761,15 +762,16 @@ void compare_logits_matrix(const char* fmt_tag, const std::filesystem::path& pat
 
     perf::state().reset();
     const auto tp_graph_primary = collect_logits(
-        synthetic_options(path, true, true, primary_ar, force_bf16_dense), prompt, fed);
+        synthetic_options(path, true, tp_ranks, primary_ar, force_bf16_dense), prompt, fed);
     SEPPIA_TEST_CHECK(perf::state().decode_graph.seen && !perf::state().decode_graph.off);
 
     const auto tp_eager_primary = collect_logits(
-        synthetic_options(path, false, true, primary_ar, force_bf16_dense), prompt, fed);
+        synthetic_options(path, false, tp_ranks, primary_ar, force_bf16_dense), prompt, fed);
 
     perf::state().reset();
     const auto tp_graph_bounce = collect_logits(
-        synthetic_options(path, true, true, AllReduceMode::bounce, force_bf16_dense), prompt, fed);
+        synthetic_options(path, true, tp_ranks, AllReduceMode::bounce, force_bf16_dense), prompt,
+        fed);
     SEPPIA_TEST_CHECK(perf::state().decode_graph.seen && !perf::state().decode_graph.off);
 
     auto check_vs_single = [&](const char* cfg_tag, const std::vector<std::vector<float>>& tp) {
@@ -783,8 +785,9 @@ void compare_logits_matrix(const char* fmt_tag, const std::filesystem::path& pat
             const int as = argmax_of(single_logits[i]);
             const int at = argmax_of(tp[i]);
             if (diff >= 1e-2 || as != at) {
-                std::printf("  [%s] %s pos %zu: spread=%.3f diff=%.4e relL2=%.4f argmax=(%d,%d)\n",
-                            fmt_tag, cfg_tag, i, spread, diff, r2, as, at);
+                std::printf(
+                    "  [TP=%d %s] %s pos %zu: spread=%.3f diff=%.4e relL2=%.4f argmax=(%d,%d)\n",
+                    tp_ranks, fmt_tag, cfg_tag, i, spread, diff, r2, as, at);
                 std::fflush(stdout);
             }
             SEPPIA_TEST_CHECK(spread > 1e-3);
@@ -793,9 +796,10 @@ void compare_logits_matrix(const char* fmt_tag, const std::filesystem::path& pat
             worst_abs = std::max(worst_abs, diff);
             worst_rel = std::max(worst_rel, r2);
         }
-        std::printf("PASS [%s] logits %s: %zu pos, max|single-tp|=%.3e relL2=%.4f (spread %.3f)\n",
-                    fmt_tag, cfg_tag, single_logits.size(), worst_abs, worst_rel,
-                    logits_spread(single_logits[0]));
+        std::printf(
+            "PASS [TP=%d %s] logits %s: %zu pos, max|single-tp|=%.3e relL2=%.4f (spread %.3f)\n",
+            tp_ranks, fmt_tag, cfg_tag, single_logits.size(), worst_abs, worst_rel,
+            logits_spread(single_logits[0]));
     };
 
     check_vs_single("graphs=1 ar=primary", tp_graph_primary);
@@ -810,8 +814,8 @@ void compare_logits_matrix(const char* fmt_tag, const std::filesystem::path& pat
     }
     SEPPIA_TEST_CHECK(max_ge == 0.0);
     SEPPIA_TEST_CHECK(max_db == 0.0);
-    std::printf("PASS [%s] exact parity: max|graph-eager|=%.1e max|direct-bounce|=%.1e\n", fmt_tag,
-                max_ge, max_db);
+    std::printf("PASS [TP=%d %s] exact parity: max|graph-eager|=%.1e max|direct-bounce|=%.1e\n",
+                tp_ranks, fmt_tag, max_ge, max_db);
 }
 
 GenOut generate_with(Engine& e, const std::vector<int32_t>& ids, int n) {
@@ -838,11 +842,12 @@ TurnPrompts make_turn_prompts() {
 }
 
 std::vector<GenOut> compare_plain_generation(const char* fmt_tag, const std::filesystem::path& path,
-                                             bool graphs, AllReduceMode ar_mode,
+                                             int tp_ranks, bool graphs, AllReduceMode ar_mode,
                                              bool force_bf16_dense) {
     const TurnPrompts p = make_turn_prompts();
-    auto run = [&](bool tp) {
-        auto engine = open_engine(synthetic_options(path, graphs, tp, ar_mode, force_bf16_dense));
+    auto run = [&](int ranks) {
+        auto engine =
+            open_engine(synthetic_options(path, graphs, ranks, ar_mode, force_bf16_dense));
         std::vector<GenOut> outs;
         outs.push_back(generate_with(*engine, p.repeated, 32));
         outs.push_back(generate_with(*engine, p.extended, 20));
@@ -851,9 +856,9 @@ std::vector<GenOut> compare_plain_generation(const char* fmt_tag, const std::fil
         return outs;
     };
     perf::state().reset();
-    const std::vector<GenOut> single = run(false);
+    const std::vector<GenOut> single = run(1);
     perf::state().reset();
-    const std::vector<GenOut> tp = run(true);
+    const std::vector<GenOut> tp = run(tp_ranks);
     if (graphs) {
         SEPPIA_TEST_CHECK(perf::state().decode_graph.seen && !perf::state().decode_graph.off);
     }
@@ -863,7 +868,8 @@ std::vector<GenOut> compare_plain_generation(const char* fmt_tag, const std::fil
         SEPPIA_TEST_CHECK(tp[i].tokens == single[i].tokens);
         SEPPIA_TEST_EQ(static_cast<int>(single[i].stats.reuse), static_cast<int>(tp[i].stats.reuse));
     }
-    std::printf("PASS [%s] plain generation graphs=%d: reuse modes", fmt_tag, graphs ? 1 : 0);
+    std::printf("PASS [TP=%d %s] plain generation graphs=%d: reuse modes", tp_ranks, fmt_tag,
+                graphs ? 1 : 0);
     for (const GenOut& g : tp) std::printf(" %s", std::string(name_of(g.stats.reuse)).c_str());
     std::printf("\n");
     return single;
@@ -1022,14 +1028,14 @@ void verify_tap_buffers(const char* fmt_tag, const char* tag,
 }
 
 void compare_taps_and_spec_rollback(const char* fmt_tag, const std::filesystem::path& path,
-                                    AllReduceMode ar_mode, bool force_bf16_dense) {
+                                    int tp_ranks, AllReduceMode ar_mode, bool force_bf16_dense) {
     const std::vector<int32_t> prompt = synth_ids(103, 220);
     constexpr int k_gen = 12;
 
     std::vector<int32_t> truth;
     {
-        auto eng = open_engine(synthetic_options(path, true, false, AllReduceMode::auto_pick,
-                                                 force_bf16_dense));
+        auto eng = open_engine(
+            synthetic_options(path, true, 1, AllReduceMode::auto_pick, force_bf16_dense));
         truth = generate_with(*eng, prompt, k_gen).tokens;
     }
     SEPPIA_TEST_EQ(truth.size(), static_cast<std::size_t>(k_gen));
@@ -1051,8 +1057,8 @@ void compare_taps_and_spec_rollback(const char* fmt_tag, const std::filesystem::
         std::vector<uint16_t> decode_taps;
     };
 
-    auto run = [&](bool tp) -> RunResult {
-        Options opt = synthetic_options(path, true, tp, ar_mode, force_bf16_dense);
+    auto run = [&](int ranks) -> RunResult {
+        Options opt = synthetic_options(path, true, ranks, ar_mode, force_bf16_dense);
         opt.overrides.drafter = draft::Kind::dflash2;
         const std::vector<int> devs = resolved_devices(opt);
         CUDA_CHECK(cudaSetDevice(devs.front()));
@@ -1093,9 +1099,9 @@ void compare_taps_and_spec_rollback(const char* fmt_tag, const std::filesystem::
     };
 
     perf::state().reset();
-    const RunResult single = run(false);
+    const RunResult single = run(1);
     perf::state().reset();
-    const RunResult tp = run(true);
+    const RunResult tp = run(tp_ranks);
     SEPPIA_TEST_CHECK(perf::state().spec_graph.seen && !perf::state().spec_graph.off);
     SEPPIA_TEST_CHECK(single.tokens == truth);
     SEPPIA_TEST_CHECK(tp.tokens == truth);
@@ -1105,17 +1111,18 @@ void compare_taps_and_spec_rollback(const char* fmt_tag, const std::filesystem::
     verify_tap_buffers(fmt_tag, "prefill", single.prefill_taps, tp.prefill_taps,
                        static_cast<int>(prompt.size()));
     verify_tap_buffers(fmt_tag, "decode_spec", single.decode_taps, tp.decode_taps, k_gen - 1);
-    std::printf("PASS [%s] spec rollback+taps: rounds=%d accepted=%d/%d (partial+zero+full)\n",
-                fmt_tag, tp.stats.rounds, tp.stats.accepted_tokens, k_gen - 1);
+    std::printf(
+        "PASS [TP=%d %s] spec rollback+taps: rounds=%d accepted=%d/%d (partial+zero+full)\n",
+        tp_ranks, fmt_tag, tp.stats.rounds, tp.stats.accepted_tokens, k_gen - 1);
 }
 
 void compare_dflash2_generation(const char* fmt_tag, const std::filesystem::path& path,
-                                const std::filesystem::path& dflash_dir, bool graphs,
+                                const std::filesystem::path& dflash_dir, int tp_ranks, bool graphs,
                                 AllReduceMode ar_mode, bool force_bf16_dense,
                                 const std::vector<GenOut>& greedy_ref) {
     const TurnPrompts p = make_turn_prompts();
-    auto run = [&](bool tp) {
-        Options opt = synthetic_options(path, graphs, tp, ar_mode, force_bf16_dense);
+    auto run = [&](int ranks) {
+        Options opt = synthetic_options(path, graphs, ranks, ar_mode, force_bf16_dense);
         opt.overrides.drafter = draft::Kind::dflash2;
         opt.drafter.weights_path = dflash_dir;
         opt.drafter.max_tokens = k_dflash_block_size - 1;
@@ -1132,9 +1139,9 @@ void compare_dflash2_generation(const char* fmt_tag, const std::filesystem::path
         return outs;
     };
     perf::state().reset();
-    const std::vector<GenOut> single = run(false);
+    const std::vector<GenOut> single = run(1);
     perf::state().reset();
-    const std::vector<GenOut> tp = run(true);
+    const std::vector<GenOut> tp = run(tp_ranks);
     if (graphs) {
         SEPPIA_TEST_CHECK(perf::state().spec_graph.seen && !perf::state().spec_graph.off);
     }
@@ -1155,18 +1162,19 @@ void compare_dflash2_generation(const char* fmt_tag, const std::filesystem::path
         accepted += tp[i].stats.spec_accepted_tokens;
     }
     SEPPIA_TEST_CHECK(rounds > 0);
-    std::printf("PASS [%s] dflash2 graphs=%d: reuse modes", fmt_tag, graphs ? 1 : 0);
+    std::printf("PASS [TP=%d %s] dflash2 graphs=%d: reuse modes", tp_ranks, fmt_tag,
+                graphs ? 1 : 0);
     for (const GenOut& g : tp) std::printf(" %s", std::string(name_of(g.stats.reuse)).c_str());
     std::printf(", spec rounds=%d accepted=%d\n", rounds, accepted);
 }
 
 void compare_sharded_penalties_and_temp(const char* fmt_tag, const std::filesystem::path& path,
-                                        const std::filesystem::path& dflash_dir,
+                                        const std::filesystem::path& dflash_dir, int tp_ranks,
                                         AllReduceMode ar_mode, bool force_bf16_dense) {
     const std::vector<int32_t> prompt = synth_ids(271, 180);
 
-    auto make_opt = [&](bool tp, bool use_dflash) {
-        Options opt = synthetic_options(path, true, tp, ar_mode, force_bf16_dense);
+    auto make_opt = [&](int ranks, bool use_dflash) {
+        Options opt = synthetic_options(path, true, ranks, ar_mode, force_bf16_dense);
         if (use_dflash) {
             opt.overrides.drafter = draft::Kind::dflash2;
             opt.drafter.weights_path = dflash_dir;
@@ -1184,8 +1192,8 @@ void compare_sharded_penalties_and_temp(const char* fmt_tag, const std::filesyst
     greedy_pen.presence_penalty = 0.2f;
 
     {
-        auto eng_single = open_engine(make_opt(false, false));
-        auto eng_tp = open_engine(make_opt(true, false));
+        auto eng_single = open_engine(make_opt(1, false));
+        auto eng_tp = open_engine(make_opt(tp_ranks, false));
         const GenOut r_single = run_generate(*eng_single, prompt, 20, greedy_pen);
         perf::state().reset();
         const GenOut r_tp = run_generate(*eng_tp, prompt, 20, greedy_pen);
@@ -1194,8 +1202,8 @@ void compare_sharded_penalties_and_temp(const char* fmt_tag, const std::filesyst
     }
 
     {
-        auto eng_single = open_engine(make_opt(false, true));
-        auto eng_tp = open_engine(make_opt(true, true));
+        auto eng_single = open_engine(make_opt(1, true));
+        auto eng_tp = open_engine(make_opt(tp_ranks, true));
         const GenOut r_single = run_generate(*eng_single, prompt, 20, greedy_pen);
         perf::state().reset();
         const GenOut r_tp = run_generate(*eng_tp, prompt, 20, greedy_pen);
@@ -1211,7 +1219,7 @@ void compare_sharded_penalties_and_temp(const char* fmt_tag, const std::filesyst
     temp_plain.frequency_penalty = 0.1f;
 
     {
-        auto eng_tp = open_engine(make_opt(true, false));
+        auto eng_tp = open_engine(make_opt(tp_ranks, false));
         perf::state().reset();
         const GenOut a = run_generate(*eng_tp, prompt, 20, temp_plain);
         SEPPIA_TEST_CHECK(perf::state().decode_graph.seen && !perf::state().decode_graph.off);
@@ -1222,7 +1230,7 @@ void compare_sharded_penalties_and_temp(const char* fmt_tag, const std::filesyst
     }
 
     {
-        auto eng_tp = open_engine(make_opt(true, true));
+        auto eng_tp = open_engine(make_opt(tp_ranks, true));
         perf::state().reset();
         const GenOut a = run_generate(*eng_tp, prompt, 20, temp_plain);
         SEPPIA_TEST_CHECK(perf::state().spec_graph.seen && !perf::state().spec_graph.off);
@@ -1239,20 +1247,30 @@ void compare_sharded_penalties_and_temp(const char* fmt_tag, const std::filesyst
         SEPPIA_TEST_EQ(c.tokens.size(), std::size_t{16});
         SEPPIA_TEST_CHECK(c.tokens == d.tokens);
     }
-    std::printf("PASS [%s] sharded penalties + temp>0 (plain + dflash2 + trunc fallback)\n",
-                fmt_tag);
+    std::printf("PASS [TP=%d %s] sharded penalties + temp>0 (plain + dflash2 + trunc fallback)\n",
+                tp_ranks, fmt_tag);
 }
 
 void run_format_suite(const char* fmt_tag, const std::filesystem::path& path,
-                      const std::filesystem::path& dflash_dir, AllReduceMode primary_ar,
-                      bool force_bf16_dense) {
-    compare_logits_matrix(fmt_tag, path, primary_ar, force_bf16_dense);
+                      const std::filesystem::path& dflash_dir, int tp_ranks,
+                      AllReduceMode primary_ar, bool force_bf16_dense) {
+    compare_logits_matrix(fmt_tag, path, tp_ranks, primary_ar, force_bf16_dense);
     const std::vector<GenOut> greedy =
-        compare_plain_generation(fmt_tag, path, true, primary_ar, force_bf16_dense);
-    compare_taps_and_spec_rollback(fmt_tag, path, primary_ar, force_bf16_dense);
-    compare_dflash2_generation(fmt_tag, path, dflash_dir, true, primary_ar, force_bf16_dense,
-                               greedy);
-    compare_sharded_penalties_and_temp(fmt_tag, path, dflash_dir, primary_ar, force_bf16_dense);
+        compare_plain_generation(fmt_tag, path, tp_ranks, true, primary_ar, force_bf16_dense);
+    compare_taps_and_spec_rollback(fmt_tag, path, tp_ranks, primary_ar, force_bf16_dense);
+    compare_dflash2_generation(fmt_tag, path, dflash_dir, tp_ranks, true, primary_ar,
+                               force_bf16_dense, greedy);
+    compare_sharded_penalties_and_temp(fmt_tag, path, dflash_dir, tp_ranks, primary_ar,
+                                       force_bf16_dense);
+}
+
+bool all_pairs_p2p(int n_devs) {
+    for (int i = 0; i < n_devs; ++i) {
+        for (int j = i + 1; j < n_devs; ++j) {
+            if (!cuda::enable_peer_access(i, j)) return false;
+        }
+    }
+    return true;
 }
 
 }
@@ -1263,25 +1281,25 @@ int main() {
         std::printf("SKIP: needs 2 CUDA devices (found %d)\n", count);
         return seppia::test::k_skip_code;
     }
-    return seppia::test::run("model_tp_synthetic", [] {
-        const bool p2p = cuda::enable_peer_access(0, 1);
-        const AllReduceMode primary_ar = p2p ? AllReduceMode::direct : AllReduceMode::auto_pick;
-        std::printf("TP=2 synthetic suite: peer_access(0,1)=%s primary_ar=%s\n",
-                    p2p ? "ON" : "OFF", std::string(name_of(primary_ar)).c_str());
-
+    return seppia::test::run("model_tp_synthetic", [count] {
         const seppia::test::TempDir dflash_dir("seppia_tp_dflash2");
         write_synthetic_dflash2(dflash_dir.path());
+        const seppia::test::TempDir bf16_dir("seppia_tp_bf16");
+        write_synthetic_bf16(bf16_dir.path());
+        const seppia::test::TempDir gguf_dir("seppia_tp_gguf");
+        const std::filesystem::path gguf_path = write_synthetic_gguf_q8(gguf_dir.path());
 
-        {
-            const seppia::test::TempDir bf16_dir("seppia_tp_bf16");
-            write_synthetic_bf16(bf16_dir.path());
+        std::vector<int> tp_configs = {2};
+        if (count >= 4) tp_configs.push_back(4);
+        for (const int tp_ranks : tp_configs) {
+            const bool p2p = all_pairs_p2p(tp_ranks);
+            const AllReduceMode primary_ar = p2p ? AllReduceMode::direct : AllReduceMode::auto_pick;
+            std::printf("TP=%d synthetic suite: pairwise_p2p=%s primary_ar=%s\n", tp_ranks,
+                        p2p ? "ON" : "OFF", std::string(name_of(primary_ar)).c_str());
             run_format_suite("safetensors_bf16_grouped", bf16_dir.path(), dflash_dir.path(),
-                             primary_ar, true);
-        }
-        {
-            const seppia::test::TempDir gguf_dir("seppia_tp_gguf");
-            const std::filesystem::path gguf_path = write_synthetic_gguf_q8(gguf_dir.path());
-            run_format_suite("gguf_q8_0_tiled", gguf_path, dflash_dir.path(), primary_ar, false);
+                             tp_ranks, primary_ar, true);
+            run_format_suite("gguf_q8_0_tiled", gguf_path, dflash_dir.path(), tp_ranks, primary_ar,
+                             false);
         }
     });
 }

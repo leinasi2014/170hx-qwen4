@@ -17,6 +17,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -201,7 +202,9 @@ class LiveEngine final : public Engine {
         const std::vector<models::DeviceShare> shares = runtime_->device_shares();
         if (options.parallel == ParallelMode::tp && shares.size() > 1 &&
             fit_model.indexer_head_dim > 0) {
-            fit_model.indexer_head_dim *= static_cast<int>(shares.size());
+            const double share = std::max(shares.front().fraction, 1e-6);
+            fit_model.indexer_head_dim *=
+                std::max(1, static_cast<int>(std::lround(1.0 / share)));
         }
         const std::size_t fit_margin =
             k_auto_fit_margin_bytes + (runtime_->has_vision() ? k_vision_fit_margin_bytes : 0);

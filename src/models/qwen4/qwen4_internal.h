@@ -31,6 +31,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -41,7 +42,9 @@
 #include <mutex>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <thread>
+#include <type_traits>
 #include <variant>
 #include <vector>
 
@@ -142,7 +145,10 @@ struct StageWeights {
 };
 
 inline bool can_shard_head(const ModelConfig& model, int tp_size) noexcept {
-    if (tp_size != 2 || model.vocab_size <= 0 || (model.vocab_size % tp_size) != 0) return false;
+    if ((tp_size != 2 && tp_size != 4) || model.vocab_size <= 0 ||
+        (model.vocab_size % tp_size) != 0) {
+        return false;
+    }
     return ((model.vocab_size / tp_size) % 4) == 0;
 }
 
@@ -230,22 +236,24 @@ struct ShardedUnembedKey {
 };
 
 struct ShardedUnembedState {
-    std::array<cuda::DeviceBuffer, 2> buf;
-    __nv_bfloat16* recv_hidden1 = nullptr;
-    std::array<float*, 2> stage_vals{};
-    std::array<int32_t*, 2> stage_ids{};
-    std::array<float*, 2> local_vals{};
-    std::array<int32_t*, 2> local_ids{};
-    kernels_q4::ValId* send_buf1 = nullptr;
+    std::array<cuda::DeviceBuffer, k_max_stages> buf;
+    std::array<__nv_bfloat16*, k_max_stages> recv_hidden{};
+    std::array<float*, k_max_stages> stage_vals{};
+    std::array<int32_t*, k_max_stages> stage_ids{};
+    std::array<float*, k_max_stages> local_vals{};
+    std::array<int32_t*, k_max_stages> local_ids{};
+    std::array<kernels_q4::ValId*, k_max_stages> send_buf{};
     kernels_q4::ValId* peer_buf0 = nullptr;
     float* merge_vals0 = nullptr;
     int32_t* merge_ids0 = nullptr;
-    std::array<float*, 2> fallback_logits{};
+    std::array<float*, k_max_stages> fallback_logits{};
     int max_rows = 0;
     int max_top_k = 0;
     int max_blocks = 0;
     int vocab_loc = 0;
-    std::array<std::unique_ptr<model::GraphCache<ShardedUnembedKey, std::monostate, 16>>, 2> graphs;
+    std::array<std::unique_ptr<model::GraphCache<ShardedUnembedKey, std::monostate, 16>>,
+               k_max_stages>
+        graphs;
 };
 
 inline constexpr std::size_t gdn_ver_ba_a_offset(int v_heads,
@@ -629,52 +637,77 @@ struct State {
     }
 };
 
-struct TpWorker {
-    std::thread thread;
-    std::mutex mu;
-    std::condition_variable cv;
-    std::condition_variable done_cv;
-    std::function<void()> task;
-    std::exception_ptr error;
-    uint64_t pending_seq = 0;
-    uint64_t done_seq = 0;
-    bool stop = false;
+struct TpPool {
+    static constexpr int k_max_workers = k_max_stages - 1;
 
-    TpWorker() = default;
-    ~TpWorker() noexcept { shutdown(); }
-    TpWorker(const TpWorker&) = delete;
-    TpWorker& operator=(const TpWorker&) = delete;
+    std::array<std::thread, k_max_workers> threads;
+    std::array<std::exception_ptr, k_max_workers> errors{};
+    int num_workers = 0;
 
-    void start();
+    void (*invoker)(const void*, int) = nullptr;
+    const void* fn_ctx = nullptr;
+    int active_workers = 0;
+
+    std::atomic<uint64_t> epoch{0};
+    std::atomic<int> remaining{0};
+    std::atomic<bool> stop{false};
+    std::atomic<int> sleeping{0};
+
+    std::mutex wake_mu;
+    std::condition_variable wake_cv;
+
+    TpPool() = default;
+    ~TpPool() noexcept { shutdown(); }
+    TpPool(const TpPool&) = delete;
+    TpPool& operator=(const TpPool&) = delete;
+
+    void start(int num_ranks);
     void shutdown() noexcept;
 
-    template <class Fn0, class Fn1>
-    void run_pair(Fn0&& fn0, Fn1&& fn1) {
-        uint64_t seq = 0;
-        {
-            std::lock_guard<std::mutex> lk(mu);
-            task = std::forward<Fn1>(fn1);
-            error = nullptr;
-            seq = ++pending_seq;
+    template <class Fn>
+    void run_all(int n, Fn&& fn) {
+        if (n <= 1) {
+            if (n == 1) fn(0);
+            return;
         }
-        cv.notify_one();
+        const int w_cnt = n - 1;
+        if (w_cnt > num_workers) {
+            throw std::logic_error("qwen4::TpPool::run_all: requested ranks exceed pool size");
+        }
+        using FnT = std::remove_reference_t<Fn>;
+        invoker = [](const void* ctx, int rank) {
+            (*static_cast<FnT*>(const_cast<void*>(ctx)))(rank);
+        };
+        fn_ctx = static_cast<const void*>(std::addressof(fn));
+        active_workers = w_cnt;
+        for (int w = 0; w < num_workers; ++w) errors[static_cast<std::size_t>(w)] = nullptr;
+        remaining.store(num_workers, std::memory_order_relaxed);
+        const uint64_t next_epoch = epoch.load(std::memory_order_relaxed) + 1u;
+        epoch.store(next_epoch, std::memory_order_seq_cst);
+        if (sleeping.load(std::memory_order_seq_cst) > 0) {
+            std::lock_guard<std::mutex> lk(wake_mu);
+            wake_cv.notify_all();
+        }
 
         std::exception_ptr err0;
         try {
-            fn0();
+            fn(0);
         } catch (...) {
             err0 = std::current_exception();
         }
 
-        std::exception_ptr err1;
-        {
-            std::unique_lock<std::mutex> lk(mu);
-            done_cv.wait(lk, [&] { return done_seq == seq; });
-            err1 = error;
-            error = nullptr;
+        while (remaining.load(std::memory_order_acquire) != 0) {
+            std::this_thread::yield();
         }
+
         if (err0) std::rethrow_exception(err0);
-        if (err1) std::rethrow_exception(err1);
+        for (int w = 0; w < w_cnt; ++w) {
+            if (errors[static_cast<std::size_t>(w)]) {
+                std::exception_ptr err = errors[static_cast<std::size_t>(w)];
+                errors[static_cast<std::size_t>(w)] = nullptr;
+                std::rethrow_exception(err);
+            }
+        }
     }
 };
 
@@ -812,11 +845,16 @@ class Qwen4Runtime final : public ModelRuntime {
         nn::Ctx& c, const weights::Dense& w, nn::Tensor<const __nv_bfloat16> x, bool q8_ready,
         const QuantAct* prefill_act = nullptr) const;
     bool is_tp() const noexcept { return cfg_.parallel == ParallelMode::tp; }
-    bool is_sharded_head() const noexcept {
-        return can_shard_head(model_, is_tp() ? 2 : 1);
+    int tp_size() const noexcept {
+        if (!is_tp()) return 1;
+        if (state_ != nullptr && !state_->stages.empty()) {
+            return static_cast<int>(state_->stages.size());
+        }
+        return static_cast<int>(cfg_.devices.size());
     }
+    bool is_sharded_head() const noexcept { return can_shard_head(model_, tp_size()); }
     int head_vocab_loc() const noexcept {
-        return is_sharded_head() ? (model_.vocab_size / 2) : model_.vocab_size;
+        return is_sharded_head() ? (model_.vocab_size / tp_size()) : model_.vocab_size;
     }
     void init_sharded_unembed();
     void gather_sharded_logits(int m, float* dst_logits_rank0);
@@ -937,11 +975,11 @@ class Qwen4Runtime final : public ModelRuntime {
     std::vector<DecodeSegment> segments_;
     int ple_split_segment_ = -1;
     std::vector<cuda::PeerLink> links_;
-    std::optional<cuda::PeerLink> vision_link_;
-    mutable std::optional<cuda::PeerLink> tp_logit_link_;
+    std::vector<cuda::PeerLink> vision_links_;
+    mutable std::vector<cuda::PeerLink> tp_logit_links_;
     cuda::AllReduce ar_;
     mutable ShardedUnembedState sharded_unembed_;
-    mutable TpWorker tp_worker_;
+    mutable TpPool tp_pool_;
     bool graphs_enabled_ = true;
     int num_slots_ = 1;
 };

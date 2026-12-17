@@ -60,18 +60,18 @@ std::optional<StorageBlock> storage_block(weights::Storage s) noexcept {
 std::vector<SliceRange> gdn_v_head_ranges(int k_heads, int v_heads, kernels::gdn::HeadMap hm,
                                           int rank, int tp) {
     if (tp <= 1) return {SliceRange{0, v_heads}};
-    SEPPIA_CHECK(tp == 2 && (k_heads % 2) == 0 && (v_heads % k_heads) == 0,
-                 "qwen4 load: GDN head counts incompatible with TP=2");
-    const int kh_half = k_heads / 2;
-    const int vh_half = v_heads / 2;
+    SEPPIA_CHECK((tp == 2 || tp == 4) && (k_heads % tp) == 0 && (v_heads % k_heads) == 0,
+                 "qwen4 load: GDN head counts incompatible with TP=" + std::to_string(tp));
+    const int kh_loc = k_heads / tp;
+    const int vh_loc = v_heads / tp;
     if (hm == kernels::gdn::HeadMap::grouped) {
-        return {SliceRange{rank * vh_half, vh_half}};
+        return {SliceRange{rank * vh_loc, vh_loc}};
     }
     const int v_per_k = v_heads / k_heads;
     std::vector<SliceRange> out;
     out.reserve(static_cast<std::size_t>(v_per_k));
     for (int p = 0; p < v_per_k; ++p) {
-        out.push_back(SliceRange{p * k_heads + rank * kh_half, kh_half});
+        out.push_back(SliceRange{p * k_heads + rank * kh_loc, kh_loc});
     }
     return out;
 }
@@ -905,8 +905,8 @@ class Loader {
         weights::Expert ex{};
         ex.gate_up = weights::GateUpLayout::split;
         const bool sharded = tp > 1;
-        SEPPIA_CHECK(!sharded || (tp == 2 && (inter % 2) == 0),
-                     "qwen4 load: MoE inter incompatible with TP=2");
+        SEPPIA_CHECK(!sharded || ((tp == 2 || tp == 4) && (inter % tp) == 0),
+                     "qwen4 load: MoE inter incompatible with TP=" + std::to_string(tp));
         const int loc_inter = inter / tp;
 
         auto load_w13_3d = [&](const checkpoint::TensorInfo& t) {
@@ -967,7 +967,7 @@ class Loader {
             }
 
             SEPPIA_CHECK(t.storage != weights::Storage::nvfp4_ggml,
-                         "qwen4 load: TP=2 does not support nvfp4 MoE experts");
+                         "qwen4 load: TP does not support nvfp4 MoE experts");
             if (is_float_storage(t.storage) && t.storage != weights::Storage::bf16) {
                 const std::vector<float> vals = bundle_.read_f32(t.name);
                 const std::size_t row_elems = static_cast<std::size_t>(hidden);
@@ -1094,7 +1094,7 @@ class Loader {
             }
 
             SEPPIA_CHECK(t.storage != weights::Storage::nvfp4_ggml,
-                         "qwen4 load: TP=2 does not support nvfp4 MoE experts");
+                         "qwen4 load: TP does not support nvfp4 MoE experts");
             if (is_float_storage(t.storage) && t.storage != weights::Storage::bf16) {
                 const std::vector<float> vals = bundle_.read_f32(t.name);
                 const std::size_t total_rows = static_cast<std::size_t>(num_experts) * hidden;
@@ -1432,7 +1432,8 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
         const cuda::ScopedDevice head_guard(stages[head_stage].device);
         w->head_embed = head_ld.dense(embed_name, vocab, hidden, weights::DenseFormat::bf16);
     }
-    const bool shard_head = (n_stages == 2) && (stages[0].tp_size == 2) &&
+    const bool shard_head = (stages[0].tp_size > 1) &&
+                            (n_stages == static_cast<std::size_t>(stages[0].tp_size)) &&
                             can_shard_head(model, stages[0].tp_size);
     if (shard_head) {
         const int vocab_loc = vocab / stages[0].tp_size;
@@ -1496,11 +1497,14 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                 const int kv_full = kv_heads * head_dim;
                 const int o_full = q_heads * head_dim;
                 const int qg_loc = qg_full / tp;
-                const int kv_loc = kv_full / tp;
+                const int kv_rep = std::max(1, tp / kv_heads);
+                const int kv_heads_loc = std::max(1, kv_heads / tp);
+                const int kv_loc = kv_heads_loc * head_dim;
+                const int kv_rank = r / kv_rep;
                 const int o_loc = o_full / tp;
                 const SliceRange q_sr{r * qg_loc, qg_loc};
-                const SliceRange k_sr{r * kv_loc, kv_loc};
-                const SliceRange v_sr{r * kv_loc, kv_loc};
+                const SliceRange k_sr{kv_rank * kv_loc, kv_loc};
+                const SliceRange v_sr{kv_rank * kv_loc, kv_loc};
                 const std::array<SliceRange, 1> q_arr{q_sr};
                 const std::array<SliceRange, 1> k_arr{k_sr};
                 const std::array<SliceRange, 1> v_arr{v_sr};

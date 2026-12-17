@@ -878,21 +878,25 @@ PrefillSliceStatus Qwen4Runtime::advance_slot_prefill(int slot, int max_slice_to
 
         if (is_tp()) {
             SEPPIA_CHECK(slot == 0, "qwen4::advance_slot_prefill: TP supports slot 0 only");
+            const int tp = tp_size();
             StageState& st0 = state_->stages[0];
-            StageState& st1 = state_->stages[1];
-            nn::Ctx c0 = nn::Ctx::over(st0.prefill_scratch.data(),
-                                       st0.prefill_scratch.capacity_bytes(), st0.stream.get());
-            nn::Ctx c1 = nn::Ctx::over(st1.prefill_scratch.data(),
-                                       st1.prefill_scratch.capacity_bytes(), st1.stream.get());
-            auto hc_state0 = c0.alloc<__nv_bfloat16>(n, hc_dim);
-            auto hc_norm0 = c0.alloc<__nv_bfloat16>(n, hc_dim);
-            auto taps0 = ps.record_taps ? c0.alloc<uint16_t>(n, num_taps_ * hidden)
-                                        : nn::Tensor<uint16_t>{};
-            auto mrope0 = ps.has_images ? c0.alloc<int32_t>(n, 3) : nn::Tensor<int32_t>{};
-
-            auto hc_state1 = c1.alloc<__nv_bfloat16>(n, hc_dim);
-            auto hc_norm1 = c1.alloc<__nv_bfloat16>(n, hc_dim);
-            auto mrope1 = ps.has_images ? c1.alloc<int32_t>(n, 3) : nn::Tensor<int32_t>{};
+            std::array<nn::Ctx, k_max_stages> ctxs;
+            std::array<nn::Tensor<__nv_bfloat16>, k_max_stages> hc_states{};
+            std::array<nn::Tensor<__nv_bfloat16>, k_max_stages> hc_norms{};
+            std::array<nn::Tensor<int32_t>, k_max_stages> mropes{};
+            nn::Tensor<uint16_t> taps0{};
+            for (int r = 0; r < tp; ++r) {
+                const auto ru = static_cast<std::size_t>(r);
+                StageState& st = state_->stages[ru];
+                ctxs[ru] = nn::Ctx::over(st.prefill_scratch.data(),
+                                         st.prefill_scratch.capacity_bytes(), st.stream.get());
+                hc_states[ru] = ctxs[ru].alloc<__nv_bfloat16>(n, hc_dim);
+                hc_norms[ru] = ctxs[ru].alloc<__nv_bfloat16>(n, hc_dim);
+                if (r == 0 && ps.record_taps) {
+                    taps0 = ctxs[0].alloc<uint16_t>(n, num_taps_ * hidden);
+                }
+                if (ps.has_images) mropes[ru] = ctxs[ru].alloc<int32_t>(n, 3);
+            }
 
             auto run_embed_rank = [&](StageState& st, nn::Ctx& c,
                                       nn::Tensor<__nv_bfloat16> hc_state) {
@@ -915,26 +919,25 @@ PrefillSliceStatus Qwen4Runtime::advance_slot_prefill(int slot, int max_slice_to
             };
 
             if (ps.has_images) {
-                auto sc0 = c0.scope();
-                auto sc1 = c1.scope();
+                auto sc0 = ctxs[0].scope();
                 nn::Tensor<__nv_bfloat16> emb0{};
                 {
                     const cuda::ScopedDevice guard(st0.spec.device);
                     CUDA_CHECK(cudaMemcpyAsync(
-                        mrope0.data, ps.mrope_thw.data() + static_cast<std::size_t>(pos0) * 3u,
+                        mropes[0].data, ps.mrope_thw.data() + static_cast<std::size_t>(pos0) * 3u,
                         static_cast<std::size_t>(n) * 3u * sizeof(int32_t), cudaMemcpyHostToDevice,
                         st0.stream.get()));
                     nn::Embedding emb{};
                     emb.table = weights_->stages[0].embed;
                     emb.paths = &cfg_.profile.precision.paths;
                     if (weights_->embed_on_host) {
-                        emb0 = emb.forward_host(c0, safe_toks);
+                        emb0 = emb.forward_host(ctxs[0], safe_toks);
                     } else {
-                        auto tok_dev = c0.alloc<int32_t>(n, 1);
+                        auto tok_dev = ctxs[0].alloc<int32_t>(n, 1);
                         CUDA_CHECK(cudaMemcpyAsync(tok_dev.data, safe_toks.data(),
                                                    static_cast<std::size_t>(n) * sizeof(int32_t),
-                                                   cudaMemcpyHostToDevice, c0.stream));
-                        emb0 = emb(c0, tok_dev.data, n);
+                                                   cudaMemcpyHostToDevice, ctxs[0].stream));
+                        emb0 = emb(ctxs[0], tok_dev.data, n);
                     }
                     for (const EncodedPromptImage& ei : ps.encoded_imgs) {
                         const int ov_lo = std::max(pos0, ei.begin);
@@ -949,87 +952,72 @@ PrefillSliceStatus Qwen4Runtime::advance_slot_prefill(int slot, int max_slice_to
                                         static_cast<std::size_t>(ov_lo - pos0) * row_bytes;
                             CUDA_CHECK(cudaMemcpyAsync(
                                 dst, src, static_cast<std::size_t>(ov_hi - ov_lo) * row_bytes,
-                                cudaMemcpyDeviceToDevice, c0.stream));
+                                cudaMemcpyDeviceToDevice, ctxs[0].stream));
                         }
                     }
-                    kernels_q4::broadcast_hc_init(emb0.data, hc_state0.data, n, hidden, hc_count,
-                                                  c0.stream);
+                    kernels_q4::broadcast_hc_init(emb0.data, hc_states[0].data, n, hidden, hc_count,
+                                                  ctxs[0].stream);
                 }
-                auto emb1 = c1.alloc<__nv_bfloat16>(n, hidden);
-                {
-                    const cuda::ScopedDevice guard(st1.spec.device);
-                    CUDA_CHECK(cudaMemcpyAsync(
-                        mrope1.data, ps.mrope_thw.data() + static_cast<std::size_t>(pos0) * 3u,
-                        static_cast<std::size_t>(n) * 3u * sizeof(int32_t), cudaMemcpyHostToDevice,
-                        st1.stream.get()));
-                }
-                SEPPIA_CHECK(vision_link_.has_value(),
-                             "qwen4::advance_slot_prefill: missing TP vision link");
-                vision_link_->copy(emb0.data, emb1.data,
-                                   static_cast<std::size_t>(n) *
-                                       static_cast<std::size_t>(hidden) * sizeof(__nv_bfloat16),
-                                   st0.stream.get(), st1.stream.get());
-                {
-                    const cuda::ScopedDevice guard(st1.spec.device);
-                    kernels_q4::broadcast_hc_init(emb1.data, hc_state1.data, n, hidden, hc_count,
-                                                  c1.stream);
+                SEPPIA_CHECK(vision_links_.size() == static_cast<std::size_t>(tp - 1),
+                             "qwen4::advance_slot_prefill: missing TP vision links");
+                const std::size_t emb_bytes =
+                    static_cast<std::size_t>(n) * static_cast<std::size_t>(hidden) *
+                    sizeof(__nv_bfloat16);
+                for (int r = 1; r < tp; ++r) {
+                    const auto ru = static_cast<std::size_t>(r);
+                    StageState& st_r = state_->stages[ru];
+                    auto scr = ctxs[ru].scope();
+                    auto emb_r = ctxs[ru].alloc<__nv_bfloat16>(n, hidden);
+                    {
+                        const cuda::ScopedDevice guard(st_r.spec.device);
+                        CUDA_CHECK(cudaMemcpyAsync(
+                            mropes[ru].data,
+                            ps.mrope_thw.data() + static_cast<std::size_t>(pos0) * 3u,
+                            static_cast<std::size_t>(n) * 3u * sizeof(int32_t),
+                            cudaMemcpyHostToDevice, st_r.stream.get()));
+                    }
+                    vision_links_[ru - 1u].copy(emb0.data, emb_r.data, emb_bytes, st0.stream.get(),
+                                                st_r.stream.get());
+                    {
+                        const cuda::ScopedDevice guard(st_r.spec.device);
+                        kernels_q4::broadcast_hc_init(emb_r.data, hc_states[ru].data, n, hidden,
+                                                      hc_count, ctxs[ru].stream);
+                    }
                 }
             } else {
-                tp_worker_.run_pair(
-                    [&] {
-                        const cuda::ScopedDevice guard(st0.spec.device);
-                        run_embed_rank(st0, c0, hc_state0);
-                    },
-                    [&] {
-                        const cuda::ScopedDevice guard(st1.spec.device);
-                        run_embed_rank(st1, c1, hc_state1);
-                    });
+                tp_pool_.run_all(tp, [&](int r) {
+                    const auto ru = static_cast<std::size_t>(r);
+                    StageState& st = state_->stages[ru];
+                    const cuda::ScopedDevice guard(st.spec.device);
+                    run_embed_rank(st, ctxs[ru], hc_states[ru]);
+                });
             }
 
-            bool hc_norm_valid0 = false;
-            bool hc_q8_valid0 = false;
-            bool hc_norm_valid1 = false;
-            bool hc_q8_valid1 = false;
+            std::array<bool, k_max_stages> hc_norm_valid{};
+            std::array<bool, k_max_stages> hc_q8_valid{};
 
             auto run_tp_range = [&](int l_begin, int l_end) {
-                tp_worker_.run_pair(
-                    [&] {
-                        const cuda::ScopedDevice guard(st0.spec.device);
-                        for (int il = l_begin; il < l_end; ++il) {
-                            run_layer(c0, st0, il, hc_state0, hc_norm0, hc_norm_valid0,
-                                      hc_q8_valid0, next_layer_norm_w(st0, il, l_end, false), false,
-                                      pos0, nullptr, ps.has_images ? mrope0.data : nullptr, true,
-                                      false, false, ps.record_taps ? taps0.data : nullptr, 0, 1, 1,
-                                      slot, use_prefill_ple_buf);
-                            if (state_->has_ple && il == ple_layer) {
-                                if (use_prefill_ple_buf && st0.prefill_ple_dev_raw) {
-                                    st0.prefill_ple_consumed_event.record(st0.stream.get());
-                                    st0.prefill_ple_dev_in_use = true;
-                                } else {
-                                    st0.ple_consumed_event.record(st0.stream.get());
-                                    st0.ple_dev_in_use = true;
-                                }
+                tp_pool_.run_all(tp, [&](int r) {
+                    const auto ru = static_cast<std::size_t>(r);
+                    StageState& st = state_->stages[ru];
+                    const cuda::ScopedDevice guard(st.spec.device);
+                    for (int il = l_begin; il < l_end; ++il) {
+                        run_layer(ctxs[ru], st, il, hc_states[ru], hc_norms[ru], hc_norm_valid[ru],
+                                  hc_q8_valid[ru], next_layer_norm_w(st, il, l_end, false), false,
+                                  pos0, nullptr, ps.has_images ? mropes[ru].data : nullptr, true,
+                                  false, false, (r == 0 && ps.record_taps) ? taps0.data : nullptr,
+                                  0, 1, 1, slot, use_prefill_ple_buf);
+                        if (state_->has_ple && il == ple_layer) {
+                            if (use_prefill_ple_buf && st.prefill_ple_dev_raw) {
+                                st.prefill_ple_consumed_event.record(st.stream.get());
+                                st.prefill_ple_dev_in_use = true;
+                            } else {
+                                st.ple_consumed_event.record(st.stream.get());
+                                st.ple_dev_in_use = true;
                             }
                         }
-                    },
-                    [&] {
-                        const cuda::ScopedDevice guard(st1.spec.device);
-                        for (int il = l_begin; il < l_end; ++il) {
-                            run_layer(c1, st1, il, hc_state1, hc_norm1, hc_norm_valid1,
-                                      hc_q8_valid1, next_layer_norm_w(st1, il, l_end, false), false,
-                                      pos0, nullptr, ps.has_images ? mrope1.data : nullptr, true,
-                                      false, false, nullptr, 0, 1, 1, slot, use_prefill_ple_buf);
-                            if (state_->has_ple && il == ple_layer) {
-                                if (use_prefill_ple_buf && st1.prefill_ple_dev_raw) {
-                                    st1.prefill_ple_consumed_event.record(st1.stream.get());
-                                    st1.prefill_ple_dev_in_use = true;
-                                } else {
-                                    st1.ple_consumed_event.record(st1.stream.get());
-                                    st1.ple_dev_in_use = true;
-                                }
-                            }
-                        }
-                    });
+                    }
+                });
             };
 
             auto wait_ple_ready = [&] {
@@ -1062,53 +1050,50 @@ PrefillSliceStatus Qwen4Runtime::advance_slot_prefill(int slot, int max_slice_to
                 if (ps.record_taps && last_slot >= 0) {
                     const cuda::ScopedDevice guard(st0.spec.device);
                     bool dummy_q8 = false;
-                    (void)run_hc_mix(c0, weights_->stages[0].hc_head, hc_state0, {}, nullptr, false,
-                                     false, taps0.data, num_taps_, last_slot, dummy_q8, &st0);
+                    (void)run_hc_mix(ctxs[0], weights_->stages[0].hc_head, hc_states[0], {},
+                                     nullptr, false, false, taps0.data, num_taps_, last_slot,
+                                     dummy_q8, &st0);
                 }
                 if (done + n == total) {
                     float* const dst_logits =
                         sl.first_logits_dev != nullptr ? sl.first_logits_dev : state_->dev_logits;
                     if (is_sharded_head()) {
                         const int vocab_loc = head_vocab_loc();
-                        tp_worker_.run_pair(
-                            [&] {
-                                const cuda::ScopedDevice guard(st0.spec.device);
-                                auto last_hc = c0.alloc<__nv_bfloat16>(1, hc_dim);
-                                kernels_q4::select_row_bf16(hc_state0.data, n - 1, hc_dim,
-                                                            last_hc.data, c0.stream);
-                                bool dummy_q8 = false;
-                                auto final_h =
-                                    run_hc_mix(c0, weights_->stages[0].hc_head, last_hc, {},
-                                               nullptr, false, false, nullptr, 0, -1, dummy_q8,
-                                               &st0);
-                                make_stage_lm_head(0).forward(c0, final_h,
-                                                              {dst_logits, 1, vocab_loc});
-                            },
-                            [&] {
-                                const cuda::ScopedDevice guard(st1.spec.device);
-                                auto last_hc = c1.alloc<__nv_bfloat16>(1, hc_dim);
-                                kernels_q4::select_row_bf16(hc_state1.data, n - 1, hc_dim,
-                                                            last_hc.data, c1.stream);
-                                bool dummy_q8 = false;
-                                auto final_h =
-                                    run_hc_mix(c1, weights_->stages[1].hc_head, last_hc, {},
-                                               nullptr, false, false, nullptr, 0, -1, dummy_q8,
-                                               &st1);
-                                make_stage_lm_head(1).forward(
-                                    c1, final_h, {st1.dev_logits_shard, 1, vocab_loc});
-                            });
-                        tp_logit_link_->copy(st1.dev_logits_shard, dst_logits + vocab_loc,
-                                             static_cast<std::size_t>(vocab_loc) * sizeof(float),
-                                             st1.stream.get(), st0.stream.get());
+                        tp_pool_.run_all(tp, [&](int r) {
+                            const auto ru = static_cast<std::size_t>(r);
+                            StageState& st = state_->stages[ru];
+                            const cuda::ScopedDevice guard(st.spec.device);
+                            auto last_hc = ctxs[ru].alloc<__nv_bfloat16>(1, hc_dim);
+                            kernels_q4::select_row_bf16(hc_states[ru].data, n - 1, hc_dim,
+                                                        last_hc.data, ctxs[ru].stream);
+                            bool dummy_q8 = false;
+                            auto final_h =
+                                run_hc_mix(ctxs[ru], weights_->stages[ru].hc_head, last_hc, {},
+                                           nullptr, false, false, nullptr, 0, -1, dummy_q8, &st);
+                            float* const out_dst = (r == 0) ? dst_logits : st.dev_logits_shard;
+                            make_stage_lm_head(r).forward(ctxs[ru], final_h,
+                                                          {out_dst, 1, vocab_loc});
+                        });
+                        const std::size_t shard_bytes =
+                            static_cast<std::size_t>(vocab_loc) * sizeof(float);
+                        for (int r = 1; r < tp; ++r) {
+                            const auto ru = static_cast<std::size_t>(r);
+                            const StageState& st = state_->stages[ru];
+                            tp_logit_links_[ru - 1u].copy(
+                                st.dev_logits_shard,
+                                dst_logits + ru * static_cast<std::size_t>(vocab_loc), shard_bytes,
+                                st.stream.get(), st0.stream.get());
+                        }
                     } else {
                         const cuda::ScopedDevice guard(st0.spec.device);
-                        auto last_hc = c0.alloc<__nv_bfloat16>(1, hc_dim);
-                        kernels_q4::select_row_bf16(hc_state0.data, n - 1, hc_dim, last_hc.data,
-                                                    c0.stream);
+                        auto last_hc = ctxs[0].alloc<__nv_bfloat16>(1, hc_dim);
+                        kernels_q4::select_row_bf16(hc_states[0].data, n - 1, hc_dim, last_hc.data,
+                                                    ctxs[0].stream);
                         bool dummy_q8 = false;
-                        auto final_h = run_hc_mix(c0, weights_->hc_head, last_hc, {}, nullptr,
+                        auto final_h = run_hc_mix(ctxs[0], weights_->hc_head, last_hc, {}, nullptr,
                                                   false, false, nullptr, 0, -1, dummy_q8, &st0);
-                        make_lm_head().forward(c0, final_h, {dst_logits, 1, model_.vocab_size});
+                        make_lm_head().forward(ctxs[0], final_h,
+                                               {dst_logits, 1, model_.vocab_size});
                     }
                     sl.has_first_logits = true;
                 }
@@ -1117,9 +1102,9 @@ PrefillSliceStatus Qwen4Runtime::advance_slot_prefill(int slot, int max_slice_to
                     const uint16_t* tap_ptr =
                         ps.record_taps
                             ? taps0.data
-                            : (wants_raw_hc_ ? reinterpret_cast<const uint16_t*>(hc_state0.data)
+                            : (wants_raw_hc_ ? reinterpret_cast<const uint16_t*>(hc_states[0].data)
                                              : nullptr);
-                    ps.drafter->note_prompt_slot(slot, safe_toks, tap_ptr, pos0, c0.stream);
+                    ps.drafter->note_prompt_slot(slot, safe_toks, tap_ptr, pos0, ctxs[0].stream);
                 }
             }
             check_allreduce();

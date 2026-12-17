@@ -56,68 +56,95 @@ void register_family() { register_factory(ArchFamily::qwen4, &create_qwen4); }
 
 ModelConfig local_model_config(const ModelConfig& full, int tp_size) {
     if (tp_size <= 1) return full;
-    SEPPIA_CHECK(tp_size == 2, "qwen4: only TP=2 is supported");
+    SEPPIA_CHECK(tp_size == 2 || tp_size == 4, "qwen4: only TP=2 or TP=4 is supported");
     const int gdn_k = full.gdn_k_heads > 0 ? full.gdn_k_heads : k_gdn_k_heads;
     const int gdn_v = full.gdn_v_heads > 0 ? full.gdn_v_heads : k_gdn_v_heads;
     const int sh_inter = full.shared_inter_size > 0 ? full.shared_inter_size : k_shared_inter;
-    SEPPIA_CHECK(full.q_heads >= 2 && (full.q_heads % 2) == 0 && full.kv_heads >= 2 &&
-                     (full.kv_heads % 2) == 0 && (full.q_heads % full.kv_heads) == 0,
-                 "qwen4: attention head counts incompatible with TP=2");
-    SEPPIA_CHECK(gdn_k >= 2 && (gdn_k % 2) == 0 && gdn_v >= gdn_k && (gdn_v % gdn_k) == 0 &&
-                     (gdn_v % 2) == 0,
-                 "qwen4: GDN head counts incompatible with TP=2");
-    SEPPIA_CHECK(full.inter_size >= 2 && (full.inter_size % 2) == 0 && sh_inter >= 2 &&
-                     (sh_inter % 2) == 0 && (full.hidden % 8) == 0,
-                 "qwen4: MLP dimensions incompatible with TP=2");
+    const bool kv_ok =
+        full.kv_heads >= 1 &&
+        (full.kv_heads >= tp_size ? (full.kv_heads % tp_size) == 0
+                                  : (tp_size % full.kv_heads) == 0);
+    SEPPIA_CHECK(full.q_heads >= tp_size && (full.q_heads % tp_size) == 0 && kv_ok &&
+                     (full.q_heads % full.kv_heads) == 0,
+                 "qwen4: attention head counts incompatible with TP=" + std::to_string(tp_size));
+    SEPPIA_CHECK(gdn_k >= tp_size && (gdn_k % tp_size) == 0 && gdn_v >= gdn_k &&
+                     (gdn_v % gdn_k) == 0 && (gdn_v % tp_size) == 0,
+                 "qwen4: GDN head counts incompatible with TP=" + std::to_string(tp_size));
+    SEPPIA_CHECK(full.inter_size >= tp_size && (full.inter_size % tp_size) == 0 &&
+                     sh_inter >= tp_size && (sh_inter % tp_size) == 0 && (full.hidden % 8) == 0,
+                 "qwen4: MLP dimensions incompatible with TP=" + std::to_string(tp_size));
     ModelConfig loc = full;
-    loc.q_heads = full.q_heads / 2;
-    loc.kv_heads = full.kv_heads / 2;
-    loc.gdn_k_heads = gdn_k / 2;
-    loc.gdn_v_heads = gdn_v / 2;
-    loc.inter_size = full.inter_size / 2;
-    loc.shared_inter_size = sh_inter / 2;
+    loc.q_heads = full.q_heads / tp_size;
+    loc.kv_heads = full.kv_heads >= tp_size ? (full.kv_heads / tp_size) : 1;
+    loc.gdn_k_heads = gdn_k / tp_size;
+    loc.gdn_v_heads = gdn_v / tp_size;
+    loc.inter_size = full.inter_size / tp_size;
+    loc.shared_inter_size = sh_inter / tp_size;
     return loc;
 }
 
-void TpWorker::start() {
-    if (thread.joinable()) return;
-    stop = false;
-    pending_seq = 0;
-    done_seq = 0;
-    thread = std::thread([this] {
-        for (;;) {
-            std::function<void()> fn;
-            uint64_t seq = 0;
-            {
-                std::unique_lock<std::mutex> lk(mu);
-                cv.wait(lk, [&] { return stop || pending_seq != done_seq; });
-                if (stop) return;
-                seq = pending_seq;
-                fn = std::move(task);
+void TpPool::start(int num_ranks) {
+    const int want = std::max(0, num_ranks - 1);
+    SEPPIA_CHECK(want <= k_max_workers, "qwen4::TpPool::start: too many ranks");
+    if (num_workers == want && want > 0 && threads[0].joinable()) return;
+    shutdown();
+    if (want == 0) return;
+    stop.store(false, std::memory_order_relaxed);
+    epoch.store(0, std::memory_order_relaxed);
+    remaining.store(0, std::memory_order_relaxed);
+    sleeping.store(0, std::memory_order_relaxed);
+    num_workers = want;
+    for (int w = 0; w < want; ++w) {
+        threads[static_cast<std::size_t>(w)] = std::thread([this, w] {
+            uint64_t seen = 0;
+            for (;;) {
+                uint64_t cur = epoch.load(std::memory_order_acquire);
+                if (cur == seen) {
+                    constexpr int k_spin_iters = 4000;
+                    for (int s = 0; s < k_spin_iters; ++s) {
+                        cur = epoch.load(std::memory_order_acquire);
+                        if (cur != seen || stop.load(std::memory_order_acquire)) break;
+                        std::this_thread::yield();
+                    }
+                }
+                if (cur == seen && !stop.load(std::memory_order_acquire)) {
+                    std::unique_lock<std::mutex> lk(wake_mu);
+                    sleeping.fetch_add(1, std::memory_order_seq_cst);
+                    wake_cv.wait(lk, [&] {
+                        return stop.load(std::memory_order_seq_cst) ||
+                               epoch.load(std::memory_order_seq_cst) != seen;
+                    });
+                    sleeping.fetch_sub(1, std::memory_order_relaxed);
+                    cur = epoch.load(std::memory_order_acquire);
+                }
+                if (stop.load(std::memory_order_acquire) && cur == seen) return;
+                seen = cur;
+                if (w < active_workers) {
+                    try {
+                        invoker(fn_ctx, w + 1);
+                    } catch (...) {
+                        errors[static_cast<std::size_t>(w)] = std::current_exception();
+                    }
+                }
+                remaining.fetch_sub(1, std::memory_order_release);
             }
-            std::exception_ptr err;
-            try {
-                fn();
-            } catch (...) {
-                err = std::current_exception();
-            }
-            {
-                std::lock_guard<std::mutex> lk(mu);
-                error = err;
-                done_seq = seq;
-            }
-            done_cv.notify_one();
-        }
-    });
+        });
+    }
 }
 
-void TpWorker::shutdown() noexcept {
+void TpPool::shutdown() noexcept {
+    if (num_workers == 0) return;
+    stop.store(true, std::memory_order_seq_cst);
     {
-        std::lock_guard<std::mutex> lk(mu);
-        stop = true;
+        std::lock_guard<std::mutex> lk(wake_mu);
+        wake_cv.notify_all();
     }
-    cv.notify_one();
-    if (thread.joinable()) thread.join();
+    for (int w = 0; w < num_workers; ++w) {
+        if (threads[static_cast<std::size_t>(w)].joinable()) {
+            threads[static_cast<std::size_t>(w)].join();
+        }
+    }
+    num_workers = 0;
 }
 
 std::vector<StageSpec> plan_stages(const RuntimeConfig& cfg, const ModelConfig& model) {
@@ -128,15 +155,20 @@ std::vector<StageSpec> plan_stages(const RuntimeConfig& cfg, const ModelConfig& 
         return {StageSpec{devices.front(), 0, model.num_layers, 0, 1, true, true}};
     }
     if (cfg.parallel == ParallelMode::tp) {
-        SEPPIA_CHECK(devices.size() == 2, "qwen4: tensor parallelism requires exactly 2 devices");
-        const ModelConfig loc = local_model_config(model, 2);
+        const int tp = static_cast<int>(devices.size());
+        SEPPIA_CHECK(tp == 2 || tp == 4, "qwen4: tensor parallelism requires 2 or 4 devices");
+        const ModelConfig loc = local_model_config(model, tp);
         const kernels::moe::Shape mshape = kernels::moe::Shape::from(loc);
         SEPPIA_CHECK(mshape.has_fast_tile(),
-                     "qwen4: TP=2 local MoE shape has no supported tile kernel");
-        return {
-            StageSpec{devices[0], 0, model.num_layers, 0, 2, true, true},
-            StageSpec{devices[1], 0, model.num_layers, 1, 2, true, false},
-        };
+                     "qwen4: TP=" + std::to_string(tp) +
+                         " local MoE shape has no supported tile kernel");
+        std::vector<StageSpec> out;
+        out.reserve(devices.size());
+        for (int r = 0; r < tp; ++r) {
+            out.push_back(StageSpec{devices[static_cast<std::size_t>(r)], 0, model.num_layers, r,
+                                    tp, true, r == 0});
+        }
+        return out;
     }
     const int stages = static_cast<int>(devices.size());
     SEPPIA_CHECK(stages >= 2 && stages <= k_max_stages,
@@ -161,7 +193,8 @@ std::vector<StageSpec> plan_stages(const RuntimeConfig& cfg, const ModelConfig& 
 Qwen4Runtime::Qwen4Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
     : cfg_(cfg),
       model_(cfg.model.hidden > 0 ? cfg.model : ModelConfig::qwen4_35b_a3b()),
-      local_model_(local_model_config(model_, cfg.parallel == ParallelMode::tp ? 2 : 1)),
+      local_model_(local_model_config(
+          model_, cfg.parallel == ParallelMode::tp ? static_cast<int>(cfg.devices.size()) : 1)),
       edit_plan_(std::move(edit_plan)),
       state_(std::make_unique<State>()),
       graphs_enabled_(cfg.use_cuda_graphs) {
@@ -219,7 +252,7 @@ Qwen4Runtime::Qwen4Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
         tp_devs.reserve(specs.size());
         for (const StageSpec& sp : specs) tp_devs.push_back(sp.device);
         ar_ = cuda::AllReduce::create(tp_devs, aro);
-        tp_worker_.start();
+        tp_pool_.start(static_cast<int>(specs.size()));
     } else {
         for (std::size_t s = 0; s + 1 < specs.size(); ++s) {
             links_.emplace_back(specs[s].device, specs[s + 1].device);
@@ -234,7 +267,11 @@ Qwen4Runtime::Qwen4Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
             cuda::PeerLink::k_default_slot_bytes,
             static_cast<std::size_t>(k_max_decode_m) * static_cast<std::size_t>(head_vocab_loc()) *
                 sizeof(float));
-        tp_logit_link_.emplace(specs[1].device, specs[0].device, logit_slot_bytes, peer_mode);
+        tp_logit_links_.reserve(specs.size() - 1u);
+        for (std::size_t r = 1; r < specs.size(); ++r) {
+            tp_logit_links_.emplace_back(specs[r].device, specs[0].device, logit_slot_bytes,
+                                         peer_mode);
+        }
         init_sharded_unembed();
     }
     state_->has_ple = weights_->has_ple_table && model_.ple_layer_idx >= 0 &&
@@ -252,7 +289,10 @@ Qwen4Runtime::Qwen4Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
                                                       cfg_.profile.precision.vision,
                                                       state_->front().stream.get());
             if (is_tp()) {
-                vision_link_.emplace(specs[0].device, specs[1].device);
+                vision_links_.reserve(specs.size() - 1u);
+                for (std::size_t r = 1; r < specs.size(); ++r) {
+                    vision_links_.emplace_back(specs[0].device, specs[r].device);
+                }
             }
         }
     }
@@ -329,11 +369,12 @@ void Qwen4Runtime::clear_graphs() noexcept {
         (void)cudaSetDevice(st.spec.device);
         st.graphs->clear();
     }
-    if (is_sharded_head() && state_->stages.size() == 2) {
-        for (int r = 0; r < 2; ++r) {
-            if (!sharded_unembed_.graphs[static_cast<std::size_t>(r)]) continue;
-            (void)cudaSetDevice(state_->stages[static_cast<std::size_t>(r)].spec.device);
-            sharded_unembed_.graphs[static_cast<std::size_t>(r)]->clear();
+    if (is_sharded_head()) {
+        const std::size_t n = std::min(state_->stages.size(), sharded_unembed_.graphs.size());
+        for (std::size_t r = 0; r < n; ++r) {
+            if (!sharded_unembed_.graphs[r]) continue;
+            (void)cudaSetDevice(state_->stages[r].spec.device);
+            sharded_unembed_.graphs[r]->clear();
         }
     }
     if (prev >= 0) (void)cudaSetDevice(prev);
@@ -560,15 +601,16 @@ std::size_t Qwen4Runtime::multi_slot_overhead_bytes(int slots) const noexcept {
 }
 
 Qwen4Runtime::~Qwen4Runtime() noexcept {
-    tp_worker_.shutdown();
+    tp_pool_.shutdown();
     drain_all();
     clear_graphs();
     int prev = -1;
     (void)cudaGetDevice(&prev);
-    if (state_ && state_->stages.size() == 2) {
-        for (int r = 0; r < 2; ++r) {
-            (void)cudaSetDevice(state_->stages[static_cast<std::size_t>(r)].spec.device);
-            sharded_unembed_.buf[static_cast<std::size_t>(r)] = cuda::DeviceBuffer{};
+    if (state_) {
+        const std::size_t n = std::min(state_->stages.size(), sharded_unembed_.buf.size());
+        for (std::size_t r = 0; r < n; ++r) {
+            (void)cudaSetDevice(state_->stages[r].spec.device);
+            sharded_unembed_.buf[r] = cuda::DeviceBuffer{};
         }
     }
     if (state_ && !state_->stages.empty()) {
@@ -604,8 +646,10 @@ void Qwen4Runtime::plan_segments() {
 std::vector<DeviceShare> Qwen4Runtime::device_shares() const {
     std::vector<DeviceShare> out;
     if (is_tp()) {
+        const double kv_share = static_cast<double>(local_model_.kv_heads) /
+                                static_cast<double>(std::max(1, model_.kv_heads));
         for (const StageState& st : state_->stages) {
-            out.push_back(DeviceShare{st.spec.device, 0.5});
+            out.push_back(DeviceShare{st.spec.device, kv_share});
         }
         return out;
     }
@@ -629,8 +673,10 @@ void Qwen4Runtime::sharded_unembed_thunk(const void* ctx, const void* pred_hidde
 }
 
 void Qwen4Runtime::init_sharded_unembed() {
-    SEPPIA_CHECK(is_sharded_head() && state_->stages.size() == 2,
-                 "qwen4::init_sharded_unembed: requires 2-rank sharded head");
+    const int tp = tp_size();
+    SEPPIA_CHECK(is_sharded_head() && (tp == 2 || tp == 4) &&
+                     state_->stages.size() == static_cast<std::size_t>(tp),
+                 "qwen4::init_sharded_unembed: requires sharded TP head");
     ShardedUnembedState& su = sharded_unembed_;
     su.max_rows = k_max_decode_m;
     su.max_top_k = dflash2::k_max_top_k;
@@ -643,8 +689,10 @@ void Qwen4Runtime::init_sharded_unembed() {
                                     static_cast<std::size_t>(su.max_top_k);
     const std::size_t local_elems =
         static_cast<std::size_t>(su.max_rows) * static_cast<std::size_t>(su.max_top_k);
+    const auto tp_u = static_cast<std::size_t>(tp);
+    const std::size_t n_peers = tp_u - 1u;
 
-    for (int r = 0; r < 2; ++r) {
+    for (int r = 0; r < tp; ++r) {
         const auto ru = static_cast<std::size_t>(r);
         const cuda::ScopedDevice guard(state_->stages[ru].spec.device);
         const weights::Dense& lw = weights_->stages[ru].lm_head;
@@ -656,17 +704,19 @@ void Qwen4Runtime::init_sharded_unembed() {
         const std::size_t o_lv = b.add("su_lv", local_elems * sizeof(float), k_align);
         const std::size_t o_li = b.add("su_li", local_elems * sizeof(int32_t), k_align);
         const std::size_t o_recv =
-            (r == 1) ? b.add("su_recv",
-                             static_cast<std::size_t>(su.max_rows) *
-                                 static_cast<std::size_t>(model_.hidden) * sizeof(__nv_bfloat16),
-                             k_align)
-                     : 0;
+            (r > 0) ? b.add("su_recv",
+                            static_cast<std::size_t>(su.max_rows) *
+                                static_cast<std::size_t>(model_.hidden) * sizeof(__nv_bfloat16),
+                            k_align)
+                    : 0;
         const std::size_t o_pair =
-            b.add("su_pair", local_elems * sizeof(kernels_q4::ValId), k_align);
+            b.add("su_pair", (r == 0 ? n_peers : std::size_t{1}) * local_elems *
+                                 sizeof(kernels_q4::ValId),
+                  k_align);
         const std::size_t o_mv =
-            (r == 0) ? b.add("su_mv", 2u * local_elems * sizeof(float), k_align) : 0;
+            (r == 0) ? b.add("su_mv", tp_u * local_elems * sizeof(float), k_align) : 0;
         const std::size_t o_mi =
-            (r == 0) ? b.add("su_mi", 2u * local_elems * sizeof(int32_t), k_align) : 0;
+            (r == 0) ? b.add("su_mi", tp_u * local_elems * sizeof(int32_t), k_align) : 0;
         const std::size_t o_fb =
             need_fb ? b.add("su_fb",
                             static_cast<std::size_t>(su.max_rows) *
@@ -684,9 +734,11 @@ void Qwen4Runtime::init_sharded_unembed() {
             su.peer_buf0 = reinterpret_cast<kernels_q4::ValId*>(base + o_pair);
             su.merge_vals0 = reinterpret_cast<float*>(base + o_mv);
             su.merge_ids0 = reinterpret_cast<int32_t*>(base + o_mi);
+            su.recv_hidden[0] = nullptr;
+            su.send_buf[0] = nullptr;
         } else {
-            su.recv_hidden1 = reinterpret_cast<__nv_bfloat16*>(base + o_recv);
-            su.send_buf1 = reinterpret_cast<kernels_q4::ValId*>(base + o_pair);
+            su.recv_hidden[ru] = reinterpret_cast<__nv_bfloat16*>(base + o_recv);
+            su.send_buf[ru] = reinterpret_cast<kernels_q4::ValId*>(base + o_pair);
         }
         su.fallback_logits[ru] = need_fb ? reinterpret_cast<float*>(base + o_fb) : nullptr;
         su.graphs[ru] =
@@ -698,8 +750,10 @@ void Qwen4Runtime::sharded_unembed_topk(const void* pred_hidden_bf16_dev, int ro
                                         int top_k, float output_multiplier, float pre_cap,
                                         int32_t* cand_ids_out, float* unary_logits_out,
                                         Stream stream, bool use_graph) const {
-    SEPPIA_CHECK(is_sharded_head() && state_->stages.size() == 2,
-                 "qwen4::sharded_unembed_topk: requires 2-rank sharded head");
+    const int tp = tp_size();
+    SEPPIA_CHECK(is_sharded_head() && (tp == 2 || tp == 4) &&
+                     state_->stages.size() == static_cast<std::size_t>(tp),
+                 "qwen4::sharded_unembed_topk: requires sharded TP head");
     ShardedUnembedState& su = sharded_unembed_;
     SEPPIA_CHECK(pred_hidden_bf16_dev != nullptr && cand_ids_out != nullptr &&
                      unary_logits_out != nullptr,
@@ -711,8 +765,6 @@ void Qwen4Runtime::sharded_unembed_topk(const void* pred_hidden_bf16_dev, int ro
 
     const int hidden = model_.hidden;
     const int vocab_loc = su.vocab_loc;
-    const int valid0 = std::clamp(valid_vocab, 0, vocab_loc);
-    const int valid1 = std::clamp(valid_vocab - vocab_loc, 0, vocab_loc);
     const std::size_t hidden_bytes = static_cast<std::size_t>(rows) *
                                      static_cast<std::size_t>(hidden) * sizeof(__nv_bfloat16);
     const std::size_t pair_bytes =
@@ -721,18 +773,12 @@ void Qwen4Runtime::sharded_unembed_topk(const void* pred_hidden_bf16_dev, int ro
                      pair_bytes <= cuda::k_allreduce_small_max_bytes,
                  "qwen4::sharded_unembed_topk: payload exceeds small mailbox capacity");
 
-    const StageState& st0 = state_->stages[0];
-    const StageState& st1 = state_->stages[1];
-    const weights::Dense& w0 = weights_->stages[0].lm_head;
-    const weights::Dense& w1 = weights_->stages[1].lm_head;
-    const Stream s1 = st1.stream.get();
-
     auto run_rank_topk = [&](int r, const void* x_dev, const weights::Dense& w, int valid_r,
                              Stream s) {
         const auto ru = static_cast<std::size_t>(r);
         const int32_t row_off = r * vocab_loc;
         if (valid_r <= 0) {
-            if (r == 1) kernels_q4::fill_empty_val_id(su.send_buf1, rows * top_k, s);
+            if (r > 0) kernels_q4::fill_empty_val_id(su.send_buf[ru], rows * top_k, s);
             return;
         }
         if (valid_r >= top_k && kernels::dense::supports_gemv_topk(w, rows, top_k)) {
@@ -742,8 +788,8 @@ void Qwen4Runtime::sharded_unembed_topk(const void* pred_hidden_bf16_dev, int ro
                                       row_off, nullptr);
             dflash2::kernels::topk_merge(su.stage_vals[ru], su.stage_ids[ru], rows, n_blocks, top_k,
                                          1.0f, 0.0f, su.local_ids[ru], su.local_vals[ru], s);
-            if (r == 1) {
-                kernels_q4::pack_val_id(su.local_vals[1], su.local_ids[1], su.send_buf1,
+            if (r > 0) {
+                kernels_q4::pack_val_id(su.local_vals[ru], su.local_ids[ru], su.send_buf[ru],
                                         rows * top_k, s, 0);
             }
             return;
@@ -755,39 +801,40 @@ void Qwen4Runtime::sharded_unembed_topk(const void* pred_hidden_bf16_dev, int ro
         dflash2::kernels::topk_candidates(su.fallback_logits[ru], rows, valid_r, vocab_loc, top_k,
                                           1.0f, 0.0f, su.stage_vals[ru], su.stage_ids[ru],
                                           su.local_ids[ru], su.local_vals[ru], s);
-        if (r == 1) {
-            kernels_q4::pack_val_id(su.local_vals[1], su.local_ids[1], su.send_buf1, rows * top_k,
-                                    s, row_off);
+        if (r > 0) {
+            kernels_q4::pack_val_id(su.local_vals[ru], su.local_ids[ru], su.send_buf[ru],
+                                    rows * top_k, s, row_off);
         }
     };
 
-    auto emit0 = [&] {
-        ar_.broadcast_from_rank0(0, pred_hidden_bf16_dev, nullptr, hidden_bytes, stream);
-        run_rank_topk(0, pred_hidden_bf16_dev, w0, valid0, stream);
-        ar_.gather_to_rank0(0, nullptr, su.peer_buf0, pair_bytes, stream);
-        kernels_q4::pack_topk2_chunks(su.local_vals[0], su.local_ids[0], su.peer_buf0,
-                                      su.merge_vals0, su.merge_ids0, rows, top_k, stream);
-        dflash2::kernels::topk_merge(su.merge_vals0, su.merge_ids0, rows, 2, top_k,
-                                     output_multiplier, pre_cap, cand_ids_out, unary_logits_out,
-                                     stream);
-    };
-    auto emit1 = [&] {
-        ar_.broadcast_from_rank0(1, nullptr, su.recv_hidden1, hidden_bytes, s1);
-        run_rank_topk(1, su.recv_hidden1, w1, valid1, s1);
-        ar_.gather_to_rank0(1, su.send_buf1, nullptr, pair_bytes, s1);
+    auto emit_rank = [&](int r, Stream s) {
+        const auto ru = static_cast<std::size_t>(r);
+        const int valid_r = std::clamp(valid_vocab - r * vocab_loc, 0, vocab_loc);
+        const weights::Dense& wr = weights_->stages[ru].lm_head;
+        if (r == 0) {
+            ar_.broadcast_from_rank0(0, pred_hidden_bf16_dev, nullptr, hidden_bytes, s);
+            run_rank_topk(0, pred_hidden_bf16_dev, wr, valid_r, s);
+            ar_.gather_to_rank0(0, nullptr, su.peer_buf0, pair_bytes, s);
+            kernels_q4::pack_topk_chunks(su.local_vals[0], su.local_ids[0], su.peer_buf0, tp,
+                                         su.merge_vals0, su.merge_ids0, rows, top_k, s);
+            dflash2::kernels::topk_merge(su.merge_vals0, su.merge_ids0, rows, tp, top_k,
+                                         output_multiplier, pre_cap, cand_ids_out, unary_logits_out,
+                                         s);
+        } else {
+            ar_.broadcast_from_rank0(r, nullptr, su.recv_hidden[ru], hidden_bytes, s);
+            run_rank_topk(r, su.recv_hidden[ru], wr, valid_r, s);
+            ar_.gather_to_rank0(r, su.send_buf[ru], nullptr, pair_bytes, s);
+        }
     };
 
     const bool capture = use_graph && graphs_enabled_;
     if (!capture) {
-        tp_worker_.run_pair(
-            [&] {
-                const cuda::ScopedDevice guard(st0.spec.device);
-                emit0();
-            },
-            [&] {
-                const cuda::ScopedDevice guard(st1.spec.device);
-                emit1();
-            });
+        tp_pool_.run_all(tp, [&](int r) {
+            const auto ru = static_cast<std::size_t>(r);
+            const StageState& st = state_->stages[ru];
+            const cuda::ScopedDevice guard(st.spec.device);
+            emit_rank(r, r == 0 ? stream : st.stream.get());
+        });
         return;
     }
 
@@ -807,25 +854,25 @@ void Qwen4Runtime::sharded_unembed_topk(const void* pred_hidden_bf16_dev, int ro
         .cap_bits = cap_bits,
     };
 
-    tp_worker_.run_pair(
-        [&] {
-            const cuda::ScopedDevice guard(st0.spec.device);
-            kernels::dense::ensure_q8_scratch(stream);
-            const auto r = model::capture_or_replay(*su.graphs[0], key, stream, emit0);
-            if (r.status == model::GraphReplay::fallback) emit0();
-        },
-        [&] {
-            const cuda::ScopedDevice guard(st1.spec.device);
-            kernels::dense::ensure_q8_scratch(s1);
-            const auto r = model::capture_or_replay(*su.graphs[1], key, s1, emit1);
-            if (r.status == model::GraphReplay::fallback) emit1();
-        });
+    tp_pool_.run_all(tp, [&](int r) {
+        const auto ru = static_cast<std::size_t>(r);
+        const StageState& st = state_->stages[ru];
+        const Stream sr = (r == 0) ? stream : st.stream.get();
+        const cuda::ScopedDevice guard(st.spec.device);
+        kernels::dense::ensure_q8_scratch(sr);
+        auto emit = [&] { emit_rank(r, sr); };
+        const auto res = model::capture_or_replay(*su.graphs[ru], key, sr, emit);
+        if (res.status == model::GraphReplay::fallback) emit();
+    });
 }
 
 void Qwen4Runtime::sharded_lm_head_logits(const __nv_bfloat16* final_h_rank0, int rows,
                                           float* dst_logits_rank0, Stream stream) const {
-    SEPPIA_CHECK(is_sharded_head() && state_->stages.size() == 2 && tp_logit_link_.has_value(),
-                 "qwen4::sharded_lm_head_logits: requires 2-rank sharded head");
+    const int tp = tp_size();
+    SEPPIA_CHECK(is_sharded_head() && (tp == 2 || tp == 4) &&
+                     state_->stages.size() == static_cast<std::size_t>(tp) &&
+                     tp_logit_links_.size() == static_cast<std::size_t>(tp - 1),
+                 "qwen4::sharded_lm_head_logits: requires sharded TP head");
     SEPPIA_CHECK(final_h_rank0 != nullptr && dst_logits_rank0 != nullptr && rows >= 1 &&
                      rows <= k_max_decode_m,
                  "qwen4::sharded_lm_head_logits: invalid arguments");
@@ -834,40 +881,48 @@ void Qwen4Runtime::sharded_lm_head_logits(const __nv_bfloat16* final_h_rank0, in
                                      static_cast<std::size_t>(model_.hidden) *
                                      sizeof(__nv_bfloat16);
     const StageState& st0 = state_->stages[0];
-    const StageState& st1 = state_->stages[1];
-    const Stream s1 = st1.stream.get();
     float* const shard0_dst = (rows == 1) ? dst_logits_rank0 : st0.dev_logits_shard;
 
-    tp_worker_.run_pair(
-        [&] {
-            const cuda::ScopedDevice guard(st0.spec.device);
-            ar_.broadcast_from_rank0(0, final_h_rank0, nullptr, hidden_bytes, stream);
-            nn::Ctx c0 = nn::Ctx::over(st0.decode_scratch.data(),
-                                       st0.decode_scratch.capacity_bytes(), stream);
-            make_stage_lm_head(0).forward(c0, {final_h_rank0, rows, model_.hidden},
+    tp_pool_.run_all(tp, [&](int r) {
+        const auto ru = static_cast<std::size_t>(r);
+        const StageState& st = state_->stages[ru];
+        const Stream sr = (r == 0) ? stream : st.stream.get();
+        const cuda::ScopedDevice guard(st.spec.device);
+        nn::Ctx c = nn::Ctx::over(st.decode_scratch.data(), st.decode_scratch.capacity_bytes(), sr);
+        if (r == 0) {
+            ar_.broadcast_from_rank0(0, final_h_rank0, nullptr, hidden_bytes, sr);
+            make_stage_lm_head(0).forward(c, {final_h_rank0, rows, model_.hidden},
                                           {shard0_dst, rows, vocab_loc});
-        },
-        [&] {
-            const cuda::ScopedDevice guard(st1.spec.device);
-            ar_.broadcast_from_rank0(1, nullptr, sharded_unembed_.recv_hidden1, hidden_bytes, s1);
-            nn::Ctx c1 = nn::Ctx::over(st1.decode_scratch.data(),
-                                       st1.decode_scratch.capacity_bytes(), s1);
-            make_stage_lm_head(1).forward(
-                c1, {sharded_unembed_.recv_hidden1, rows, model_.hidden},
-                {st1.dev_logits_shard, rows, vocab_loc});
-        });
+        } else {
+            ar_.broadcast_from_rank0(r, nullptr, sharded_unembed_.recv_hidden[ru], hidden_bytes,
+                                     sr);
+            make_stage_lm_head(r).forward(c, {sharded_unembed_.recv_hidden[ru], rows, model_.hidden},
+                                          {st.dev_logits_shard, rows, vocab_loc});
+        }
+    });
 
-    const std::size_t shard_bytes =
-        static_cast<std::size_t>(rows) * static_cast<std::size_t>(vocab_loc) * sizeof(float);
+    const std::size_t shard_elems =
+        static_cast<std::size_t>(rows) * static_cast<std::size_t>(vocab_loc);
+    const std::size_t shard_bytes = shard_elems * sizeof(float);
     if (rows == 1) {
-        tp_logit_link_->copy(st1.dev_logits_shard, dst_logits_rank0 + vocab_loc, shard_bytes, s1,
-                             stream);
+        for (int r = 1; r < tp; ++r) {
+            const auto ru = static_cast<std::size_t>(r);
+            const StageState& st = state_->stages[ru];
+            tp_logit_links_[ru - 1u].copy(st.dev_logits_shard,
+                                          dst_logits_rank0 + ru * static_cast<std::size_t>(vocab_loc),
+                                          shard_bytes, st.stream.get(), stream);
+        }
     } else {
-        tp_logit_link_->copy(st1.dev_logits_shard, state_->dev_logits_peer, shard_bytes, s1,
-                             stream);
+        for (int r = 1; r < tp; ++r) {
+            const auto ru = static_cast<std::size_t>(r);
+            const StageState& st = state_->stages[ru];
+            tp_logit_links_[ru - 1u].copy(st.dev_logits_shard,
+                                          state_->dev_logits_peer + (ru - 1u) * shard_elems,
+                                          shard_bytes, st.stream.get(), stream);
+        }
         const cuda::ScopedDevice guard(st0.spec.device);
-        kernels_q4::interleave_logit_shards(shard0_dst, state_->dev_logits_peer, dst_logits_rank0,
-                                            rows, vocab_loc, stream);
+        kernels_q4::interleave_logit_shards(shard0_dst, state_->dev_logits_peer, tp,
+                                            dst_logits_rank0, rows, vocab_loc, stream);
     }
 }
 
@@ -1679,6 +1734,8 @@ void Qwen4Runtime::allocate_stage_state(StageState& st, int ctx_tokens) {
 
         const bool shard_head = is_sharded_head();
         const int v_loc = head_vocab_loc();
+        const std::size_t n_peers =
+            shard_head ? static_cast<std::size_t>(tp_size() - 1) : std::size_t{0};
         const std::size_t shard_logits_b =
             shard_head
                 ? static_cast<std::size_t>(m_max) * static_cast<std::size_t>(v_loc) * sizeof(float)
@@ -1686,7 +1743,7 @@ void Qwen4Runtime::allocate_stage_state(StageState& st, int ctx_tokens) {
         const std::size_t o_log_shard =
             shard_head ? b.add("logits_shard", shard_logits_b, k_align) : 0;
         const std::size_t o_log_peer =
-            (shard_head && st.head) ? b.add("logits_peer", shard_logits_b, k_align) : 0;
+            (shard_head && st.head) ? b.add("logits_peer", n_peers * shard_logits_b, k_align) : 0;
         const std::size_t o_hbest =
             shard_head
                 ? b.add("head_best", static_cast<std::size_t>(k_max_decode_m) *
@@ -1695,7 +1752,7 @@ void Qwen4Runtime::allocate_stage_state(StageState& st, int ctx_tokens) {
                 : 0;
         const std::size_t o_pbest =
             (shard_head && st.head)
-                ? b.add("peer_best", static_cast<std::size_t>(k_max_decode_m) *
+                ? b.add("peer_best", n_peers * static_cast<std::size_t>(k_max_decode_m) *
                                          sizeof(kernels_q4::ValId),
                         k_align)
                 : 0;
@@ -1703,7 +1760,7 @@ void Qwen4Runtime::allocate_stage_state(StageState& st, int ctx_tokens) {
             shard_head ? b.add("vstats", sizeof(kernels_q4::ShardedVerifyStats), k_align) : 0;
         const std::size_t o_pvstats =
             (shard_head && st.head)
-                ? b.add("pvstats", sizeof(kernels_q4::ShardedVerifyStats), k_align)
+                ? b.add("pvstats", n_peers * sizeof(kernels_q4::ShardedVerifyStats), k_align)
                 : 0;
         const std::size_t o_rinfo =
             shard_head ? b.add("rinfo", sizeof(kernels_q4::ShardedRejectInfo), k_align) : 0;
@@ -2191,8 +2248,11 @@ std::size_t Qwen4Runtime::full_rows_bytes(int tokens) const noexcept {
     const std::size_t qsa_pool = static_cast<std::size_t>(state_->num_full) *
                                  static_cast<std::size_t>(math::ceil_div(tokens, ratio)) *
                                  static_cast<std::size_t>(idx_hd);
-    return kv::total_bytes(state_->kv_fmt, tokens, model_) +
-           qsa_pool * static_cast<std::size_t>(is_tp() ? 2 : 1);
+    if (is_tp()) {
+        return state_->stages.size() *
+               (kv::total_bytes(state_->kv_fmt, tokens, local_model_) + qsa_pool);
+    }
+    return kv::total_bytes(state_->kv_fmt, tokens, model_) + qsa_pool;
 }
 
 void Qwen4Runtime::save_device_checkpoint() {

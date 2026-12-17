@@ -3117,7 +3117,7 @@ bool hc_post_combine(__nv_bfloat16* hc_state, const float* block_f32,
 }
 
 template <int Ranks>
-void launch_allreduce_hc_post_combine(const cuda::AllReduceRankView& ar_view, Bf16x8* hc_v,
+static void launch_allreduce_hc_post_combine(const cuda::AllReduceRankView& ar_view, Bf16x8* hc_v,
                                       const float4* bf32_v, const Bf16x8* b16_v,
                                       const Bf16x8* sh_v, const __nv_bfloat16* shared_gate_logit,
                                       const float* inject_w, const float4* nw_v, Bf16x8* hn_v,
@@ -4044,15 +4044,19 @@ argmax_shard_with_val_kernel(const float* __restrict__ logits_shard, int rows, i
 }
 
 __global__ void __launch_bounds__(32)
-reduce_sharded_argmax2_kernel(const ValId* __restrict__ best0, const ValId* __restrict__ best1,
-                              int rows, int32_t* __restrict__ out_argmax) {
+reduce_sharded_argmax_kernel(const ValId* __restrict__ best0,
+                             const ValId* __restrict__ peer_bests, int num_peers, int rows,
+                             int32_t* __restrict__ out_argmax) {
     const int r = static_cast<int>(threadIdx.x);
     if (r >= rows) return;
-    const ValId a = best0[r];
-    const ValId b = best1[r];
-    const int32_t pick =
-        seppia::kernels::common::topk_better(b.val, b.id, a.val, a.id) ? b.id : a.id;
-    out_argmax[r] = (pick == 0x7FFFFFFF) ? 0 : pick;
+    ValId cur = best0[r];
+    for (int p = 0; p < num_peers; ++p) {
+        const ValId cand = peer_bests[p * rows + r];
+        if (seppia::kernels::common::topk_better(cand.val, cand.id, cur.val, cur.id)) {
+            cur = cand;
+        }
+    }
+    out_argmax[r] = (cur.id == 0x7FFFFFFF) ? 0 : cur.id;
 }
 
 __global__ void __launch_bounds__(k_threads)
@@ -4238,7 +4242,7 @@ sharded_verify_stats_kernel(const float* __restrict__ logits_shard, int vocab_lo
 
 __global__ void __launch_bounds__(1)
 sharded_verify_decide_kernel(const ShardedVerifyStats* __restrict__ s0,
-                             const ShardedVerifyStats* __restrict__ s1,
+                             const ShardedVerifyStats* __restrict__ peer_stats, int num_peers,
                              const int32_t* __restrict__ drafts_dev,
                              const int32_t* __restrict__ count_dev, int n_cap, int vocab,
                              unsigned long long seed, unsigned long long u_counter,
@@ -4257,30 +4261,43 @@ sharded_verify_decide_kernel(const ShardedVerifyStats* __restrict__ s0,
             static_cast<float>(seppia::kernels::head::detail::random_bits(
                 seed, u_counter, 0xFFFFFFFFu, static_cast<uint32_t>(acc))) *
             (1.0f / 16777216.0f);
-        const bool has_d = (s0->has_draft[acc] != 0) || (s1->has_draft[acc] != 0);
-        const float dz = (s0->has_draft[acc] != 0) ? s0->draft_z[acc] : s1->draft_z[acc];
-        const float m0 = s0->row_max[acc];
-        const float m1 = s1->row_max[acc];
-        const float sum0 = s0->row_sum[acc];
-        const float sum1 = s1->row_sum[acc];
+        bool has_d = (s0->has_draft[acc] != 0);
+        float dz = has_d ? s0->draft_z[acc] : -INFINITY;
+        float big_m = s0->row_max[acc];
+        for (int p = 0; p < num_peers; ++p) {
+            const ShardedVerifyStats& sp = peer_stats[p];
+            if (sp.has_draft[acc] != 0) {
+                has_d = true;
+                dz = sp.draft_z[acc];
+            }
+            big_m = fmaxf(big_m, sp.row_max[acc]);
+        }
         float pd = 0.0f;
         if (has_d) {
-            const float big_m = fmaxf(m0, m1);
             if (isfinite(big_m)) {
                 double tot = 0.0;
-                if (sum0 > 0.0f) {
-                    tot += static_cast<double>(sum0) * exp(static_cast<double>(m0 - big_m));
+                if (s0->row_sum[acc] > 0.0f) {
+                    tot += static_cast<double>(s0->row_sum[acc]) *
+                           exp(static_cast<double>(s0->row_max[acc] - big_m));
                 }
-                if (sum1 > 0.0f) {
-                    tot += static_cast<double>(sum1) * exp(static_cast<double>(m1 - big_m));
+                for (int p = 0; p < num_peers; ++p) {
+                    const float ps = peer_stats[p].row_sum[acc];
+                    if (ps > 0.0f) {
+                        tot += static_cast<double>(ps) *
+                               exp(static_cast<double>(peer_stats[p].row_max[acc] - big_m));
+                    }
                 }
                 if (tot > 0.0 && isfinite(dz)) {
                     pd = static_cast<float>(exp(static_cast<double>(dz - big_m)) / tot);
                 }
             } else if (big_m > 0.0f) {
-                const double c0 = (m0 == big_m) ? static_cast<double>(sum0) : 0.0;
-                const double c1 = (m1 == big_m) ? static_cast<double>(sum1) : 0.0;
-                const double tot = c0 + c1;
+                double tot =
+                    (s0->row_max[acc] == big_m) ? static_cast<double>(s0->row_sum[acc]) : 0.0;
+                for (int p = 0; p < num_peers; ++p) {
+                    if (peer_stats[p].row_max[acc] == big_m) {
+                        tot += static_cast<double>(peer_stats[p].row_sum[acc]);
+                    }
+                }
                 if (tot > 0.0 && dz == big_m) pd = static_cast<float>(1.0 / tot);
             }
         }
@@ -4348,15 +4365,18 @@ sharded_gumbel_max_kernel(const float* __restrict__ logits_shard, int vocab_loc,
 
 __global__ void __launch_bounds__(1)
 sharded_verify_finalize_next_kernel(const ValId* __restrict__ best0,
-                                    const ValId* __restrict__ best1,
+                                    const ValId* __restrict__ peer_bests, int num_peers,
                                     const ShardedRejectInfo* __restrict__ reject_info_dev,
                                     int32_t* __restrict__ out_next_dev) {
-    const ValId a = best0[0];
-    const ValId b = best1[0];
-    const bool b_wins = seppia::kernels::common::topk_better(b.val, b.id, a.val, a.id);
-    const float fv = b_wins ? b.val : a.val;
-    int32_t pick = b_wins ? b.id : a.id;
-    if (pick == 0x7FFFFFFF || (isinf(fv) && fv < 0.0f)) {
+    ValId cur = best0[0];
+    for (int p = 0; p < num_peers; ++p) {
+        const ValId cand = peer_bests[p];
+        if (seppia::kernels::common::topk_better(cand.val, cand.id, cur.val, cur.id)) {
+            cur = cand;
+        }
+    }
+    int32_t pick = cur.id;
+    if (pick == 0x7FFFFFFF || (isinf(cur.val) && cur.val < 0.0f)) {
         pick = (reject_info_dev != nullptr && reject_info_dev->reject_tok >= 0)
                    ? reject_info_dev->reject_tok
                    : 0;
@@ -4366,16 +4386,21 @@ sharded_verify_finalize_next_kernel(const ValId* __restrict__ best0,
 
 __global__ void __launch_bounds__(k_threads)
 interleave_logit_shards_vec4_kernel(const float4* __restrict__ shard0,
-                                    const float4* __restrict__ shard1, float4* __restrict__ dst,
-                                    int rows, int vocab_loc4) {
+                                    const float4* __restrict__ peer_shards, int num_ranks,
+                                    float4* __restrict__ dst, int rows, int vocab_loc4) {
     const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * k_threads + threadIdx.x;
-    const std::size_t total = static_cast<std::size_t>(rows) * static_cast<std::size_t>(vocab_loc4);
-    if (idx >= total) return;
+    const std::size_t shard_elems =
+        static_cast<std::size_t>(rows) * static_cast<std::size_t>(vocab_loc4);
+    if (idx >= shard_elems) return;
     const std::size_t r = idx / static_cast<std::size_t>(vocab_loc4);
     const std::size_t c = idx - r * static_cast<std::size_t>(vocab_loc4);
-    const std::size_t dst_row = r * (static_cast<std::size_t>(vocab_loc4) * 2u);
+    const std::size_t dst_row =
+        r * (static_cast<std::size_t>(vocab_loc4) * static_cast<std::size_t>(num_ranks));
     dst[dst_row + c] = shard0[idx];
-    dst[dst_row + static_cast<std::size_t>(vocab_loc4) + c] = shard1[idx];
+    for (int p = 1; p < num_ranks; ++p) {
+        dst[dst_row + static_cast<std::size_t>(p) * static_cast<std::size_t>(vocab_loc4) + c] =
+            peer_shards[static_cast<std::size_t>(p - 1) * shard_elems + idx];
+    }
 }
 
 __global__ void __launch_bounds__(k_threads)
@@ -4395,21 +4420,23 @@ fill_empty_val_id_kernel(ValId* __restrict__ out, int count) {
 }
 
 __global__ void __launch_bounds__(k_threads)
-pack_topk2_chunks_kernel(const float* __restrict__ vals0, const int32_t* __restrict__ ids0,
-                         const ValId* __restrict__ peer1, float* __restrict__ out_vals,
-                         int32_t* __restrict__ out_ids, int rows, int top_k) {
+pack_topk_chunks_kernel(const float* __restrict__ vals0, const int32_t* __restrict__ ids0,
+                        const ValId* __restrict__ peer_chunks, int num_ranks,
+                        float* __restrict__ out_vals, int32_t* __restrict__ out_ids, int rows,
+                        int top_k) {
     const int idx = static_cast<int>(blockIdx.x) * k_threads + static_cast<int>(threadIdx.x);
     const int total = rows * top_k;
     if (idx >= total) return;
     const int r = idx / top_k;
     const int k = idx - r * top_k;
-    const int o0 = (r * 2) * top_k + k;
-    const int o1 = (r * 2 + 1) * top_k + k;
-    out_vals[o0] = vals0[idx];
-    out_ids[o0] = ids0[idx];
-    const ValId p = peer1[idx];
-    out_vals[o1] = p.val;
-    out_ids[o1] = p.id;
+    const int row_base = r * num_ranks * top_k;
+    out_vals[row_base + k] = vals0[idx];
+    out_ids[row_base + k] = ids0[idx];
+    for (int p = 1; p < num_ranks; ++p) {
+        const ValId pv = peer_chunks[(p - 1) * total + idx];
+        out_vals[row_base + p * top_k + k] = pv.val;
+        out_ids[row_base + p * top_k + k] = pv.id;
+    }
 }
 
 }  // namespace
@@ -4443,12 +4470,14 @@ void argmax_shard_with_val(const float* logits_shard, int rows, int vocab_loc, i
     CUDA_CHECK(cudaGetLastError());
 }
 
-void reduce_sharded_argmax2(const ValId* best0, const ValId* best1, int rows, int32_t* out_argmax,
-                            cudaStream_t stream) {
+void reduce_sharded_argmax(const ValId* best0, const ValId* peer_bests, int num_ranks, int rows,
+                           int32_t* out_argmax, cudaStream_t stream) {
     if (rows <= 0) return;
-    SEPPIA_CHECK(best0 != nullptr && best1 != nullptr && out_argmax != nullptr && rows <= 32,
-                 "qwen4::reduce_sharded_argmax2: invalid arguments");
-    reduce_sharded_argmax2_kernel<<<1, 32, 0, stream>>>(best0, best1, rows, out_argmax);
+    SEPPIA_CHECK(best0 != nullptr && peer_bests != nullptr && out_argmax != nullptr &&
+                     num_ranks >= 2 && num_ranks <= cuda::k_max_tp_ranks && rows <= 32,
+                 "qwen4::reduce_sharded_argmax: invalid arguments");
+    reduce_sharded_argmax_kernel<<<1, 32, 0, stream>>>(best0, peer_bests, num_ranks - 1, rows,
+                                                       out_argmax);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -4501,17 +4530,19 @@ void sharded_verify_stats(const float* logits_shard, int rows, int vocab_loc, in
     CUDA_CHECK(cudaGetLastError());
 }
 
-void sharded_verify_decide(const ShardedVerifyStats* stats0, const ShardedVerifyStats* stats1,
-                           const int32_t* drafts_dev, const int32_t* count_dev, int n_cap,
-                           int vocab, uint64_t seed, uint64_t u_counter,
+void sharded_verify_decide(const ShardedVerifyStats* stats0, const ShardedVerifyStats* peer_stats,
+                           int num_ranks, const int32_t* drafts_dev, const int32_t* count_dev,
+                           int n_cap, int vocab, uint64_t seed, uint64_t u_counter,
                            ShardedRejectInfo* out_info, int32_t* out_accepted_dev,
                            cudaStream_t stream) {
-    SEPPIA_CHECK(stats0 != nullptr && stats1 != nullptr && out_info != nullptr &&
+    SEPPIA_CHECK(stats0 != nullptr && peer_stats != nullptr && out_info != nullptr &&
+                     num_ranks >= 2 && num_ranks <= cuda::k_max_tp_ranks &&
                      (n_cap <= 0 || drafts_dev != nullptr),
                  "qwen4::sharded_verify_decide: invalid arguments");
     sharded_verify_decide_kernel<<<1, 1, 0, stream>>>(
-        stats0, stats1, drafts_dev, count_dev, n_cap, vocab, static_cast<unsigned long long>(seed),
-        static_cast<unsigned long long>(u_counter), out_info, out_accepted_dev);
+        stats0, peer_stats, num_ranks - 1, drafts_dev, count_dev, n_cap, vocab,
+        static_cast<unsigned long long>(seed), static_cast<unsigned long long>(u_counter), out_info,
+        out_accepted_dev);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -4527,29 +4558,31 @@ void sharded_gumbel_max(const float* logits_shard, int vocab_loc, int32_t row_of
     CUDA_CHECK(cudaGetLastError());
 }
 
-void sharded_verify_finalize_next(const ValId* best0, const ValId* best1,
+void sharded_verify_finalize_next(const ValId* best0, const ValId* peer_bests, int num_ranks,
                                   const ShardedRejectInfo* reject_info_dev, int32_t* out_next_dev,
                                   cudaStream_t stream) {
-    SEPPIA_CHECK(best0 != nullptr && best1 != nullptr && out_next_dev != nullptr,
-                 "qwen4::sharded_verify_finalize_next: null pointer");
-    sharded_verify_finalize_next_kernel<<<1, 1, 0, stream>>>(best0, best1, reject_info_dev,
-                                                             out_next_dev);
+    SEPPIA_CHECK(best0 != nullptr && peer_bests != nullptr && out_next_dev != nullptr &&
+                     num_ranks >= 2 && num_ranks <= cuda::k_max_tp_ranks,
+                 "qwen4::sharded_verify_finalize_next: invalid arguments");
+    sharded_verify_finalize_next_kernel<<<1, 1, 0, stream>>>(best0, peer_bests, num_ranks - 1,
+                                                             reject_info_dev, out_next_dev);
     CUDA_CHECK(cudaGetLastError());
 }
 
-void interleave_logit_shards(const float* shard0, const float* shard1, float* dst, int rows,
-                             int vocab_loc, cudaStream_t stream) {
+void interleave_logit_shards(const float* shard0, const float* peer_shards, int num_ranks,
+                             float* dst, int rows, int vocab_loc, cudaStream_t stream) {
     if (rows <= 0 || vocab_loc <= 0) return;
-    SEPPIA_CHECK(shard0 != nullptr && shard1 != nullptr && dst != nullptr && (vocab_loc & 3) == 0 &&
-                     is_aligned_16(shard0) && is_aligned_16(shard1) && is_aligned_16(dst),
+    SEPPIA_CHECK(shard0 != nullptr && peer_shards != nullptr && dst != nullptr && num_ranks >= 2 &&
+                     num_ranks <= cuda::k_max_tp_ranks && (vocab_loc & 3) == 0 &&
+                     is_aligned_16(shard0) && is_aligned_16(peer_shards) && is_aligned_16(dst),
                  "qwen4::interleave_logit_shards: requires 16B-aligned shards and vocab_loc % 4 == 0");
     const int vocab_loc4 = vocab_loc >> 2;
     const std::size_t total =
         static_cast<std::size_t>(rows) * static_cast<std::size_t>(vocab_loc4);
     const unsigned grid = static_cast<unsigned>(math::ceil_div(total, std::size_t{k_threads}));
     interleave_logit_shards_vec4_kernel<<<grid, k_threads, 0, stream>>>(
-        reinterpret_cast<const float4*>(shard0), reinterpret_cast<const float4*>(shard1),
-        reinterpret_cast<float4*>(dst), rows, vocab_loc4);
+        reinterpret_cast<const float4*>(shard0), reinterpret_cast<const float4*>(peer_shards),
+        num_ranks, reinterpret_cast<float4*>(dst), rows, vocab_loc4);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -4571,16 +4604,18 @@ void fill_empty_val_id(ValId* out, int count, cudaStream_t stream) {
     CUDA_CHECK(cudaGetLastError());
 }
 
-void pack_topk2_chunks(const float* vals0, const int32_t* ids0, const ValId* peer1, float* out_vals,
-                       int32_t* out_ids, int rows, int top_k, cudaStream_t stream) {
+void pack_topk_chunks(const float* vals0, const int32_t* ids0, const ValId* peer_chunks,
+                      int num_ranks, float* out_vals, int32_t* out_ids, int rows, int top_k,
+                      cudaStream_t stream) {
     if (rows <= 0 || top_k <= 0) return;
-    SEPPIA_CHECK(vals0 != nullptr && ids0 != nullptr && peer1 != nullptr && out_vals != nullptr &&
-                     out_ids != nullptr,
-                 "qwen4::pack_topk2_chunks: null pointer");
+    SEPPIA_CHECK(vals0 != nullptr && ids0 != nullptr && peer_chunks != nullptr &&
+                     out_vals != nullptr && out_ids != nullptr && num_ranks >= 2 &&
+                     num_ranks <= cuda::k_max_tp_ranks,
+                 "qwen4::pack_topk_chunks: invalid arguments");
     const int total = rows * top_k;
     const unsigned grid = static_cast<unsigned>(math::ceil_div(total, k_threads));
-    pack_topk2_chunks_kernel<<<grid, k_threads, 0, stream>>>(vals0, ids0, peer1, out_vals, out_ids,
-                                                             rows, top_k);
+    pack_topk_chunks_kernel<<<grid, k_threads, 0, stream>>>(vals0, ids0, peer_chunks, num_ranks,
+                                                            out_vals, out_ids, rows, top_k);
     CUDA_CHECK(cudaGetLastError());
 }
 

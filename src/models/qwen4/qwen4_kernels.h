@@ -278,8 +278,8 @@ void argmax_shard_with_val(const float* logits_shard, int rows, int vocab_loc, i
                            const uint32_t* pen_state, const int32_t* draft_tokens,
                            const float* pen_cfg_dev, ValId* out_best, cudaStream_t stream);
 
-void reduce_sharded_argmax2(const ValId* best0, const ValId* best1, int rows, int32_t* out_argmax,
-                            cudaStream_t stream);
+void reduce_sharded_argmax(const ValId* best0, const ValId* peer_bests, int num_ranks, int rows,
+                           int32_t* out_argmax, cudaStream_t stream);
 
 void sharded_mark_prompt_tokens(uint32_t* pen_state, int vocab_loc, int32_t row_offset,
                                 const int32_t* tokens_dev, int count, cudaStream_t stream);
@@ -295,9 +295,9 @@ void sharded_verify_stats(const float* logits_shard, int rows, int vocab_loc, in
                           const int32_t* drafts_dev, int n_drafts, float inv_t,
                           ShardedVerifyStats* out_stats, cudaStream_t stream);
 
-void sharded_verify_decide(const ShardedVerifyStats* stats0, const ShardedVerifyStats* stats1,
-                           const int32_t* drafts_dev, const int32_t* count_dev, int n_cap,
-                           int vocab, uint64_t seed, uint64_t u_counter,
+void sharded_verify_decide(const ShardedVerifyStats* stats0, const ShardedVerifyStats* peer_stats,
+                           int num_ranks, const int32_t* drafts_dev, const int32_t* count_dev,
+                           int n_cap, int vocab, uint64_t seed, uint64_t u_counter,
                            ShardedRejectInfo* out_info, int32_t* out_accepted_dev,
                            cudaStream_t stream);
 
@@ -305,19 +305,20 @@ void sharded_gumbel_max(const float* logits_shard, int vocab_loc, int32_t row_of
                         const ShardedRejectInfo* reject_info_dev, int fixed_row, float inv_t,
                         uint64_t seed, uint64_t counter, ValId* out_best, cudaStream_t stream);
 
-void sharded_verify_finalize_next(const ValId* best0, const ValId* best1,
+void sharded_verify_finalize_next(const ValId* best0, const ValId* peer_bests, int num_ranks,
                                   const ShardedRejectInfo* reject_info_dev, int32_t* out_next_dev,
                                   cudaStream_t stream);
 
-void interleave_logit_shards(const float* shard0, const float* shard1, float* dst, int rows,
-                             int vocab_loc, cudaStream_t stream);
+void interleave_logit_shards(const float* shard0, const float* peer_shards, int num_ranks,
+                             float* dst, int rows, int vocab_loc, cudaStream_t stream);
 
 void pack_val_id(const float* vals, const int32_t* ids, ValId* out, int count, cudaStream_t stream,
                  int32_t id_offset = 0);
 
 void fill_empty_val_id(ValId* out, int count, cudaStream_t stream);
 
-void pack_topk2_chunks(const float* vals0, const int32_t* ids0, const ValId* peer1, float* out_vals,
-                       int32_t* out_ids, int rows, int top_k, cudaStream_t stream);
+void pack_topk_chunks(const float* vals0, const int32_t* ids0, const ValId* peer_chunks,
+                      int num_ranks, float* out_vals, int32_t* out_ids, int rows, int top_k,
+                      cudaStream_t stream);
 
 }
