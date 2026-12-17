@@ -127,7 +127,7 @@ MtpDrafter::MtpDrafter(Qwen4Runtime& rt, const draft::Settings& settings, int ma
       kv_fmt_(rt.cfg_.facts.has_fp8 ? kv::Format::fp8 : kv::Format::bf16),
       max_steps_(resolve_mtp_steps(settings)),
       vocab_override_(resolve_mtp_vocab_override(rt.model_.vocab_size)),
-      graphs_enabled_(rt.graphs_enabled_) {
+      graphs_enabled_(rt.graphs_enabled_ && !rt.is_sharded_head()) {
     weights_ = load_mtp_weights(rt_.cfg_, rt_.model_, rt_.stream());
     uint64_t fp = math::fnv1a64("seppia.qwen4.mtp.v1");
     fp = math::hash_combine(fp, weights_->hash);
@@ -474,6 +474,14 @@ void MtpDrafter::emit_greedy_head(nn::Ctx& c, int step_idx,
     int32_t* const out_tok = dev_draft_tokens_ + step_idx;
 
     auto hsc = c.scope();
+    if (rt_.is_sharded_head()) {
+        auto out_val = c.alloc<float>(1, 1);
+        if (!c.is_measuring()) {
+            rt_.sharded_unembed_topk(final_h.data, 1, valid_v, 1, 1.0f, 0.0f, out_tok,
+                                     out_val.data, c.stream, false);
+        }
+        return;
+    }
     if (kernels::dense::supports_gemv_topk(hw, 1, 1)) {
         const int n_blocks = kernels::dense::gemv_topk_blocks(valid_v);
         auto stage_vals = c.alloc<float>(1, n_blocks);
@@ -687,7 +695,13 @@ void MtpDrafter::emit_draft_step(nn::Ctx& c, int step_idx, const int32_t* tok_de
             ? (dev_draft_logits_ +
                static_cast<std::size_t>(step_idx) * static_cast<std::size_t>(vocab))
             : nullptr;
-    rt_.make_lm_head().forward(c, final_h, {step_logits, 1, vocab});
+    if (rt_.is_sharded_head()) {
+        if (!c.is_measuring()) {
+            rt_.sharded_lm_head_logits(final_h.data, 1, step_logits, c.stream);
+        }
+    } else {
+        rt_.make_lm_head().forward(c, final_h, {step_logits, 1, vocab});
+    }
 
     if (!c.is_measuring()) {
         const kernels::head::Workspace hws{rt_.state_->head_scratch,

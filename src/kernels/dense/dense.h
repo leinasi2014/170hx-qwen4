@@ -94,11 +94,21 @@ constexpr int gemv_topk_blocks(int valid_rows) noexcept {
     return tiles < k_gemv_topk_max_blocks ? tiles : k_gemv_topk_max_blocks;
 }
 
+struct GemvTopkPenalty {
+    const uint32_t* state = nullptr;
+    const int32_t* draft_tokens = nullptr;
+    const float* params_dev = nullptr;
+    float repetition = 1.0f;
+    float frequency = 0.0f;
+    float presence = 0.0f;
+};
+
 bool supports_gemv_topk(const weights::Dense& w, int m, int top_k) noexcept;
 
 void gemv_topk(const void* x_bf16, int m, int k, const weights::Dense& w, int valid_rows, int top_k,
                float* stage_vals, int32_t* stage_ids, const gpu::Facts& facts,
-               const gpu::Paths& paths, Stream stream);
+               const gpu::Paths& paths, Stream stream, int32_t row_offset = 0,
+               const GemvTopkPenalty* penalty = nullptr);
 
 void dequant_rows(const weights::Dense& w, void* out_bf16, Stream stream);
 

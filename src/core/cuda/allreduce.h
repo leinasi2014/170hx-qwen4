@@ -23,6 +23,7 @@ enum class AllReduceFault : uint32_t {
 };
 
 inline constexpr uint64_t k_allreduce_timeout_ns = 4'000'000'000ull;
+inline constexpr std::size_t k_allreduce_small_max_bytes = 65536;
 
 struct AllReduceOptions {
     int max_rows = 0;
@@ -50,6 +51,12 @@ struct AllReduce2RankView {
     void* data_peer = nullptr;
     uint32_t* abort_me = nullptr;
     uint32_t* abort_peer = nullptr;
+    uint64_t* small_flags_me = nullptr;
+    uint64_t* small_flags_peer = nullptr;
+    void* small_data_me = nullptr;
+    void* small_data_peer = nullptr;
+    uint32_t* small_ack_me = nullptr;
+    uint32_t* small_ack_peer = nullptr;
     void* local = nullptr;
     void* host = nullptr;
     uint64_t timeout_ns = 0;
@@ -77,6 +84,10 @@ class AllReduce2 {
 
     void enqueue(int rank, const uint16_t* in_bf16, uint16_t* out_bf16, int rows,
                  Stream stream) const;
+    void broadcast_from_rank0(int rank, const void* src_rank0, void* dst_rank1, std::size_t bytes,
+                              Stream stream) const;
+    void gather_to_rank0(int rank, const void* src_rank1, void* dst_rank0, std::size_t bytes,
+                         Stream stream) const;
 
     AllReduceReport poll() const noexcept;
     void check() const;

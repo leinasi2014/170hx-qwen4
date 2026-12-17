@@ -136,8 +136,15 @@ struct StageSpec {
 struct StageWeights {
     cuda::Heap heap;
     weights::Dense embed{};
+    HcWeights hc_head{};
+    weights::Dense lm_head{};
     std::vector<LayerWeights> layers;
 };
+
+inline bool can_shard_head(const ModelConfig& model, int tp_size) noexcept {
+    if (tp_size != 2 || model.vocab_size <= 0 || (model.vocab_size % tp_size) != 0) return false;
+    return ((model.vocab_size / tp_size) % 4) == 0;
+}
 
 struct Weights {
     std::vector<StageWeights> stages;
@@ -191,14 +198,54 @@ struct alignas(64) BatchCommitStageSlot {
 };
 static_assert(std::is_trivially_copyable_v<BatchCommitStageSlot>);
 
+enum class HeadMode : uint8_t {
+    full_logits = 0,
+    sharded_logits = 1,
+    sharded_argmax = 2,
+};
+
 struct GraphKey {
     int m = 1;
     int part = 0;
     int qsa_block_bucket = 0;
     uint8_t b_bucket = 1;
+    HeadMode head_mode = HeadMode::full_logits;
     bool snapshots = false;
     bool sparse_qsa = false;
+    bool with_penalty = false;
     bool operator==(const GraphKey&) const noexcept = default;
+};
+
+struct ShardedUnembedKey {
+    const void* pred_hidden = nullptr;
+    int32_t* cand_ids = nullptr;
+    float* unary_logits = nullptr;
+    Stream stream0 = nullptr;
+    int rows = 0;
+    int valid_vocab = 0;
+    int top_k = 0;
+    uint32_t mult_bits = 0;
+    uint32_t cap_bits = 0;
+    bool operator==(const ShardedUnembedKey&) const noexcept = default;
+};
+
+struct ShardedUnembedState {
+    std::array<cuda::DeviceBuffer, 2> buf;
+    __nv_bfloat16* recv_hidden1 = nullptr;
+    std::array<float*, 2> stage_vals{};
+    std::array<int32_t*, 2> stage_ids{};
+    std::array<float*, 2> local_vals{};
+    std::array<int32_t*, 2> local_ids{};
+    kernels_q4::ValId* send_buf1 = nullptr;
+    kernels_q4::ValId* peer_buf0 = nullptr;
+    float* merge_vals0 = nullptr;
+    int32_t* merge_ids0 = nullptr;
+    std::array<float*, 2> fallback_logits{};
+    int max_rows = 0;
+    int max_top_k = 0;
+    int max_blocks = 0;
+    int vocab_loc = 0;
+    std::array<std::unique_ptr<model::GraphCache<ShardedUnembedKey, std::monostate, 16>>, 2> graphs;
 };
 
 inline constexpr std::size_t gdn_ver_ba_a_offset(int v_heads,
@@ -355,6 +402,16 @@ struct StageState {
     void* qsa_union_scratch = nullptr;
     std::size_t qsa_union_scratch_bytes = 0;
 
+    float* dev_logits_shard = nullptr;
+    kernels_q4::ValId* dev_head_best = nullptr;
+    kernels_q4::ValId* dev_peer_best = nullptr;
+    kernels_q4::ShardedVerifyStats* dev_verify_stats = nullptr;
+    kernels_q4::ShardedVerifyStats* dev_peer_verify_stats = nullptr;
+    kernels_q4::ShardedRejectInfo* dev_reject_info = nullptr;
+    uint32_t* dev_penalty_state = nullptr;
+    int32_t* dev_penalty_tokens = nullptr;
+    float* dev_pen_cfg = nullptr;
+
     cuda::Arena decode_scratch;
     cuda::Arena prefill_scratch;
 
@@ -485,6 +542,7 @@ struct State {
 
     __nv_bfloat16* dev_hc_mid = nullptr;
     float* dev_logits = nullptr;
+    float* dev_logits_peer = nullptr;
     float* prefill_dev_logits = nullptr;
     int32_t* dev_argmax = nullptr;
     kernels::head::AcceptResult* dev_accept = nullptr;
@@ -545,6 +603,7 @@ struct State {
     int32_t* host_draft_count_pinned = nullptr;
     int32_t* host_draft_tokens_pinned = nullptr;
     int32_t* host_penalty_tokens_pinned = nullptr;
+    float* host_pen_cfg_pinned = nullptr;
     CheckpointMeta* host_ckpt_meta_pinned = nullptr;
     cuda::Event ckpt_meta_h2d_done;
     bool ckpt_meta_h2d_pending = false;
@@ -724,6 +783,7 @@ class Qwen4Runtime final : public ModelRuntime {
 
     nn::Linear make_linear(const weights::Dense& w) const noexcept;
     nn::LmHead make_lm_head() const noexcept;
+    nn::LmHead make_stage_lm_head(int stage_idx) const noexcept;
     struct QuantAct {
         const void* data = nullptr;
         const float* scales = nullptr;
@@ -752,6 +812,32 @@ class Qwen4Runtime final : public ModelRuntime {
         nn::Ctx& c, const weights::Dense& w, nn::Tensor<const __nv_bfloat16> x, bool q8_ready,
         const QuantAct* prefill_act = nullptr) const;
     bool is_tp() const noexcept { return cfg_.parallel == ParallelMode::tp; }
+    bool is_sharded_head() const noexcept {
+        return can_shard_head(model_, is_tp() ? 2 : 1);
+    }
+    int head_vocab_loc() const noexcept {
+        return is_sharded_head() ? (model_.vocab_size / 2) : model_.vocab_size;
+    }
+    void init_sharded_unembed();
+    void gather_sharded_logits(int m, float* dst_logits_rank0);
+    void sharded_lm_head_logits(const __nv_bfloat16* final_h_rank0, int rows,
+                                float* dst_logits_rank0, Stream stream) const;
+    static void sharded_unembed_thunk(const void* ctx, const void* pred_hidden_bf16_dev, int rows,
+                                      int valid_vocab, int top_k, float output_multiplier,
+                                      float pre_cap, int32_t* cand_ids_out,
+                                      float* unary_logits_out, Stream stream, bool use_graph);
+    void sharded_unembed_topk(const void* pred_hidden_bf16_dev, int rows, int valid_vocab,
+                              int top_k, float output_multiplier, float pre_cap,
+                              int32_t* cand_ids_out, float* unary_logits_out, Stream stream,
+                              bool use_graph) const;
+    void init_penalties_all(const kernels::head::PenaltyParams& pen,
+                            std::span<const int32_t> prompt_ids);
+    void record_generated_all(std::span<const int32_t> toks);
+    void run_sharded_verify_temp(int m, const draft::Proposal& clipped,
+                                 const kernels::head::PenaltyParams& pen, float temperature,
+                                 kernels::head::SamplerRng& rng);
+    void run_sharded_sample_step1(const kernels::head::PenaltyParams& pen, float temperature,
+                                  kernels::head::SamplerRng& rng);
     void check_allreduce() const;
     void clear_graphs() noexcept;
     void require_valid_slot(int slot, const char* fn) const;
@@ -817,13 +903,17 @@ class Qwen4Runtime final : public ModelRuntime {
 
     void emit_decode_segment(nn::Ctx& c, const StageState& st, const DecodeSegment& seg, int m,
                              bool record_snapshots, bool sparse_qsa, int qsa_block_bucket = 0,
-                             int b_bucket = 1) const;
+                             int b_bucket = 1, HeadMode head_mode = HeadMode::full_logits,
+                             bool with_penalty = false) const;
     void run_decode_segment(StageState& st, int seg_index, const DecodeSegment& seg, int m,
                             bool use_graph, bool record_snapshots, bool sparse_qsa,
                             int qsa_block_bucket, bool& graph_ok, const char*& graph_err,
-                            int b_bucket = 1);
+                            int b_bucket = 1, HeadMode head_mode = HeadMode::full_logits,
+                            bool with_penalty = false);
     void transfer_hc(int from_stage, int rows);
-    const float* run_decode_impl(int m, bool allow_graph, bool record_snapshots);
+    const float* run_decode_impl(int m, bool allow_graph, bool record_snapshots,
+                                 HeadMode head_mode = HeadMode::full_logits,
+                                 bool with_penalty = false);
     const float* run_decode_batch_impl(int b_bucket, int m_stride,
                                        const BatchInputStageSlot& batch_slot, bool allow_graph,
                                        bool record_snapshots, int max_end_pos, bool& out_graph_ok,
@@ -848,8 +938,10 @@ class Qwen4Runtime final : public ModelRuntime {
     int ple_split_segment_ = -1;
     std::vector<cuda::PeerLink> links_;
     std::optional<cuda::PeerLink> vision_link_;
+    mutable std::optional<cuda::PeerLink> tp_logit_link_;
     cuda::AllReduce2 ar_;
-    TpWorker tp_worker_;
+    mutable ShardedUnembedState sharded_unembed_;
+    mutable TpWorker tp_worker_;
     bool graphs_enabled_ = true;
     int num_slots_ = 1;
 };

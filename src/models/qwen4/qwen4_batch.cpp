@@ -1058,26 +1058,62 @@ PrefillSliceStatus Qwen4Runtime::advance_slot_prefill(int slot, int max_slice_to
             }
 
             {
-                const cuda::ScopedDevice guard(st0.spec.device);
                 const int last_slot = tap_slot_[static_cast<std::size_t>(model_.num_layers - 1)];
                 if (ps.record_taps && last_slot >= 0) {
+                    const cuda::ScopedDevice guard(st0.spec.device);
                     bool dummy_q8 = false;
-                    (void)run_hc_mix(c0, weights_->hc_head, hc_state0, {}, nullptr, false, false,
-                                     taps0.data, num_taps_, last_slot, dummy_q8, &st0);
+                    (void)run_hc_mix(c0, weights_->stages[0].hc_head, hc_state0, {}, nullptr, false,
+                                     false, taps0.data, num_taps_, last_slot, dummy_q8, &st0);
                 }
                 if (done + n == total) {
-                    auto last_hc = c0.alloc<__nv_bfloat16>(1, hc_dim);
-                    kernels_q4::select_row_bf16(hc_state0.data, n - 1, hc_dim, last_hc.data,
-                                                c0.stream);
-                    bool dummy_q8 = false;
-                    auto final_h = run_hc_mix(c0, weights_->hc_head, last_hc, {}, nullptr, false,
-                                              false, nullptr, 0, -1, dummy_q8, &st0);
                     float* const dst_logits =
                         sl.first_logits_dev != nullptr ? sl.first_logits_dev : state_->dev_logits;
-                    make_lm_head().forward(c0, final_h, {dst_logits, 1, model_.vocab_size});
+                    if (is_sharded_head()) {
+                        const int vocab_loc = head_vocab_loc();
+                        tp_worker_.run_pair(
+                            [&] {
+                                const cuda::ScopedDevice guard(st0.spec.device);
+                                auto last_hc = c0.alloc<__nv_bfloat16>(1, hc_dim);
+                                kernels_q4::select_row_bf16(hc_state0.data, n - 1, hc_dim,
+                                                            last_hc.data, c0.stream);
+                                bool dummy_q8 = false;
+                                auto final_h =
+                                    run_hc_mix(c0, weights_->stages[0].hc_head, last_hc, {},
+                                               nullptr, false, false, nullptr, 0, -1, dummy_q8,
+                                               &st0);
+                                make_stage_lm_head(0).forward(c0, final_h,
+                                                              {dst_logits, 1, vocab_loc});
+                            },
+                            [&] {
+                                const cuda::ScopedDevice guard(st1.spec.device);
+                                auto last_hc = c1.alloc<__nv_bfloat16>(1, hc_dim);
+                                kernels_q4::select_row_bf16(hc_state1.data, n - 1, hc_dim,
+                                                            last_hc.data, c1.stream);
+                                bool dummy_q8 = false;
+                                auto final_h =
+                                    run_hc_mix(c1, weights_->stages[1].hc_head, last_hc, {},
+                                               nullptr, false, false, nullptr, 0, -1, dummy_q8,
+                                               &st1);
+                                make_stage_lm_head(1).forward(
+                                    c1, final_h, {st1.dev_logits_shard, 1, vocab_loc});
+                            });
+                        tp_logit_link_->copy(st1.dev_logits_shard, dst_logits + vocab_loc,
+                                             static_cast<std::size_t>(vocab_loc) * sizeof(float),
+                                             st1.stream.get(), st0.stream.get());
+                    } else {
+                        const cuda::ScopedDevice guard(st0.spec.device);
+                        auto last_hc = c0.alloc<__nv_bfloat16>(1, hc_dim);
+                        kernels_q4::select_row_bf16(hc_state0.data, n - 1, hc_dim, last_hc.data,
+                                                    c0.stream);
+                        bool dummy_q8 = false;
+                        auto final_h = run_hc_mix(c0, weights_->hc_head, last_hc, {}, nullptr,
+                                                  false, false, nullptr, 0, -1, dummy_q8, &st0);
+                        make_lm_head().forward(c0, final_h, {dst_logits, 1, model_.vocab_size});
+                    }
                     sl.has_first_logits = true;
                 }
                 if (ps.drafter != nullptr) {
+                    const cuda::ScopedDevice guard(st0.spec.device);
                     const uint16_t* tap_ptr =
                         ps.record_taps
                             ? taps0.data

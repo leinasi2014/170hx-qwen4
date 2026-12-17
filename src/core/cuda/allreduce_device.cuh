@@ -16,10 +16,18 @@ inline constexpr uint32_t k_allreduce_flag_stride_u64 = 16;
 inline constexpr std::size_t k_allreduce_flags_bytes =
     std::size_t{2} * k_allreduce_max_blocks * k_allreduce_flag_stride_u64 * sizeof(uint64_t);
 inline constexpr std::size_t k_allreduce_abort_offset_bytes = k_allreduce_flags_bytes;
-inline constexpr std::size_t k_allreduce_data_offset_bytes = 16384;
+inline constexpr std::size_t k_allreduce_small_flags_offset_bytes =
+    k_allreduce_abort_offset_bytes + 128;
+inline constexpr std::size_t k_allreduce_small_ack_offset_bytes =
+    k_allreduce_small_flags_offset_bytes + 2 * k_allreduce_flag_stride_u64 * sizeof(uint64_t);
+inline constexpr std::size_t k_allreduce_small_data_offset_bytes = 16384;
+inline constexpr std::size_t k_allreduce_data_offset_bytes =
+    k_allreduce_small_data_offset_bytes + 2 * k_allreduce_small_max_bytes;
 
 struct alignas(128) AllReduce2Local {
     uint32_t ctr[k_allreduce_max_blocks][32];
+    uint32_t small_send_ctr[32];
+    uint32_t small_recv_ctr[32];
     uint32_t status;
     uint32_t pad[31];
 };
@@ -34,8 +42,9 @@ struct alignas(128) AllReduce2HostFault {
 };
 
 static_assert(sizeof(AllReduce2HostFault) == 128);
-static_assert(sizeof(AllReduce2Local) == sizeof(uint32_t) * k_allreduce_max_blocks * 32 + 128);
-static_assert(k_allreduce_data_offset_bytes > k_allreduce_abort_offset_bytes + 128);
+static_assert(sizeof(AllReduce2Local) ==
+              sizeof(uint32_t) * (k_allreduce_max_blocks + 2) * 32 + 128);
+static_assert(k_allreduce_small_data_offset_bytes > k_allreduce_small_ack_offset_bytes + 128);
 
 __host__ __device__ constexpr uint32_t allreduce_code_of(AllReduceFault f) noexcept {
     return static_cast<uint32_t>(f);
@@ -55,6 +64,13 @@ __device__ __forceinline__ uint64_t ar_ld_acquire_u64(const uint64_t* p) {
     uint64_t v;
     // System-scope acquire orders peer P2P payload reads after observing peer's ready flag.
     asm volatile("ld.acquire.sys.global.u64 %0, [%1];" : "=l"(v) : "l"(p) : "memory");
+    return v;
+}
+
+__device__ __forceinline__ uint32_t ar_ld_acquire_u32(const uint32_t* p) {
+    uint32_t v;
+    // System-scope acquire orders credit consumption after receiver finishes reading slot.
+    asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
     return v;
 }
 

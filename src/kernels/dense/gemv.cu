@@ -522,11 +522,32 @@ gemv_mma_nosync_kernel(const uint8_t* __restrict__ w, const float* __restrict__ 
     }
 }
 
-template <weights::DenseFormat Fmt, int K, int U, l2::Evict Evict>
+__device__ __forceinline__ float apply_topk_penalty(float x, int local_row, int32_t global_id,
+                                                    int pm, const uint32_t* __restrict__ pen_state,
+                                                    const int32_t* __restrict__ s_draft, float rep,
+                                                    float inv_rep, float freq, float pres) {
+    constexpr uint32_t k_prompt_bit = 0x80000000u;
+    constexpr uint32_t k_count_mask = 0x7FFFFFFFu;
+    const uint32_t st = __ldg(pen_state + local_row);
+    const bool in_prompt = (st & k_prompt_bit) != 0u;
+    uint32_t gen_cnt = st & k_count_mask;
+    for (int j = 0; j < pm; ++j) {
+        if (s_draft[j] == global_id && gen_cnt < k_count_mask) ++gen_cnt;
+    }
+    if (!in_prompt && gen_cnt == 0u) return x;
+    if (rep != 1.0f) x = (x > 0.0f) ? (x * inv_rep) : (x * rep);
+    if (gen_cnt > 0u) x -= pres + freq * static_cast<float>(gen_cnt);
+    return x;
+}
+
+template <weights::DenseFormat Fmt, int K, int U, bool WithPenalty, l2::Evict Evict>
 __global__ void __launch_bounds__(128, 4)
 gemv_topk_kernel(const uint8_t* __restrict__ w, const float* __restrict__ scales,
                  const __nv_bfloat16* __restrict__ x, const int32_t* __restrict__ row_map,
-                 int valid_rows, int m, int top_k, uint32_t zero_opaque,
+                 int valid_rows, int m, int top_k, int32_t row_offset,
+                 const uint32_t* __restrict__ pen_state, const int32_t* __restrict__ pen_draft,
+                 const float* __restrict__ pen_params_dev, float pen_rep, float pen_inv_rep,
+                 float pen_freq, float pen_pres, uint32_t zero_opaque,
                  float* __restrict__ stage_vals, int32_t* __restrict__ stage_ids) {
     constexpr int k_warps = 4;
     constexpr int k_tile_rows = 16 * k_warps;
@@ -544,6 +565,8 @@ gemv_topk_kernel(const uint8_t* __restrict__ w, const float* __restrict__ scales
     __shared__ int sm_cnt[k_max_decode_m];
     __shared__ float sm_kth_val[k_max_decode_m];
     __shared__ int32_t sm_kth_id[k_max_decode_m];
+    __shared__ int32_t s_draft[k_max_decode_m];
+    __shared__ float s_pen[4];
 
     const int tid = static_cast<int>(threadIdx.x);
     for (int i = tid; i < m * top_k; i += 32 * k_warps) {
@@ -556,6 +579,34 @@ gemv_topk_kernel(const uint8_t* __restrict__ w, const float* __restrict__ scales
         sm_cnt[tid] = 0;
         sm_kth_val[tid] = -INFINITY;
         sm_kth_id[tid] = 0x7FFFFFFF;
+    }
+    if constexpr (WithPenalty) {
+        if (tid < k_max_decode_m) {
+            s_draft[tid] = (pen_draft != nullptr && tid < m - 1) ? pen_draft[tid] : -1;
+        }
+        if (tid == 0) {
+            if (pen_params_dev != nullptr) {
+                s_pen[0] = pen_params_dev[0];
+                s_pen[1] = pen_params_dev[1];
+                s_pen[2] = pen_params_dev[2];
+                s_pen[3] = pen_params_dev[3];
+            } else {
+                s_pen[0] = pen_rep;
+                s_pen[1] = pen_inv_rep;
+                s_pen[2] = pen_freq;
+                s_pen[3] = pen_pres;
+            }
+        }
+    } else {
+        (void)pen_state;
+        (void)pen_draft;
+        (void)pen_params_dev;
+        (void)pen_rep;
+        (void)pen_inv_rep;
+        (void)pen_freq;
+        (void)pen_pres;
+        (void)s_draft;
+        (void)s_pen;
     }
     __syncthreads();
 
@@ -580,6 +631,8 @@ gemv_topk_kernel(const uint8_t* __restrict__ w, const float* __restrict__ scales
         const int rb = r0 + g + 8;
         const bool valid_a = ra < valid_rows;
         const bool valid_b = rb < valid_rows;
+        const int32_t ga = row_offset + ra;
+        const int32_t gb = row_offset + rb;
 
         float v0 = -INFINITY;
         float v1 = -INFINITY;
@@ -606,11 +659,31 @@ gemv_topk_kernel(const uint8_t* __restrict__ w, const float* __restrict__ scales
                 const float sa = native_row_scale<Fmt>(scales, static_cast<std::size_t>(wra));
                 v0 = round_bf16(c[0] * sa);
                 v1 = round_bf16(c[1] * sa);
+                if constexpr (WithPenalty) {
+                    if (m0 < m) {
+                        v0 = apply_topk_penalty(v0, ra, ga, m0, pen_state, s_draft, s_pen[0],
+                                                s_pen[1], s_pen[2], s_pen[3]);
+                    }
+                    if (m1 < m) {
+                        v1 = apply_topk_penalty(v1, ra, ga, m1, pen_state, s_draft, s_pen[0],
+                                                s_pen[1], s_pen[2], s_pen[3]);
+                    }
+                }
             }
             if (valid_b) {
                 const float sb = native_row_scale<Fmt>(scales, static_cast<std::size_t>(wrb));
                 v2 = round_bf16(c[2] * sb);
                 v3 = round_bf16(c[3] * sb);
+                if constexpr (WithPenalty) {
+                    if (m0 < m) {
+                        v2 = apply_topk_penalty(v2, rb, gb, m0, pen_state, s_draft, s_pen[0],
+                                                s_pen[1], s_pen[2], s_pen[3]);
+                    }
+                    if (m1 < m) {
+                        v3 = apply_topk_penalty(v3, rb, gb, m1, pen_state, s_draft, s_pen[0],
+                                                s_pen[1], s_pen[2], s_pen[3]);
+                    }
+                }
             }
         }
 
@@ -621,31 +694,31 @@ gemv_topk_kernel(const uint8_t* __restrict__ w, const float* __restrict__ scales
         const float kth_v1 = has_m1 ? sm_kth_val[m1] : INFINITY;
         const int32_t kth_i1 = has_m1 ? sm_kth_id[m1] : -1;
 
-        const bool p0 = has_m0 && valid_a && common::topk_better(v0, ra, kth_v0, kth_i0);
-        const bool p2 = has_m0 && valid_b && common::topk_better(v2, rb, kth_v0, kth_i0);
-        const bool p1 = has_m1 && valid_a && common::topk_better(v1, ra, kth_v1, kth_i1);
-        const bool p3 = has_m1 && valid_b && common::topk_better(v3, rb, kth_v1, kth_i1);
+        const bool p0 = has_m0 && valid_a && common::topk_better(v0, ga, kth_v0, kth_i0);
+        const bool p2 = has_m0 && valid_b && common::topk_better(v2, gb, kth_v0, kth_i0);
+        const bool p1 = has_m1 && valid_a && common::topk_better(v1, ga, kth_v1, kth_i1);
+        const bool p3 = has_m1 && valid_b && common::topk_better(v3, gb, kth_v1, kth_i1);
 
         if (__syncthreads_or(p0 || p1 || p2 || p3)) {
             if (p0) {
                 const int s = atomicAdd(&sm_cnt[m0], 1);
                 sm_cvals[m0][s] = v0;
-                sm_cids[m0][s] = ra;
+                sm_cids[m0][s] = ga;
             }
             if (p2) {
                 const int s = atomicAdd(&sm_cnt[m0], 1);
                 sm_cvals[m0][s] = v2;
-                sm_cids[m0][s] = rb;
+                sm_cids[m0][s] = gb;
             }
             if (p1) {
                 const int s = atomicAdd(&sm_cnt[m1], 1);
                 sm_cvals[m1][s] = v1;
-                sm_cids[m1][s] = ra;
+                sm_cids[m1][s] = ga;
             }
             if (p3) {
                 const int s = atomicAdd(&sm_cnt[m1], 1);
                 sm_cvals[m1][s] = v3;
-                sm_cids[m1][s] = rb;
+                sm_cids[m1][s] = gb;
             }
             __syncthreads();
             if (tid < m) {
@@ -2406,6 +2479,184 @@ gemv_mma_q8_split_kernel(weights::Dense w, const int32_t* __restrict__ q8_qs,
         }
         __syncthreads();
         if (tid == 0) __stcg(split_done + bx, 0u);
+    }
+}
+
+template <int M, bool TopK1, bool WithPenalty, l2::Evict Evict>
+__global__ void __launch_bounds__(128, (TopK1 && !WithPenalty) ? 6 : 4)
+gemv_mma_q8_split_topk_kernel(weights::Dense w, int valid_rows, int top_k, int32_t row_offset,
+                              const int32_t* __restrict__ q8_qs, const float2* __restrict__ q8_ds,
+                              const uint32_t* __restrict__ pen_state,
+                              const int32_t* __restrict__ pen_draft,
+                              const float* __restrict__ pen_params_dev, float pen_rep,
+                              float pen_inv_rep, float pen_freq, float pen_pres,
+                              uint32_t zero_opaque, float* __restrict__ stage_vals,
+                              int32_t* __restrict__ stage_ids) {
+    static_assert(M >= 1 && M <= k_max_decode_m);
+    constexpr int k_tile_rows = 16;
+
+    __shared__ MmaQ8TileSmem<M> sm;
+    __shared__ int32_t s_draft[M];
+    __shared__ float s_pen[4];
+    __shared__ float sm_vals[TopK1 ? 1 : M][TopK1 ? 1 : k_gemv_topk_max_k];
+    __shared__ int32_t sm_ids[TopK1 ? 1 : M][TopK1 ? 1 : k_gemv_topk_max_k];
+    __shared__ float sm_cvals[TopK1 ? 1 : M][TopK1 ? 1 : 16];
+    __shared__ int32_t sm_cids[TopK1 ? 1 : M][TopK1 ? 1 : 16];
+
+    pdl_fence_and_launch(zero_opaque);
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int pm = tid >> 4;
+    const int pr = tid & 15;
+    const int hw_shift = tid & 16;
+
+    if constexpr (WithPenalty) {
+        if (tid < M) {
+            s_draft[tid] = (pen_draft != nullptr && tid < M - 1) ? pen_draft[tid] : -1;
+        }
+        if (tid == 0) {
+            if (pen_params_dev != nullptr) {
+                s_pen[0] = pen_params_dev[0];
+                s_pen[1] = pen_params_dev[1];
+                s_pen[2] = pen_params_dev[2];
+                s_pen[3] = pen_params_dev[3];
+            } else {
+                s_pen[0] = pen_rep;
+                s_pen[1] = pen_inv_rep;
+                s_pen[2] = pen_freq;
+                s_pen[3] = pen_pres;
+            }
+        }
+    } else {
+        (void)pen_state;
+        (void)pen_draft;
+        (void)pen_params_dev;
+        (void)pen_rep;
+        (void)pen_inv_rep;
+        (void)pen_freq;
+        (void)pen_pres;
+        (void)s_draft;
+        (void)s_pen;
+    }
+
+    float reg_best_v = -INFINITY;
+    int32_t reg_best_id = 0x7FFFFFFF;
+    if constexpr (!TopK1) {
+        (void)reg_best_v;
+        (void)reg_best_id;
+        for (int i = tid; i < M * top_k; i += 128) {
+            const int tm = i / top_k;
+            const int tk = i % top_k;
+            sm_vals[tm][tk] = -INFINITY;
+            sm_ids[tm][tk] = 0x7FFFFFFF;
+        }
+    } else {
+        (void)top_k;
+        (void)sm_vals;
+        (void)sm_ids;
+        (void)sm_cvals;
+        (void)sm_cids;
+        (void)hw_shift;
+    }
+    if constexpr (WithPenalty || !TopK1) __syncthreads();
+
+    const int nblocks = w.cols >> 5;
+    const int nchunks512 = w.cols >> 9;
+    const uint64_t wpol = l2::policy<Evict>();
+    const int stride = static_cast<int>(gridDim.x) * k_tile_rows;
+
+#pragma unroll 1
+    for (int r0 = static_cast<int>(blockIdx.x) * k_tile_rows; r0 < valid_rows; r0 += stride) {
+        int phys_rows[4];
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const int row = r0 + warp * 4 + k;
+            phys_rows[k] =
+                (row < valid_rows) ? ((w.row_map != nullptr) ? __ldg(w.row_map + row) : row) : 0;
+        }
+
+        mma_q8_split_reduce<M, 1, Evict>(w, phys_rows, 0, nblocks, nchunks512, q8_qs, q8_ds, wpol,
+                                         warp, lane, sm.q, sm.red);
+
+        const int local_row = r0 + pr;
+        const bool valid_row = (pm < M) && (local_row < valid_rows);
+        float val = -INFINITY;
+        int32_t gid = 0x7FFFFFFF;
+        if (valid_row) {
+            val = round_bf16(sm.red[0][pm][pr] + sm.red[1][pm][pr] + sm.red[2][pm][pr] +
+                             sm.red[3][pm][pr]);
+            gid = row_offset + local_row;
+            if constexpr (WithPenalty) {
+                val = apply_topk_penalty(val, local_row, gid, pm, pen_state, s_draft, s_pen[0],
+                                         s_pen[1], s_pen[2], s_pen[3]);
+            }
+        }
+
+        if constexpr (TopK1) {
+            float bv = val;
+            int32_t bi = gid;
+#pragma unroll
+            for (int off = 8; off > 0; off >>= 1) {
+                const float ov = __shfl_xor_sync(0xFFFFFFFFu, bv, off);
+                const int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, bi, off);
+                if (common::topk_better(ov, oi, bv, bi)) {
+                    bv = ov;
+                    bi = oi;
+                }
+            }
+            if (pr == 0 && pm < M && common::topk_better(bv, bi, reg_best_v, reg_best_id)) {
+                reg_best_v = bv;
+                reg_best_id = bi;
+            }
+        } else {
+            const float kth_v = (pm < M) ? sm_vals[pm][top_k - 1] : INFINITY;
+            const int32_t kth_i = (pm < M) ? sm_ids[pm][top_k - 1] : -1;
+            const bool pass = valid_row && common::topk_better(val, gid, kth_v, kth_i);
+            if (pass) {
+                sm_cvals[pm][pr] = val;
+                sm_cids[pm][pr] = gid;
+            }
+            const uint32_t hw_mask = (__ballot_sync(0xFFFFFFFFu, pass) >> hw_shift) & 0xFFFFu;
+            __syncwarp(0xFFFFFFFFu);
+            if (pr == 0 && pm < M && hw_mask != 0u) {
+                uint32_t msk = hw_mask;
+                while (msk != 0u) {
+                    const int bit = __ffs(static_cast<int>(msk)) - 1;
+                    msk &= (msk - 1u);
+                    common::insert_topk_smem(sm_vals[pm], sm_ids[pm], top_k, sm_cvals[pm][bit],
+                                             sm_cids[pm][bit]);
+                }
+            }
+            __syncwarp(0xFFFFFFFFu);
+        }
+        // Barrier prevents next tile's cp.async into sm.q from overwriting sm.red in flight.
+        __syncthreads();
+    }
+
+    const int n_blocks = static_cast<int>(gridDim.x);
+    const int blk = static_cast<int>(blockIdx.x);
+    if constexpr (TopK1) {
+        if (pr == 0 && pm < M) {
+            const std::size_t out_idx =
+                static_cast<std::size_t>(pm) * static_cast<std::size_t>(n_blocks) +
+                static_cast<std::size_t>(blk);
+            stage_vals[out_idx] = reg_best_v;
+            stage_ids[out_idx] = reg_best_id;
+        }
+    } else {
+        for (int i = tid; i < M * top_k; i += 128) {
+            const int tm = i / top_k;
+            const int tk = i % top_k;
+            const std::size_t out_idx =
+                (static_cast<std::size_t>(tm) * static_cast<std::size_t>(n_blocks) +
+                 static_cast<std::size_t>(blk)) *
+                    static_cast<std::size_t>(top_k) +
+                static_cast<std::size_t>(tk);
+            stage_vals[out_idx] = sm_vals[tm][tk];
+            stage_ids[out_idx] = sm_ids[tm][tk];
+        }
     }
 }
 
@@ -4442,44 +4693,122 @@ void dispatch_gemv(const weights::Dense& w, int m, const gpu::Facts& facts,
 
 template <weights::DenseFormat Fmt, int K, l2::Evict Evict>
 void launch_gemv_topk(const uint8_t* w, const float* scales, const __nv_bfloat16* x,
-                      const int32_t* row_map, int valid_rows, int m, int top_k, int n_blocks,
-                      bool use_pdl, Stream stream, float* stage_vals, int32_t* stage_ids) {
+                      const int32_t* row_map, int valid_rows, int m, int top_k, int32_t row_offset,
+                      const GemvTopkPenalty* pen, int n_blocks, bool use_pdl, Stream stream,
+                      float* stage_vals, int32_t* stage_ids) {
     constexpr int k_span = (Fmt == weights::DenseFormat::bf16) ? 32 : 64;
     constexpr int k_u_pref = (Fmt == weights::DenseFormat::bf16) ? k_mma_u_bf16 : k_mma_u_q_proj;
     constexpr int k_u = (K % (k_span * k_u_pref) == 0) ? k_u_pref
                         : (K % (k_span * 4) == 0)      ? 4
                         : (K % (k_span * 2) == 0)      ? 2
                                                        : 1;
-    launch_dense(gemv_topk_kernel<Fmt, K, k_u, Evict>, dim3(static_cast<unsigned>(n_blocks)), 128,
-                 0, 1, false, use_pdl, stream, w, scales, x, row_map, valid_rows, m, top_k, 0u,
-                 stage_vals, stage_ids);
+    const bool with_pen = (pen != nullptr && pen->state != nullptr);
+    const uint32_t* pen_state = with_pen ? pen->state : nullptr;
+    const int32_t* pen_draft = with_pen ? pen->draft_tokens : nullptr;
+    const float* pen_params = with_pen ? pen->params_dev : nullptr;
+    const float pen_rep = with_pen ? pen->repetition : 1.0f;
+    const float pen_inv_rep = (pen_rep != 1.0f) ? (1.0f / pen_rep) : 1.0f;
+    const float pen_freq = with_pen ? pen->frequency : 0.0f;
+    const float pen_pres = with_pen ? pen->presence : 0.0f;
+    if (with_pen) {
+        launch_dense(gemv_topk_kernel<Fmt, K, k_u, true, Evict>,
+                     dim3(static_cast<unsigned>(n_blocks)), 128, 0, 1, false, use_pdl, stream, w,
+                     scales, x, row_map, valid_rows, m, top_k, row_offset, pen_state, pen_draft,
+                     pen_params, pen_rep, pen_inv_rep, pen_freq, pen_pres, 0u, stage_vals,
+                     stage_ids);
+    } else {
+        launch_dense(gemv_topk_kernel<Fmt, K, k_u, false, Evict>,
+                     dim3(static_cast<unsigned>(n_blocks)), 128, 0, 1, false, use_pdl, stream, w,
+                     scales, x, row_map, valid_rows, m, top_k, row_offset, pen_state, pen_draft,
+                     pen_params, pen_rep, pen_inv_rep, pen_freq, pen_pres, 0u, stage_vals,
+                     stage_ids);
+    }
 }
 
 template <int K, l2::Evict Evict>
 void dispatch_gemv_topk_fmt(const weights::Dense& w, const __nv_bfloat16* x, int valid_rows, int m,
-                            int top_k, int n_blocks, bool use_pdl, Stream stream,
-                            float* stage_vals, int32_t* stage_ids) {
+                            int top_k, int32_t row_offset, const GemvTopkPenalty* pen, int n_blocks,
+                            bool use_pdl, Stream stream, float* stage_vals, int32_t* stage_ids) {
     const auto* wp = static_cast<const uint8_t*>(w.data);
     const auto* sc = static_cast<const float*>(w.scales);
     switch (w.format) {
         case weights::DenseFormat::bf16:
             launch_gemv_topk<weights::DenseFormat::bf16, K, Evict>(
-                wp, sc, x, w.row_map, valid_rows, m, top_k, n_blocks, use_pdl, stream, stage_vals,
-                stage_ids);
+                wp, sc, x, w.row_map, valid_rows, m, top_k, row_offset, pen, n_blocks, use_pdl,
+                stream, stage_vals, stage_ids);
             break;
         case weights::DenseFormat::fp8:
             launch_gemv_topk<weights::DenseFormat::fp8, K, Evict>(
-                wp, sc, x, w.row_map, valid_rows, m, top_k, n_blocks, use_pdl, stream, stage_vals,
-                stage_ids);
+                wp, sc, x, w.row_map, valid_rows, m, top_k, row_offset, pen, n_blocks, use_pdl,
+                stream, stage_vals, stage_ids);
             break;
         case weights::DenseFormat::int8:
             launch_gemv_topk<weights::DenseFormat::int8, K, Evict>(
-                wp, sc, x, w.row_map, valid_rows, m, top_k, n_blocks, use_pdl, stream, stage_vals,
-                stage_ids);
+                wp, sc, x, w.row_map, valid_rows, m, top_k, row_offset, pen, n_blocks, use_pdl,
+                stream, stage_vals, stage_ids);
             break;
         default:
             SEPPIA_CHECK(false, "dense::gemv_topk: unsupported weight format");
     }
+}
+
+template <int M, bool TopK1, bool WithPenalty, l2::Evict Evict>
+void launch_gemv_topk_q8_split_impl(const weights::Dense& w, int valid_rows, int top_k,
+                                    int32_t row_offset, const Q8ScratchDev& q8,
+                                    const uint32_t* pen_state, const int32_t* pen_draft,
+                                    const float* pen_params, float pen_rep, float pen_inv_rep,
+                                    float pen_freq, float pen_pres, int n_blocks, bool use_pdl,
+                                    Stream stream, float* stage_vals, int32_t* stage_ids) {
+    launch_dense(gemv_mma_q8_split_topk_kernel<M, TopK1, WithPenalty, Evict>,
+                 dim3(static_cast<unsigned>(n_blocks)), 128, 0, 1, false, use_pdl, stream, w,
+                 valid_rows, top_k, row_offset, q8.qs, q8.ds, pen_state, pen_draft, pen_params,
+                 pen_rep, pen_inv_rep, pen_freq, pen_pres, 0u, stage_vals, stage_ids);
+}
+
+template <int M, l2::Evict Evict>
+void launch_gemv_topk_q8_split_m(const weights::Dense& w, int valid_rows, int top_k,
+                                 int32_t row_offset, const Q8ScratchDev& q8,
+                                 const GemvTopkPenalty* pen, int n_blocks, bool use_pdl,
+                                 Stream stream, float* stage_vals, int32_t* stage_ids) {
+    const bool with_pen = (pen != nullptr && pen->state != nullptr);
+    const uint32_t* pen_state = with_pen ? pen->state : nullptr;
+    const int32_t* pen_draft = with_pen ? pen->draft_tokens : nullptr;
+    const float* pen_params = with_pen ? pen->params_dev : nullptr;
+    const float pen_rep = with_pen ? pen->repetition : 1.0f;
+    const float pen_inv_rep = (pen_rep != 1.0f) ? (1.0f / pen_rep) : 1.0f;
+    const float pen_freq = with_pen ? pen->frequency : 0.0f;
+    const float pen_pres = with_pen ? pen->presence : 0.0f;
+    if (top_k == 1) {
+        if (with_pen) {
+            launch_gemv_topk_q8_split_impl<M, true, true, Evict>(
+                w, valid_rows, top_k, row_offset, q8, pen_state, pen_draft, pen_params, pen_rep,
+                pen_inv_rep, pen_freq, pen_pres, n_blocks, use_pdl, stream, stage_vals, stage_ids);
+        } else {
+            launch_gemv_topk_q8_split_impl<M, true, false, Evict>(
+                w, valid_rows, top_k, row_offset, q8, pen_state, pen_draft, pen_params, pen_rep,
+                pen_inv_rep, pen_freq, pen_pres, n_blocks, use_pdl, stream, stage_vals, stage_ids);
+        }
+    } else if (with_pen) {
+        launch_gemv_topk_q8_split_impl<M, false, true, Evict>(
+            w, valid_rows, top_k, row_offset, q8, pen_state, pen_draft, pen_params, pen_rep,
+            pen_inv_rep, pen_freq, pen_pres, n_blocks, use_pdl, stream, stage_vals, stage_ids);
+    } else {
+        launch_gemv_topk_q8_split_impl<M, false, false, Evict>(
+            w, valid_rows, top_k, row_offset, q8, pen_state, pen_draft, pen_params, pen_rep,
+            pen_inv_rep, pen_freq, pen_pres, n_blocks, use_pdl, stream, stage_vals, stage_ids);
+    }
+}
+
+template <l2::Evict Evict>
+void dispatch_gemv_topk_q8_split(const weights::Dense& w, int valid_rows, int m, int top_k,
+                                 int32_t row_offset, const Q8ScratchDev& q8,
+                                 const GemvTopkPenalty* pen, int n_blocks, bool use_pdl,
+                                 Stream stream, float* stage_vals, int32_t* stage_ids) {
+    dispatch_m(m, "dense::gemv_topk: m must be in 1..8", [&](auto mc) {
+        launch_gemv_topk_q8_split_m<std::decay_t<decltype(mc)>::value, Evict>(
+            w, valid_rows, top_k, row_offset, q8, pen, n_blocks, use_pdl, stream, stage_vals,
+            stage_ids);
+    });
 }
 
 }
@@ -4790,6 +5119,12 @@ void gemv_swiglu_bf16_prepared(const void* x_bf16, int m, int cols, const weight
 bool supports_gemv_topk(const weights::Dense& w, int m, int top_k) noexcept {
     if (m <= 0 || m > k_max_decode_m) return false;
     if (top_k <= 0 || top_k > k_gemv_topk_max_k) return false;
+    if (w.format == weights::DenseFormat::q8_0) {
+        return w.data != nullptr && w.scales != nullptr && (w.cols > 0) &&
+               ((w.cols % 512) == 0) && ((w.cols >> 5) <= k_q8_max_blocks) &&
+               ((reinterpret_cast<std::uintptr_t>(w.data) & 15u) == 0u) &&
+               ((reinterpret_cast<std::uintptr_t>(w.scales) & 15u) == 0u);
+    }
     const bool native = w.format == weights::DenseFormat::bf16 ||
                         w.format == weights::DenseFormat::fp8 ||
                         w.format == weights::DenseFormat::int8;
@@ -4798,7 +5133,8 @@ bool supports_gemv_topk(const weights::Dense& w, int m, int top_k) noexcept {
 
 void gemv_topk(const void* x_bf16, int m, int k, const weights::Dense& w, int valid_rows, int top_k,
                float* stage_vals, int32_t* stage_ids, const gpu::Facts& facts,
-               const gpu::Paths& paths, Stream stream) {
+               const gpu::Paths& paths, Stream stream, int32_t row_offset,
+               const GemvTopkPenalty* penalty) {
     SEPPIA_CHECK(x_bf16 && stage_vals && stage_ids, "dense::gemv_topk: null argument");
     SEPPIA_CHECK(supports_gemv_topk(w, m, top_k) && k == w.cols,
                  "dense::gemv_topk: unsupported shape or format");
@@ -4808,21 +5144,39 @@ void gemv_topk(const void* x_bf16, int m, int k, const weights::Dense& w, int va
     const int n_blocks = gemv_topk_blocks(valid_rows);
     const bool use_pdl = (paths.pdl == gpu::PdlMode::on) && facts.has_pdl;
     const bool use_l2 = (paths.l2_hints == gpu::L2HintMode::evict_first) && facts.has_l2_evict_first;
+    if (w.format == weights::DenseFormat::q8_0) {
+        prepare_q8_1(x_bf16, m, k, false, stream);
+        const Q8ScratchDev q8 = q8_scratch_for_stream(stream);
+        if (use_l2) {
+            dispatch_gemv_topk_q8_split<l2::Evict::first>(w, valid_rows, m, top_k, row_offset, q8,
+                                                          penalty, n_blocks, use_pdl, stream,
+                                                          stage_vals, stage_ids);
+        } else {
+            dispatch_gemv_topk_q8_split<l2::Evict::none>(w, valid_rows, m, top_k, row_offset, q8,
+                                                         penalty, n_blocks, use_pdl, stream,
+                                                         stage_vals, stage_ids);
+        }
+        return;
+    }
     const auto* xp = static_cast<const __nv_bfloat16*>(x_bf16);
     if (k == 2048) {
         if (use_l2) {
-            dispatch_gemv_topk_fmt<2048, l2::Evict::first>(w, xp, valid_rows, m, top_k, n_blocks,
-                                                           use_pdl, stream, stage_vals, stage_ids);
+            dispatch_gemv_topk_fmt<2048, l2::Evict::first>(w, xp, valid_rows, m, top_k, row_offset,
+                                                           penalty, n_blocks, use_pdl, stream,
+                                                           stage_vals, stage_ids);
         } else {
-            dispatch_gemv_topk_fmt<2048, l2::Evict::none>(w, xp, valid_rows, m, top_k, n_blocks,
-                                                          use_pdl, stream, stage_vals, stage_ids);
+            dispatch_gemv_topk_fmt<2048, l2::Evict::none>(w, xp, valid_rows, m, top_k, row_offset,
+                                                          penalty, n_blocks, use_pdl, stream,
+                                                          stage_vals, stage_ids);
         }
     } else if (use_l2) {
         dispatch_gemv_topk_fmt<k_head_hidden, l2::Evict::first>(
-            w, xp, valid_rows, m, top_k, n_blocks, use_pdl, stream, stage_vals, stage_ids);
+            w, xp, valid_rows, m, top_k, row_offset, penalty, n_blocks, use_pdl, stream, stage_vals,
+            stage_ids);
     } else {
         dispatch_gemv_topk_fmt<k_head_hidden, l2::Evict::none>(
-            w, xp, valid_rows, m, top_k, n_blocks, use_pdl, stream, stage_vals, stage_ids);
+            w, xp, valid_rows, m, top_k, row_offset, penalty, n_blocks, use_pdl, stream, stage_vals,
+            stage_ids);
     }
 }
 

@@ -370,6 +370,115 @@ void test_gemv_topk(GpuContext& ctx) {
     }
 }
 
+void test_gemv_topk_q8_split(GpuContext& ctx) {
+    Rng rng(359);
+    const int k = 2048;
+    const int nblocks = k / 32;
+    const int padded_vocab = 4224;
+    const int valid_vocab = 4150;
+
+    std::vector<uint8_t> h_qs(static_cast<std::size_t>(padded_vocab) * k);
+    std::vector<uint16_t> h_ds(static_cast<std::size_t>(padded_vocab) * nblocks);
+    for (int r = 0; r < padded_vocab; ++r) {
+        for (int b = 0; b < nblocks; ++b) {
+            const float scale =
+                (r >= valid_vocab) ? 0.5f : static_cast<float>(0.01 + 0.03 * rng.uniform());
+            h_ds[static_cast<std::size_t>(r) * nblocks + b] = f32_to_f16(scale);
+            for (int j = 0; j < 32; ++j) {
+                const int q =
+                    (r >= valid_vocab)
+                        ? ((r % 2 == 0) ? 120 : -120)
+                        : std::clamp(static_cast<int>(std::nearbyint(40.0 * rng.normal())), -127,
+                                     127);
+                h_qs[static_cast<std::size_t>(r) * k + b * 32 + j] =
+                    static_cast<uint8_t>(static_cast<int8_t>(q));
+            }
+        }
+    }
+    DeviceArray<uint8_t> d_qs(h_qs);
+    DeviceArray<uint16_t> d_ds(h_ds);
+    const weights::Dense w_q8{d_qs.get(), d_ds.get(), nullptr, nullptr, padded_vocab, k, 32,
+                              weights::DenseFormat::q8_0};
+    weights::Dense w_packed = w_q8;
+    w_packed.scales = nullptr;
+    SEPPIA_TEST_CHECK(seppia::kernels::dense::supports_gemv_topk(w_q8, 7, 16));
+    SEPPIA_TEST_CHECK(seppia::kernels::dense::supports_gemv_topk(w_q8, 1, 1));
+    SEPPIA_TEST_CHECK(!seppia::kernels::dense::supports_gemv_topk(w_packed, 7, 16));
+
+    for (const int m : {1, 4, 7, 8}) {
+        const auto x_f = randn_bf16(rng, static_cast<std::size_t>(m) * k, 0.35);
+        DeviceArray<uint16_t> x_dev(to_bf16(x_f));
+        for (const int top_k : {1, 16}) {
+            run_gemv_topk_case(ctx, x_dev, w_q8, m, k, valid_vocab, top_k, 1.0f, 0.0f);
+        }
+
+        const int32_t row_off = 75968;
+        std::vector<uint32_t> pen_state(static_cast<std::size_t>(valid_vocab), 0u);
+        for (int v = 0; v < valid_vocab; v += 3) pen_state[static_cast<std::size_t>(v)] = 0x80000000u;
+        for (int v = 0; v < valid_vocab; v += 7) pen_state[static_cast<std::size_t>(v)] |= 2u;
+        std::vector<int32_t> draft_toks(static_cast<std::size_t>(std::max(1, m - 1)), -1);
+        for (int i = 0; i < m - 1; ++i) draft_toks[static_cast<std::size_t>(i)] = row_off + (i * 19 + 5);
+        const float rep = 1.3f;
+        const float inv_rep = 1.0f / rep;
+        const float freq = 0.25f;
+        const float pres = 0.4f;
+        const std::vector<float> pen_cfg{rep, inv_rep, freq, pres};
+
+        DeviceArray<uint32_t> d_pen_state(pen_state);
+        DeviceArray<int32_t> d_draft(draft_toks);
+        DeviceArray<float> d_pen_cfg(pen_cfg);
+
+        const int nb = seppia::kernels::dense::gemv_topk_blocks(valid_vocab);
+        DeviceArray<float> sv(static_cast<std::size_t>(m) * nb);
+        DeviceArray<int32_t> si(static_cast<std::size_t>(m) * nb);
+        DeviceArray<int32_t> got_id(static_cast<std::size_t>(m));
+        DeviceArray<float> got_val(static_cast<std::size_t>(m));
+
+        seppia::kernels::dense::GemvTopkPenalty pen{};
+        pen.state = d_pen_state.get();
+        pen.draft_tokens = (m > 1) ? d_draft.get() : nullptr;
+        pen.params_dev = d_pen_cfg.get();
+        seppia::kernels::dense::gemv_topk(x_dev.get(), m, k, w_q8, valid_vocab, 1, sv.get(),
+                                          si.get(), ctx.facts, ctx.paths, ctx.stream.get(), row_off,
+                                          &pen);
+        dflash2::kernels::topk_merge(sv.get(), si.get(), m, nb, 1, 1.0f, 0.0f, got_id.get(),
+                                     got_val.get(), ctx.stream.get());
+
+        DeviceArray<float> logits_dev(static_cast<std::size_t>(m) * padded_vocab);
+        seppia::kernels::dense::gemv(x_dev.get(), m, k, w_q8, logits_dev.get(), ctx.facts,
+                                     ctx.paths, ctx.stream.get());
+        ctx.sync();
+
+        const auto h_logits = logits_dev.download();
+        const auto h_got_id = got_id.download();
+        const auto h_got_val = got_val.download();
+        for (int r = 0; r < m; ++r) {
+            float best_v = -std::numeric_limits<float>::infinity();
+            int32_t best_id = 0x7FFFFFFF;
+            for (int lv = 0; lv < valid_vocab; ++lv) {
+                const int32_t gv = row_off + lv;
+                float x = h_logits[static_cast<std::size_t>(r) * padded_vocab + lv];
+                const uint32_t st = pen_state[static_cast<std::size_t>(lv)];
+                const bool in_p = (st & 0x80000000u) != 0u;
+                uint32_t gc = st & 0x7FFFFFFFu;
+                for (int j = 0; j < r; ++j) {
+                    if (draft_toks[static_cast<std::size_t>(j)] == gv) ++gc;
+                }
+                if (in_p || gc > 0u) {
+                    x = (x > 0.0f) ? (x * inv_rep) : (x * rep);
+                    if (gc > 0u) x -= pres + freq * static_cast<float>(gc);
+                }
+                if (x > best_v || (x == best_v && gv < best_id)) {
+                    best_v = x;
+                    best_id = gv;
+                }
+            }
+            SEPPIA_TEST_EQ(h_got_id[static_cast<std::size_t>(r)], best_id);
+            SEPPIA_TEST_NEAR(h_got_val[static_cast<std::size_t>(r)], best_v, 1e-5);
+        }
+    }
+}
+
 void test_gemv_dflash2_shapes(GpuContext& ctx) {
     Rng rng(361);
     const int m = 8;
@@ -1428,6 +1537,7 @@ int main() {
         test_topk_candidates(ctx);
         test_topk_nan_safety(ctx);
         test_gemv_topk(ctx);
+        test_gemv_topk_q8_split(ctx);
         test_gemv_dflash2_shapes(ctx);
         test_selector_walk(ctx);
         test_int4_quant_and_gemv(ctx);

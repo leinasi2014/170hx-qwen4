@@ -8,6 +8,7 @@
 #include "core/host/math.h"
 #include "core/host/perf.h"
 #include "kernels/moe/moe.h"
+#include "models/common/dflash2.h"
 #include "models/common/registry.h"
 #include "models/qwen4/qwen4_kernels.h"
 
@@ -223,6 +224,16 @@ Qwen4Runtime::Qwen4Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
     }
 
     weights_ = load_weights(cfg_, model_, specs, streams);
+    if (is_sharded_head()) {
+        const cuda::PeerMode peer_mode =
+            ar_.is_p2p() ? cuda::PeerMode::direct : cuda::PeerMode::bounce;
+        const std::size_t logit_slot_bytes = std::max(
+            cuda::PeerLink::k_default_slot_bytes,
+            static_cast<std::size_t>(k_max_decode_m) * static_cast<std::size_t>(head_vocab_loc()) *
+                sizeof(float));
+        tp_logit_link_.emplace(specs[1].device, specs[0].device, logit_slot_bytes, peer_mode);
+        init_sharded_unembed();
+    }
     state_->has_ple = weights_->has_ple_table && model_.ple_layer_idx >= 0 &&
                       model_.ple_layer_idx < model_.num_layers &&
                       weights_->stages[0].layers[static_cast<std::size_t>(model_.ple_layer_idx)]
@@ -314,6 +325,13 @@ void Qwen4Runtime::clear_graphs() noexcept {
         if (!st.graphs) continue;
         (void)cudaSetDevice(st.spec.device);
         st.graphs->clear();
+    }
+    if (is_sharded_head() && state_->stages.size() == 2) {
+        for (int r = 0; r < 2; ++r) {
+            if (!sharded_unembed_.graphs[static_cast<std::size_t>(r)]) continue;
+            (void)cudaSetDevice(state_->stages[static_cast<std::size_t>(r)].spec.device);
+            sharded_unembed_.graphs[static_cast<std::size_t>(r)]->clear();
+        }
     }
     if (prev >= 0) (void)cudaSetDevice(prev);
 }
@@ -544,6 +562,12 @@ Qwen4Runtime::~Qwen4Runtime() noexcept {
     clear_graphs();
     int prev = -1;
     (void)cudaGetDevice(&prev);
+    if (state_ && state_->stages.size() == 2) {
+        for (int r = 0; r < 2; ++r) {
+            (void)cudaSetDevice(state_->stages[static_cast<std::size_t>(r)].spec.device);
+            sharded_unembed_.buf[static_cast<std::size_t>(r)] = cuda::DeviceBuffer{};
+        }
+    }
     if (state_ && !state_->stages.empty()) {
         (void)cudaSetDevice(state_->front().spec.device);
     }
@@ -591,6 +615,259 @@ std::vector<DeviceShare> Qwen4Runtime::device_shares() const {
     return out;
 }
 
+void Qwen4Runtime::sharded_unembed_thunk(const void* ctx, const void* pred_hidden_bf16_dev,
+                                         int rows, int valid_vocab, int top_k,
+                                         float output_multiplier, float pre_cap,
+                                         int32_t* cand_ids_out, float* unary_logits_out,
+                                         Stream stream, bool use_graph) {
+    static_cast<const Qwen4Runtime*>(ctx)->sharded_unembed_topk(
+        pred_hidden_bf16_dev, rows, valid_vocab, top_k, output_multiplier, pre_cap, cand_ids_out,
+        unary_logits_out, stream, use_graph);
+}
+
+void Qwen4Runtime::init_sharded_unembed() {
+    SEPPIA_CHECK(is_sharded_head() && state_->stages.size() == 2,
+                 "qwen4::init_sharded_unembed: requires 2-rank sharded head");
+    ShardedUnembedState& su = sharded_unembed_;
+    su.max_rows = k_max_decode_m;
+    su.max_top_k = dflash2::k_max_top_k;
+    su.vocab_loc = head_vocab_loc();
+    su.max_blocks = std::max(kernels::dense::gemv_topk_blocks(su.vocab_loc),
+                             dflash2::k_topk_chunks);
+
+    const std::size_t stage_elems = static_cast<std::size_t>(su.max_rows) *
+                                    static_cast<std::size_t>(su.max_blocks) *
+                                    static_cast<std::size_t>(su.max_top_k);
+    const std::size_t local_elems =
+        static_cast<std::size_t>(su.max_rows) * static_cast<std::size_t>(su.max_top_k);
+
+    for (int r = 0; r < 2; ++r) {
+        const auto ru = static_cast<std::size_t>(r);
+        const cuda::ScopedDevice guard(state_->stages[ru].spec.device);
+        const weights::Dense& lw = weights_->stages[ru].lm_head;
+        const bool need_fb = !kernels::dense::supports_gemv_topk(lw, 1, 1);
+
+        ArenaPack b;
+        const std::size_t o_sv = b.add("su_sv", stage_elems * sizeof(float), k_align);
+        const std::size_t o_si = b.add("su_si", stage_elems * sizeof(int32_t), k_align);
+        const std::size_t o_lv = b.add("su_lv", local_elems * sizeof(float), k_align);
+        const std::size_t o_li = b.add("su_li", local_elems * sizeof(int32_t), k_align);
+        const std::size_t o_recv =
+            (r == 1) ? b.add("su_recv",
+                             static_cast<std::size_t>(su.max_rows) *
+                                 static_cast<std::size_t>(model_.hidden) * sizeof(__nv_bfloat16),
+                             k_align)
+                     : 0;
+        const std::size_t o_pair =
+            b.add("su_pair", local_elems * sizeof(kernels_q4::ValId), k_align);
+        const std::size_t o_mv =
+            (r == 0) ? b.add("su_mv", 2u * local_elems * sizeof(float), k_align) : 0;
+        const std::size_t o_mi =
+            (r == 0) ? b.add("su_mi", 2u * local_elems * sizeof(int32_t), k_align) : 0;
+        const std::size_t o_fb =
+            need_fb ? b.add("su_fb",
+                            static_cast<std::size_t>(su.max_rows) *
+                                static_cast<std::size_t>(su.vocab_loc) * sizeof(float),
+                            k_align)
+                    : 0;
+
+        su.buf[ru] = cuda::DeviceBuffer(b.finish());
+        auto* base = static_cast<std::byte*>(su.buf[ru].data());
+        su.stage_vals[ru] = reinterpret_cast<float*>(base + o_sv);
+        su.stage_ids[ru] = reinterpret_cast<int32_t*>(base + o_si);
+        su.local_vals[ru] = reinterpret_cast<float*>(base + o_lv);
+        su.local_ids[ru] = reinterpret_cast<int32_t*>(base + o_li);
+        if (r == 0) {
+            su.peer_buf0 = reinterpret_cast<kernels_q4::ValId*>(base + o_pair);
+            su.merge_vals0 = reinterpret_cast<float*>(base + o_mv);
+            su.merge_ids0 = reinterpret_cast<int32_t*>(base + o_mi);
+        } else {
+            su.recv_hidden1 = reinterpret_cast<__nv_bfloat16*>(base + o_recv);
+            su.send_buf1 = reinterpret_cast<kernels_q4::ValId*>(base + o_pair);
+        }
+        su.fallback_logits[ru] = need_fb ? reinterpret_cast<float*>(base + o_fb) : nullptr;
+        su.graphs[ru] =
+            std::make_unique<model::GraphCache<ShardedUnembedKey, std::monostate, 16>>();
+    }
+}
+
+void Qwen4Runtime::sharded_unembed_topk(const void* pred_hidden_bf16_dev, int rows, int valid_vocab,
+                                        int top_k, float output_multiplier, float pre_cap,
+                                        int32_t* cand_ids_out, float* unary_logits_out,
+                                        Stream stream, bool use_graph) const {
+    SEPPIA_CHECK(is_sharded_head() && state_->stages.size() == 2,
+                 "qwen4::sharded_unembed_topk: requires 2-rank sharded head");
+    ShardedUnembedState& su = sharded_unembed_;
+    SEPPIA_CHECK(pred_hidden_bf16_dev != nullptr && cand_ids_out != nullptr &&
+                     unary_logits_out != nullptr,
+                 "qwen4::sharded_unembed_topk: null argument");
+    SEPPIA_CHECK(rows >= 1 && rows <= su.max_rows && top_k >= 1 && top_k <= su.max_top_k,
+                 "qwen4::sharded_unembed_topk: invalid rows or top_k");
+    SEPPIA_CHECK(valid_vocab >= top_k && valid_vocab <= model_.vocab_size,
+                 "qwen4::sharded_unembed_topk: invalid valid_vocab");
+
+    const int hidden = model_.hidden;
+    const int vocab_loc = su.vocab_loc;
+    const int valid0 = std::clamp(valid_vocab, 0, vocab_loc);
+    const int valid1 = std::clamp(valid_vocab - vocab_loc, 0, vocab_loc);
+    const std::size_t hidden_bytes = static_cast<std::size_t>(rows) *
+                                     static_cast<std::size_t>(hidden) * sizeof(__nv_bfloat16);
+    const std::size_t pair_bytes =
+        static_cast<std::size_t>(rows) * static_cast<std::size_t>(top_k) * sizeof(kernels_q4::ValId);
+    SEPPIA_CHECK(hidden_bytes <= cuda::k_allreduce_small_max_bytes &&
+                     pair_bytes <= cuda::k_allreduce_small_max_bytes,
+                 "qwen4::sharded_unembed_topk: payload exceeds small mailbox capacity");
+
+    const StageState& st0 = state_->stages[0];
+    const StageState& st1 = state_->stages[1];
+    const weights::Dense& w0 = weights_->stages[0].lm_head;
+    const weights::Dense& w1 = weights_->stages[1].lm_head;
+    const Stream s1 = st1.stream.get();
+
+    auto run_rank_topk = [&](int r, const void* x_dev, const weights::Dense& w, int valid_r,
+                             Stream s) {
+        const auto ru = static_cast<std::size_t>(r);
+        const int32_t row_off = r * vocab_loc;
+        if (valid_r <= 0) {
+            if (r == 1) kernels_q4::fill_empty_val_id(su.send_buf1, rows * top_k, s);
+            return;
+        }
+        if (valid_r >= top_k && kernels::dense::supports_gemv_topk(w, rows, top_k)) {
+            const int n_blocks = kernels::dense::gemv_topk_blocks(valid_r);
+            kernels::dense::gemv_topk(x_dev, rows, hidden, w, valid_r, top_k, su.stage_vals[ru],
+                                      su.stage_ids[ru], cfg_.facts, cfg_.profile.precision.paths, s,
+                                      row_off, nullptr);
+            dflash2::kernels::topk_merge(su.stage_vals[ru], su.stage_ids[ru], rows, n_blocks, top_k,
+                                         1.0f, 0.0f, su.local_ids[ru], su.local_vals[ru], s);
+            if (r == 1) {
+                kernels_q4::pack_val_id(su.local_vals[1], su.local_ids[1], su.send_buf1,
+                                        rows * top_k, s, 0);
+            }
+            return;
+        }
+        SEPPIA_CHECK(su.fallback_logits[ru] != nullptr && kernels::dense::supports_gemv(w, rows),
+                     "qwen4::sharded_unembed_topk: unsupported fallback lm_head");
+        kernels::dense::gemv(x_dev, rows, hidden, w, su.fallback_logits[ru], cfg_.facts,
+                             cfg_.profile.precision.paths, s);
+        dflash2::kernels::topk_candidates(su.fallback_logits[ru], rows, valid_r, vocab_loc, top_k,
+                                          1.0f, 0.0f, su.stage_vals[ru], su.stage_ids[ru],
+                                          su.local_ids[ru], su.local_vals[ru], s);
+        if (r == 1) {
+            kernels_q4::pack_val_id(su.local_vals[1], su.local_ids[1], su.send_buf1, rows * top_k,
+                                    s, row_off);
+        }
+    };
+
+    auto emit0 = [&] {
+        ar_.broadcast_from_rank0(0, pred_hidden_bf16_dev, nullptr, hidden_bytes, stream);
+        run_rank_topk(0, pred_hidden_bf16_dev, w0, valid0, stream);
+        ar_.gather_to_rank0(0, nullptr, su.peer_buf0, pair_bytes, stream);
+        kernels_q4::pack_topk2_chunks(su.local_vals[0], su.local_ids[0], su.peer_buf0,
+                                      su.merge_vals0, su.merge_ids0, rows, top_k, stream);
+        dflash2::kernels::topk_merge(su.merge_vals0, su.merge_ids0, rows, 2, top_k,
+                                     output_multiplier, pre_cap, cand_ids_out, unary_logits_out,
+                                     stream);
+    };
+    auto emit1 = [&] {
+        ar_.broadcast_from_rank0(1, nullptr, su.recv_hidden1, hidden_bytes, s1);
+        run_rank_topk(1, su.recv_hidden1, w1, valid1, s1);
+        ar_.gather_to_rank0(1, su.send_buf1, nullptr, pair_bytes, s1);
+    };
+
+    const bool capture = use_graph && graphs_enabled_;
+    if (!capture) {
+        tp_worker_.run_pair(
+            [&] {
+                const cuda::ScopedDevice guard(st0.spec.device);
+                emit0();
+            },
+            [&] {
+                const cuda::ScopedDevice guard(st1.spec.device);
+                emit1();
+            });
+        return;
+    }
+
+    uint32_t mult_bits = 0;
+    uint32_t cap_bits = 0;
+    std::memcpy(&mult_bits, &output_multiplier, sizeof(mult_bits));
+    std::memcpy(&cap_bits, &pre_cap, sizeof(cap_bits));
+    const ShardedUnembedKey key{
+        .pred_hidden = pred_hidden_bf16_dev,
+        .cand_ids = cand_ids_out,
+        .unary_logits = unary_logits_out,
+        .stream0 = stream,
+        .rows = rows,
+        .valid_vocab = valid_vocab,
+        .top_k = top_k,
+        .mult_bits = mult_bits,
+        .cap_bits = cap_bits,
+    };
+
+    tp_worker_.run_pair(
+        [&] {
+            const cuda::ScopedDevice guard(st0.spec.device);
+            kernels::dense::ensure_q8_scratch(stream);
+            const auto r = model::capture_or_replay(*su.graphs[0], key, stream, emit0);
+            if (r.status == model::GraphReplay::fallback) emit0();
+        },
+        [&] {
+            const cuda::ScopedDevice guard(st1.spec.device);
+            kernels::dense::ensure_q8_scratch(s1);
+            const auto r = model::capture_or_replay(*su.graphs[1], key, s1, emit1);
+            if (r.status == model::GraphReplay::fallback) emit1();
+        });
+}
+
+void Qwen4Runtime::sharded_lm_head_logits(const __nv_bfloat16* final_h_rank0, int rows,
+                                          float* dst_logits_rank0, Stream stream) const {
+    SEPPIA_CHECK(is_sharded_head() && state_->stages.size() == 2 && tp_logit_link_.has_value(),
+                 "qwen4::sharded_lm_head_logits: requires 2-rank sharded head");
+    SEPPIA_CHECK(final_h_rank0 != nullptr && dst_logits_rank0 != nullptr && rows >= 1 &&
+                     rows <= k_max_decode_m,
+                 "qwen4::sharded_lm_head_logits: invalid arguments");
+    const int vocab_loc = head_vocab_loc();
+    const std::size_t hidden_bytes = static_cast<std::size_t>(rows) *
+                                     static_cast<std::size_t>(model_.hidden) *
+                                     sizeof(__nv_bfloat16);
+    const StageState& st0 = state_->stages[0];
+    const StageState& st1 = state_->stages[1];
+    const Stream s1 = st1.stream.get();
+    float* const shard0_dst = (rows == 1) ? dst_logits_rank0 : st0.dev_logits_shard;
+
+    tp_worker_.run_pair(
+        [&] {
+            const cuda::ScopedDevice guard(st0.spec.device);
+            ar_.broadcast_from_rank0(0, final_h_rank0, nullptr, hidden_bytes, stream);
+            nn::Ctx c0 = nn::Ctx::over(st0.decode_scratch.data(),
+                                       st0.decode_scratch.capacity_bytes(), stream);
+            make_stage_lm_head(0).forward(c0, {final_h_rank0, rows, model_.hidden},
+                                          {shard0_dst, rows, vocab_loc});
+        },
+        [&] {
+            const cuda::ScopedDevice guard(st1.spec.device);
+            ar_.broadcast_from_rank0(1, nullptr, sharded_unembed_.recv_hidden1, hidden_bytes, s1);
+            nn::Ctx c1 = nn::Ctx::over(st1.decode_scratch.data(),
+                                       st1.decode_scratch.capacity_bytes(), s1);
+            make_stage_lm_head(1).forward(
+                c1, {sharded_unembed_.recv_hidden1, rows, model_.hidden},
+                {st1.dev_logits_shard, rows, vocab_loc});
+        });
+
+    const std::size_t shard_bytes =
+        static_cast<std::size_t>(rows) * static_cast<std::size_t>(vocab_loc) * sizeof(float);
+    if (rows == 1) {
+        tp_logit_link_->copy(st1.dev_logits_shard, dst_logits_rank0 + vocab_loc, shard_bytes, s1,
+                             stream);
+    } else {
+        tp_logit_link_->copy(st1.dev_logits_shard, state_->dev_logits_peer, shard_bytes, s1,
+                             stream);
+        const cuda::ScopedDevice guard(st0.spec.device);
+        kernels_q4::interleave_logit_shards(shard0_dst, state_->dev_logits_peer, dst_logits_rank0,
+                                            rows, vocab_loc, stream);
+    }
+}
+
 draft::SharedWeights Qwen4Runtime::shared_drafter_weights() const noexcept {
     draft::SharedWeights sw{};
     if (weights_ != nullptr) {
@@ -599,6 +876,10 @@ draft::SharedWeights Qwen4Runtime::shared_drafter_weights() const noexcept {
         sw.unembed = weights_->lm_head;
         sw.valid_vocab_size = model_.vocab_size;
         sw.embed_on_host = weights_->embed_on_host;
+        if (is_sharded_head()) {
+            sw.sharded_unembed =
+                draft::ShardedUnembedTopk{this, &Qwen4Runtime::sharded_unembed_thunk};
+        }
     }
     return sw;
 }
@@ -1393,6 +1674,50 @@ void Qwen4Runtime::allocate_stage_state(StageState& st, int ctx_tokens) {
         const std::size_t o_hcd = b.add("hc_sd", hc_split_done_b, k_align);
         const std::size_t o_qsa_u = b.add("qsa_union", qsa_union_b, k_align);
 
+        const bool shard_head = is_sharded_head();
+        const int v_loc = head_vocab_loc();
+        const std::size_t shard_logits_b =
+            shard_head
+                ? static_cast<std::size_t>(m_max) * static_cast<std::size_t>(v_loc) * sizeof(float)
+                : 0;
+        const std::size_t o_log_shard =
+            shard_head ? b.add("logits_shard", shard_logits_b, k_align) : 0;
+        const std::size_t o_log_peer =
+            (shard_head && st.head) ? b.add("logits_peer", shard_logits_b, k_align) : 0;
+        const std::size_t o_hbest =
+            shard_head
+                ? b.add("head_best", static_cast<std::size_t>(k_max_decode_m) *
+                                         sizeof(kernels_q4::ValId),
+                        k_align)
+                : 0;
+        const std::size_t o_pbest =
+            (shard_head && st.head)
+                ? b.add("peer_best", static_cast<std::size_t>(k_max_decode_m) *
+                                         sizeof(kernels_q4::ValId),
+                        k_align)
+                : 0;
+        const std::size_t o_vstats =
+            shard_head ? b.add("vstats", sizeof(kernels_q4::ShardedVerifyStats), k_align) : 0;
+        const std::size_t o_pvstats =
+            (shard_head && st.head)
+                ? b.add("pvstats", sizeof(kernels_q4::ShardedVerifyStats), k_align)
+                : 0;
+        const std::size_t o_rinfo =
+            shard_head ? b.add("rinfo", sizeof(kernels_q4::ShardedRejectInfo), k_align) : 0;
+        const std::size_t o_pcfg =
+            shard_head ? b.add("pen_cfg", 4u * sizeof(float), k_align) : 0;
+        const std::size_t shard_pstate_b =
+            (shard_head && !st.head) ? static_cast<std::size_t>(v_loc) * sizeof(uint32_t) : 0;
+        const std::size_t o_spstate =
+            (shard_head && !st.head) ? b.add("shard_pstate", shard_pstate_b, k_align) : 0;
+        const std::size_t o_sptok =
+            (shard_head && !st.head)
+                ? b.add("shard_ptok",
+                        static_cast<std::size_t>(std::max<int>(State::k_penalty_chunk, m_max)) *
+                            sizeof(int32_t),
+                        k_align)
+                : 0;
+
         st.fixed_io_arena.resize(b.finish());
         st.dev_batch_input = reinterpret_cast<BatchInputStageSlot*>(st.fixed_io_arena.at(o_bin));
         st.dev_batch_commit = reinterpret_cast<BatchCommitStageSlot*>(st.fixed_io_arena.at(o_bcm));
@@ -1462,6 +1787,33 @@ void Qwen4Runtime::allocate_stage_state(StageState& st, int ctx_tokens) {
                 reinterpret_cast<int32_t*>(st.fixed_io_arena.at(o_ptok_buf));
             state_->dev_taps =
                 taps_b > 0 ? reinterpret_cast<uint16_t*>(st.fixed_io_arena.at(o_taps)) : nullptr;
+        }
+        if (shard_head) {
+            st.dev_logits_shard = reinterpret_cast<float*>(st.fixed_io_arena.at(o_log_shard));
+            st.dev_head_best =
+                reinterpret_cast<kernels_q4::ValId*>(st.fixed_io_arena.at(o_hbest));
+            st.dev_verify_stats =
+                reinterpret_cast<kernels_q4::ShardedVerifyStats*>(st.fixed_io_arena.at(o_vstats));
+            st.dev_reject_info =
+                reinterpret_cast<kernels_q4::ShardedRejectInfo*>(st.fixed_io_arena.at(o_rinfo));
+            st.dev_pen_cfg = reinterpret_cast<float*>(st.fixed_io_arena.at(o_pcfg));
+            CUDA_CHECK(cudaMemsetAsync(st.dev_pen_cfg, 0, 4u * sizeof(float), s));
+            if (st.head) {
+                state_->dev_logits_peer =
+                    reinterpret_cast<float*>(st.fixed_io_arena.at(o_log_peer));
+                st.dev_peer_best =
+                    reinterpret_cast<kernels_q4::ValId*>(st.fixed_io_arena.at(o_pbest));
+                st.dev_peer_verify_stats = reinterpret_cast<kernels_q4::ShardedVerifyStats*>(
+                    st.fixed_io_arena.at(o_pvstats));
+                st.dev_penalty_state = state_->dev_penalty_state;
+                st.dev_penalty_tokens = state_->dev_penalty_tokens;
+            } else {
+                st.dev_penalty_state =
+                    reinterpret_cast<uint32_t*>(st.fixed_io_arena.at(o_spstate));
+                st.dev_penalty_tokens =
+                    reinterpret_cast<int32_t*>(st.fixed_io_arena.at(o_sptok));
+                CUDA_CHECK(cudaMemsetAsync(st.dev_penalty_state, 0, shard_pstate_b, s));
+            }
         }
     }
 
@@ -1548,6 +1900,7 @@ void Qwen4Runtime::allocate_state(int ctx_tokens) {
         const std::size_t o_pen_tok =
             pb.add("pen_tok",
                    static_cast<std::size_t>(State::k_penalty_chunk) * sizeof(int32_t), k_align);
+        const std::size_t o_pen_cfg = pb.add("pen_cfg", 4u * sizeof(float), k_align);
         const std::size_t io_pinned_bytes = pb.finish();
 
         auto pinned = cuda::try_pin(io_pinned_bytes);
@@ -1572,6 +1925,7 @@ void Qwen4Runtime::allocate_state(int ctx_tokens) {
             reinterpret_cast<BatchCommitStageSlot*>(p + o_bcm_ring);
         state_->batch_commit_ring_slot = 0;
         state_->host_penalty_tokens_pinned = reinterpret_cast<int32_t*>(p + o_pen_tok);
+        state_->host_pen_cfg_pinned = reinterpret_cast<float*>(p + o_pen_cfg);
         if (state_->ckpt_meta_h2d_pending && state_->ckpt_meta_h2d_done) {
             state_->ckpt_meta_h2d_done.sync();
         }
@@ -1659,6 +2013,16 @@ void Qwen4Runtime::allocate_stage_scratch(StageState& st) {
     for (std::size_t i = 0; i < segments_.size(); ++i) {
         if (!is_tp() && segments_[i].stage != st.stage_idx) continue;
         auto measure_case = [&](int m_tokens, int b_bucket, bool record_snaps, bool sparse_qsa) {
+            if (is_sharded_head() && b_bucket == 0) {
+                for (const HeadMode hm : {HeadMode::sharded_logits, HeadMode::sharded_argmax}) {
+                    nn::Ctx m = nn::Ctx::measure();
+                    emit_decode_segment(m, st, segments_[i], m_tokens, record_snaps, sparse_qsa,
+                                        sparse_qsa ? state_->max_qsa_blocks : 0, b_bucket, hm,
+                                        false);
+                    decode_bytes = std::max(decode_bytes, m.total_bytes());
+                }
+                return;
+            }
             nn::Ctx m = nn::Ctx::measure();
             emit_decode_segment(m, st, segments_[i], m_tokens, record_snaps, sparse_qsa,
                                 sparse_qsa ? state_->max_qsa_blocks : 0, b_bucket);
@@ -1705,17 +2069,18 @@ void Qwen4Runtime::allocate_stage_scratch(StageState& st) {
                   next_layer_norm_w(st, il, st.spec.layer_end, false), false, 0, nullptr, nullptr,
                   true, false, false, nullptr);
     }
-    if (st.head) {
-        if (tap_slot_[static_cast<std::size_t>(model_.num_layers - 1)] >= 0) {
+    if (st.head || is_sharded_head()) {
+        const HcWeights& stage_hc_head = weights_->stages[static_cast<std::size_t>(st.stage_idx)].hc_head;
+        if (st.head && tap_slot_[static_cast<std::size_t>(model_.num_layers - 1)] >= 0) {
             bool dummy_q8 = false;
-            (void)run_hc_mix(mp, weights_->hc_head, hc_state, {}, nullptr, false, false, nullptr,
+            (void)run_hc_mix(mp, stage_hc_head, hc_state, {}, nullptr, false, false, nullptr,
                              0, -1, dummy_q8);
         }
         auto last_hc = mp.alloc<__nv_bfloat16>(1, hc_dim);
         bool dummy_q8 = false;
-        auto final_h = run_hc_mix(mp, weights_->hc_head, last_hc, {}, nullptr, false, false,
+        auto final_h = run_hc_mix(mp, stage_hc_head, last_hc, {}, nullptr, false, false,
                                   nullptr, 0, -1, dummy_q8);
-        make_lm_head().forward(mp, final_h, {nullptr, 1, model_.vocab_size});
+        make_stage_lm_head(st.stage_idx).forward(mp, final_h, {nullptr, 1, head_vocab_loc()});
     }
     st.prefill_scratch.resize(std::max(mp.total_bytes(), std::size_t{4096}));
 }

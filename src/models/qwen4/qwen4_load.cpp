@@ -1432,11 +1432,30 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
         const cuda::ScopedDevice head_guard(stages[head_stage].device);
         w->head_embed = head_ld.dense(embed_name, vocab, hidden, weights::DenseFormat::bf16);
     }
-    {
+    const bool shard_head = (n_stages == 2) && (stages[0].tp_size == 2) &&
+                            can_shard_head(model, stages[0].tp_size);
+    if (shard_head) {
+        const int vocab_loc = vocab / stages[0].tp_size;
+        for (std::size_t s = 0; s < n_stages; ++s) {
+            const cuda::ScopedDevice sg(stages[s].device);
+            Loader& ld = *loaders[s];
+            const std::array<SliceRange, 1> head_arr{
+                SliceRange{stages[s].rank * vocab_loc, vocab_loc}};
+            w->stages[s].hc_head =
+                load_hc(ld, "output_hc", ld.hf_prefix() + "hyper_connection_mixer.", hc_count,
+                        hidden, hc_lowrank, false);
+            w->stages[s].lm_head =
+                ld.dense_rows(head_name, vocab, hidden, head_arr, cfg.policy.head);
+        }
+        w->hc_head = w->stages[head_stage].hc_head;
+        w->lm_head = w->stages[head_stage].lm_head;
+    } else {
         const cuda::ScopedDevice head_guard(stages[head_stage].device);
         w->hc_head = load_hc(head_ld, "output_hc", head_ld.hf_prefix() + "hyper_connection_mixer.",
                              hc_count, hidden, hc_lowrank, false);
         w->lm_head = head_ld.dense(head_name, vocab, hidden, cfg.policy.head);
+        w->stages[head_stage].hc_head = w->hc_head;
+        w->stages[head_stage].lm_head = w->lm_head;
     }
 
     w->resolved_policy.wproj.resize(static_cast<std::size_t>(model.num_layers), dense_fmt);

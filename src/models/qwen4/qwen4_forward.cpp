@@ -170,6 +170,14 @@ nn::LmHead Qwen4Runtime::make_lm_head() const noexcept {
     return head;
 }
 
+nn::LmHead Qwen4Runtime::make_stage_lm_head(int stage_idx) const noexcept {
+    nn::LmHead head{};
+    head.w = weights_->stages[static_cast<std::size_t>(stage_idx)].lm_head;
+    head.facts = &cfg_.facts;
+    head.paths = &cfg_.profile.precision.paths;
+    return head;
+}
+
 int Qwen4Runtime::prefill_chunk_cap() const noexcept {
     int cap = std::max(1, std::min(cfg_.profile.prefill_chunk_tokens, 2048));
     if (state_->has_ple) {
@@ -427,7 +435,7 @@ const float* Qwen4Runtime::next_layer_norm_w(const StageState& st, int layer_idx
         return nlw.has_ple ? nullptr : nlw.hc_attn.norm;
     }
     if (next == model_.num_layers && fuse_head_norm) {
-        return weights_->hc_head.norm;
+        return weights_->stages[static_cast<std::size_t>(st.stage_idx)].hc_head.norm;
     }
     return nullptr;
 }
@@ -441,7 +449,8 @@ bool Qwen4Runtime::next_layer_wants_hc_q8(const StageState& st, int layer_idx, i
         return !nlw.has_ple && hc_down_is_dp4a(nlw.hc_attn, tokens);
     }
     if (next == model_.num_layers && fuse_head_norm) {
-        return hc_down_is_dp4a(weights_->hc_head, tokens);
+        return hc_down_is_dp4a(weights_->stages[static_cast<std::size_t>(st.stage_idx)].hc_head,
+                               tokens);
     }
     return false;
 }
@@ -2255,7 +2264,8 @@ void Qwen4Runtime::seal_committed_blocks(int committed_pos) {
 
 void Qwen4Runtime::emit_decode_segment(nn::Ctx& c, const StageState& st, const DecodeSegment& seg,
                                        int m, bool record_snapshots, bool sparse_qsa,
-                                       int qsa_block_bucket, int b_bucket) const {
+                                       int qsa_block_bucket, int b_bucket, HeadMode head_mode,
+                                       bool with_penalty) const {
     const int hidden = model_.hidden;
     const int hc_count = model_.hc_count > 0 ? model_.hc_count : k_hc_count;
     const int hc_dim = hc_count * hidden;
@@ -2290,7 +2300,8 @@ void Qwen4Runtime::emit_decode_segment(nn::Ctx& c, const StageState& st, const D
     bool hc_norm_valid = false;
     bool hc_q8_valid = false;
     uint16_t* const taps = st.head ? state_->dev_taps : nullptr;
-    const bool fuse_head = seg.last && st.head;
+    const bool shard_head = is_sharded_head();
+    const bool fuse_head = seg.last && (st.head || shard_head);
     const int64_t* const pos_dev = batched ? nullptr : st.dev_pos;
     for (int il = seg.begin; il < seg.end; ++il) {
         run_layer(c, st, il, hc_state, hc_norm, hc_norm_valid, hc_q8_valid,
@@ -2301,15 +2312,84 @@ void Qwen4Runtime::emit_decode_segment(nn::Ctx& c, const StageState& st, const D
     }
     if (!fuse_head) return;
 
+    const HcWeights& stage_hc_head =
+        weights_->stages[static_cast<std::size_t>(st.stage_idx)].hc_head;
     const int last_slot = tap_slot_[static_cast<std::size_t>(model_.num_layers - 1)];
-    uint16_t* const head_taps = (last_slot >= 0) ? state_->dev_taps : nullptr;
+    uint16_t* const head_taps = (st.head && last_slot >= 0) ? state_->dev_taps : nullptr;
     bool dummy_q8 = false;
-    auto final_h = run_hc_mix(c, weights_->hc_head, hc_state,
+    auto final_h = run_hc_mix(c, stage_hc_head, hc_state,
                               hc_norm_valid ? nn::Tensor<const __nv_bfloat16>(hc_norm)
                                             : nn::Tensor<const __nv_bfloat16>{},
                               nullptr, hc_q8_valid, false, head_taps, num_taps_, last_slot,
                               dummy_q8, &st);
-    make_lm_head().forward(c, final_h, {state_->dev_logits, m, model_.vocab_size});
+    if (!shard_head) {
+        make_lm_head().forward(c, final_h, {state_->dev_logits, m, model_.vocab_size});
+        return;
+    }
+
+    const int vocab_loc = head_vocab_loc();
+    const int32_t row_off = st.spec.rank * vocab_loc;
+    if (head_mode == HeadMode::sharded_argmax) {
+        const weights::Dense& hw =
+            weights_->stages[static_cast<std::size_t>(st.stage_idx)].lm_head;
+        auto hsc = c.scope();
+        if (kernels::dense::supports_gemv_topk(hw, m, 1)) {
+            const int n_blocks = kernels::dense::gemv_topk_blocks(vocab_loc);
+            auto stage_vals = c.alloc<float>(m, n_blocks);
+            auto stage_ids = c.alloc<int32_t>(m, n_blocks);
+            if (!c.is_measuring()) {
+                kernels::dense::GemvTopkPenalty pen_arg{};
+                if (with_penalty) {
+                    pen_arg.state = st.dev_penalty_state;
+                    pen_arg.draft_tokens = (m > 1) ? (st.dev_tokens + 1) : nullptr;
+                    pen_arg.params_dev = st.dev_pen_cfg;
+                }
+                kernels::dense::gemv_topk(final_h.data, m, hidden, hw, vocab_loc, 1,
+                                          stage_vals.data, stage_ids.data, cfg_.facts,
+                                          cfg_.profile.precision.paths, c.stream, row_off,
+                                          with_penalty ? &pen_arg : nullptr);
+                kernels_q4::reduce_topk1_shard(stage_vals.data, stage_ids.data, m, n_blocks,
+                                               st.dev_head_best, c.stream);
+            }
+        } else {
+            make_stage_lm_head(st.stage_idx).forward(c, final_h, {st.dev_logits_shard, m, vocab_loc});
+            if (!c.is_measuring()) {
+                kernels_q4::argmax_shard_with_val(
+                    st.dev_logits_shard, m, vocab_loc, row_off,
+                    with_penalty ? st.dev_penalty_state : nullptr,
+                    (with_penalty && m > 1) ? (st.dev_tokens + 1) : nullptr,
+                    with_penalty ? st.dev_pen_cfg : nullptr, st.dev_head_best, c.stream);
+            }
+        }
+        if (!c.is_measuring()) {
+            const std::size_t best_bytes = static_cast<std::size_t>(m) * sizeof(kernels_q4::ValId);
+            if (st.spec.rank == 1) {
+                ar_.gather_to_rank0(1, st.dev_head_best, nullptr, best_bytes, c.stream);
+            } else {
+                ar_.gather_to_rank0(0, nullptr, st.dev_peer_best, best_bytes, c.stream);
+                kernels_q4::reduce_sharded_argmax2(st.dev_head_best, st.dev_peer_best, m,
+                                                   state_->dev_argmax, c.stream);
+            }
+        }
+        return;
+    }
+
+    make_stage_lm_head(st.stage_idx).forward(c, final_h, {st.dev_logits_shard, m, vocab_loc});
+}
+
+void Qwen4Runtime::gather_sharded_logits(int m, float* dst_logits_rank0) {
+    SEPPIA_CHECK(is_sharded_head() && tp_logit_link_.has_value() && state_->stages.size() == 2,
+                 "qwen4::gather_sharded_logits: requires 2-rank sharded head");
+    const StageState& st0 = state_->stages[0];
+    const StageState& st1 = state_->stages[1];
+    const int vocab_loc = head_vocab_loc();
+    const std::size_t shard_bytes =
+        static_cast<std::size_t>(m) * static_cast<std::size_t>(vocab_loc) * sizeof(float);
+    tp_logit_link_->copy(st1.dev_logits_shard, state_->dev_logits_peer, shard_bytes,
+                         st1.stream.get(), st0.stream.get());
+    const cuda::ScopedDevice guard(st0.spec.device);
+    kernels_q4::interleave_logit_shards(st0.dev_logits_shard, state_->dev_logits_peer,
+                                        dst_logits_rank0, m, vocab_loc, st0.stream.get());
 }
 
 void Qwen4Runtime::transfer_hc(int from_stage, int rows) {
@@ -2326,7 +2406,8 @@ void Qwen4Runtime::transfer_hc(int from_stage, int rows) {
 void Qwen4Runtime::run_decode_segment(StageState& st, int seg_index, const DecodeSegment& seg,
                                       int m, bool use_graph, bool record_snapshots, bool sparse_qsa,
                                       int qsa_block_bucket, bool& graph_ok,
-                                      const char*& graph_err, int b_bucket) {
+                                      const char*& graph_err, int b_bucket, HeadMode head_mode,
+                                      bool with_penalty) {
     const cuda::ScopedDevice guard(st.spec.device);
     const int iv = model_.full_attn_interval > 0 ? model_.full_attn_interval : k_full_interval;
     bool has_full = false;
@@ -2338,6 +2419,11 @@ void Qwen4Runtime::run_decode_segment(StageState& st, int seg_index, const Decod
     }
     const bool seg_sparse = has_full && sparse_qsa;
     const int seg_qsa_bucket = seg_sparse ? qsa_block_bucket : 0;
+    HeadMode eff_head = seg.last ? head_mode : HeadMode::full_logits;
+    if (is_sharded_head() && seg.last && eff_head == HeadMode::full_logits) {
+        eff_head = HeadMode::sharded_logits;
+    }
+    const bool eff_pen = (seg.last && eff_head == HeadMode::sharded_argmax) ? with_penalty : false;
     if (use_graph) {
         kernels::dense::ensure_q8_scratch(st.stream.get());
         if (st.aux_stream) kernels::dense::ensure_q8_scratch(st.aux_stream.get());
@@ -2345,7 +2431,8 @@ void Qwen4Runtime::run_decode_segment(StageState& st, int seg_index, const Decod
     auto emit = [&] {
         nn::Ctx c = nn::Ctx::over(st.decode_scratch.data(), st.decode_scratch.capacity_bytes(),
                                   st.stream.get());
-        emit_decode_segment(c, st, seg, m, record_snapshots, seg_sparse, seg_qsa_bucket, b_bucket);
+        emit_decode_segment(c, st, seg, m, record_snapshots, seg_sparse, seg_qsa_bucket, b_bucket,
+                            eff_head, eff_pen);
     };
     if (!use_graph) {
         emit();
@@ -2355,8 +2442,10 @@ void Qwen4Runtime::run_decode_segment(StageState& st, int seg_index, const Decod
             .part = seg_index,
             .qsa_block_bucket = seg_qsa_bucket,
             .b_bucket = static_cast<uint8_t>(b_bucket),
+            .head_mode = eff_head,
             .snapshots = record_snapshots,
             .sparse_qsa = seg_sparse,
+            .with_penalty = eff_pen,
         };
         const auto r = model::capture_or_replay(*st.graphs, key, st.stream.get(), emit);
         if (r.status == model::GraphReplay::fallback) {
@@ -2457,6 +2546,7 @@ const float* Qwen4Runtime::run_decode_batch_impl(int b_bucket, int m_stride,
             }
             if (static_cast<int>(i) == ple_split_segment_) stage_ple_now();
         }
+        if (is_sharded_head()) gather_sharded_logits(m_total, state_->dev_logits);
         check_allreduce();
     } else {
         for (std::size_t i = 0; i < segments_.size(); ++i) {
@@ -2493,7 +2583,8 @@ const float* Qwen4Runtime::run_decode_batch_impl(int b_bucket, int m_stride,
     return state_->dev_logits;
 }
 
-const float* Qwen4Runtime::run_decode_impl(int m, bool allow_graph, bool record_snapshots) {
+const float* Qwen4Runtime::run_decode_impl(int m, bool allow_graph, bool record_snapshots,
+                                           HeadMode head_mode, bool with_penalty) {
     SEPPIA_CHECK(m >= 1 && m <= k_max_decode_m, "qwen4: decode width out of range");
     check_allreduce();
 
@@ -2540,16 +2631,19 @@ const float* Qwen4Runtime::run_decode_impl(int m, bool allow_graph, bool record_
                 [&] {
                     run_decode_segment(state_->stages[0], static_cast<int>(i), seg, m, use_graph,
                                        record_snapshots, sparse_qsa, qsa_block_bucket, ok0, err0,
-                                       0);
+                                       0, head_mode, with_penalty);
                 },
                 [&] {
                     run_decode_segment(state_->stages[1], static_cast<int>(i), seg, m, use_graph,
                                        record_snapshots, sparse_qsa, qsa_block_bucket, ok1, err1,
-                                       0);
+                                       0, head_mode, with_penalty);
                 });
             graph_ok = graph_ok && ok0 && ok1;
             if (graph_err == nullptr) graph_err = err0 ? err0 : err1;
             if (static_cast<int>(i) == ple_split_segment_) stage_ple_now();
+        }
+        if (is_sharded_head() && head_mode == HeadMode::full_logits) {
+            gather_sharded_logits(m, state_->dev_logits);
         }
         check_allreduce();
     } else {
@@ -2557,7 +2651,8 @@ const float* Qwen4Runtime::run_decode_impl(int m, bool allow_graph, bool record_
             const DecodeSegment& seg = segments_[i];
             StageState& st = state_->stages[static_cast<std::size_t>(seg.stage)];
             run_decode_segment(st, static_cast<int>(i), seg, m, use_graph, record_snapshots,
-                               sparse_qsa, qsa_block_bucket, graph_ok, graph_err, 0);
+                               sparse_qsa, qsa_block_bucket, graph_ok, graph_err, 0,
+                               HeadMode::full_logits, false);
             if (static_cast<int>(i) == ple_split_segment_) stage_ple_now();
             if (i + 1 < segments_.size() && segments_[i + 1].stage != segments_[i].stage) {
                 transfer_hc(segments_[i].stage, m);
@@ -2912,25 +3007,62 @@ PrefillResult Qwen4Runtime::prefill(const PrefillRequest& req, draft::Drafter* d
             }
 
             {
-                const cuda::ScopedDevice guard(st0.spec.device);
                 const int last_slot = tap_slot_[static_cast<std::size_t>(model_.num_layers - 1)];
                 if (record_taps && last_slot >= 0) {
+                    const cuda::ScopedDevice guard(st0.spec.device);
                     bool dummy_q8 = false;
-                    (void)run_hc_mix(c0, weights_->hc_head, hc_state0, {}, nullptr, false,
+                    (void)run_hc_mix(c0, weights_->stages[0].hc_head, hc_state0, {}, nullptr, false,
                                      false, taps0.data, num_taps_, last_slot, dummy_q8, &st0);
                 }
 
                 if (done + n == total) {
-                    auto last_hc = c0.alloc<__nv_bfloat16>(1, hc_dim);
-                    kernels_q4::select_row_bf16(hc_state0.data, n - 1, hc_dim, last_hc.data,
-                                                c0.stream);
-                    bool dummy_q8 = false;
-                    auto final_h = run_hc_mix(c0, weights_->hc_head, last_hc, {}, nullptr,
-                                              false, false, nullptr, 0, -1, dummy_q8, &st0);
-                    make_lm_head().forward(c0, final_h, {state_->dev_logits, 1, model_.vocab_size});
+                    if (is_sharded_head()) {
+                        const int vocab_loc = head_vocab_loc();
+                        tp_worker_.run_pair(
+                            [&] {
+                                const cuda::ScopedDevice guard(st0.spec.device);
+                                auto last_hc = c0.alloc<__nv_bfloat16>(1, hc_dim);
+                                kernels_q4::select_row_bf16(hc_state0.data, n - 1, hc_dim,
+                                                            last_hc.data, c0.stream);
+                                bool dummy_q8 = false;
+                                auto final_h =
+                                    run_hc_mix(c0, weights_->stages[0].hc_head, last_hc, {},
+                                               nullptr, false, false, nullptr, 0, -1, dummy_q8,
+                                               &st0);
+                                make_stage_lm_head(0).forward(
+                                    c0, final_h, {state_->dev_logits, 1, vocab_loc});
+                            },
+                            [&] {
+                                const cuda::ScopedDevice guard(st1.spec.device);
+                                auto last_hc = c1.alloc<__nv_bfloat16>(1, hc_dim);
+                                kernels_q4::select_row_bf16(hc_state1.data, n - 1, hc_dim,
+                                                            last_hc.data, c1.stream);
+                                bool dummy_q8 = false;
+                                auto final_h =
+                                    run_hc_mix(c1, weights_->stages[1].hc_head, last_hc, {},
+                                               nullptr, false, false, nullptr, 0, -1, dummy_q8,
+                                               &st1);
+                                make_stage_lm_head(1).forward(
+                                    c1, final_h, {st1.dev_logits_shard, 1, vocab_loc});
+                            });
+                        tp_logit_link_->copy(st1.dev_logits_shard, state_->dev_logits + vocab_loc,
+                                             static_cast<std::size_t>(vocab_loc) * sizeof(float),
+                                             st1.stream.get(), st0.stream.get());
+                    } else {
+                        const cuda::ScopedDevice guard(st0.spec.device);
+                        auto last_hc = c0.alloc<__nv_bfloat16>(1, hc_dim);
+                        kernels_q4::select_row_bf16(hc_state0.data, n - 1, hc_dim, last_hc.data,
+                                                    c0.stream);
+                        bool dummy_q8 = false;
+                        auto final_h = run_hc_mix(c0, weights_->hc_head, last_hc, {}, nullptr,
+                                                  false, false, nullptr, 0, -1, dummy_q8, &st0);
+                        make_lm_head().forward(c0, final_h,
+                                               {state_->dev_logits, 1, model_.vocab_size});
+                    }
                 }
 
                 if (active_drafter != nullptr) {
+                    const cuda::ScopedDevice guard(st0.spec.device);
                     const uint16_t* tap_ptr =
                         record_taps ? taps0.data
                                     : (wants_raw_hc_

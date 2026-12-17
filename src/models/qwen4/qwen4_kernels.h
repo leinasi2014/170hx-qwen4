@@ -244,4 +244,80 @@ void mtp_add_broadcast_bf16(const __nv_bfloat16* h_proj, const __nv_bfloat16* e_
                             __nv_bfloat16* out, int tokens, int hidden, int hc_count,
                             cudaStream_t stream);
 
+struct alignas(8) ValId {
+    float val = 0.0f;
+    int32_t id = 0x7FFFFFFF;
+};
+static_assert(sizeof(ValId) == 8 && alignof(ValId) == 8);
+static_assert(std::is_trivially_copyable_v<ValId>);
+static_assert(!std::is_polymorphic_v<ValId>);
+
+struct alignas(16) ShardedVerifyStats {
+    float row_max[k_max_lane_m]{};
+    float row_sum[k_max_lane_m]{};
+    float draft_z[k_max_lane_m]{};
+    int32_t has_draft[k_max_lane_m]{};
+};
+static_assert(sizeof(ShardedVerifyStats) == 128 && alignof(ShardedVerifyStats) == 16);
+static_assert(std::is_trivially_copyable_v<ShardedVerifyStats>);
+static_assert(!std::is_polymorphic_v<ShardedVerifyStats>);
+
+struct alignas(16) ShardedRejectInfo {
+    int32_t accepted = 0;
+    int32_t reject_tok = -1;
+    int32_t pad[2]{};
+};
+static_assert(sizeof(ShardedRejectInfo) == 16 && alignof(ShardedRejectInfo) == 16);
+static_assert(std::is_trivially_copyable_v<ShardedRejectInfo>);
+static_assert(!std::is_polymorphic_v<ShardedRejectInfo>);
+
+void reduce_topk1_shard(const float* stage_vals, const int32_t* stage_ids, int rows, int n_blocks,
+                        ValId* out_best, cudaStream_t stream);
+
+void argmax_shard_with_val(const float* logits_shard, int rows, int vocab_loc, int32_t row_offset,
+                           const uint32_t* pen_state, const int32_t* draft_tokens,
+                           const float* pen_cfg_dev, ValId* out_best, cudaStream_t stream);
+
+void reduce_sharded_argmax2(const ValId* best0, const ValId* best1, int rows, int32_t* out_argmax,
+                            cudaStream_t stream);
+
+void sharded_mark_prompt_tokens(uint32_t* pen_state, int vocab_loc, int32_t row_offset,
+                                const int32_t* tokens_dev, int count, cudaStream_t stream);
+
+void sharded_add_generated_tokens(uint32_t* pen_state, int vocab_loc, int32_t row_offset,
+                                  const int32_t* tokens_dev, int count, cudaStream_t stream);
+
+void sharded_apply_penalties(float* logits_shard, int rows, int vocab_loc, int32_t row_offset,
+                             const uint32_t* pen_state, const int32_t* draft_tokens,
+                             const float* pen_cfg_dev, cudaStream_t stream);
+
+void sharded_verify_stats(const float* logits_shard, int rows, int vocab_loc, int32_t row_offset,
+                          const int32_t* drafts_dev, int n_drafts, float inv_t,
+                          ShardedVerifyStats* out_stats, cudaStream_t stream);
+
+void sharded_verify_decide(const ShardedVerifyStats* stats0, const ShardedVerifyStats* stats1,
+                           const int32_t* drafts_dev, const int32_t* count_dev, int n_cap,
+                           int vocab, uint64_t seed, uint64_t u_counter,
+                           ShardedRejectInfo* out_info, int32_t* out_accepted_dev,
+                           cudaStream_t stream);
+
+void sharded_gumbel_max(const float* logits_shard, int vocab_loc, int32_t row_offset,
+                        const ShardedRejectInfo* reject_info_dev, int fixed_row, float inv_t,
+                        uint64_t seed, uint64_t counter, ValId* out_best, cudaStream_t stream);
+
+void sharded_verify_finalize_next(const ValId* best0, const ValId* best1,
+                                  const ShardedRejectInfo* reject_info_dev, int32_t* out_next_dev,
+                                  cudaStream_t stream);
+
+void interleave_logit_shards(const float* shard0, const float* shard1, float* dst, int rows,
+                             int vocab_loc, cudaStream_t stream);
+
+void pack_val_id(const float* vals, const int32_t* ids, ValId* out, int count, cudaStream_t stream,
+                 int32_t id_offset = 0);
+
+void fill_empty_val_id(ValId* out, int count, cudaStream_t stream);
+
+void pack_topk2_chunks(const float* vals0, const int32_t* ids0, const ValId* peer1, float* out_vals,
+                       int32_t* out_ids, int rows, int top_k, cudaStream_t stream);
+
 }

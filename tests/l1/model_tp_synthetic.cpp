@@ -1160,6 +1160,89 @@ void compare_dflash2_generation(const char* fmt_tag, const std::filesystem::path
     std::printf(", spec rounds=%d accepted=%d\n", rounds, accepted);
 }
 
+void compare_sharded_penalties_and_temp(const char* fmt_tag, const std::filesystem::path& path,
+                                        const std::filesystem::path& dflash_dir,
+                                        AllReduceMode ar_mode, bool force_bf16_dense) {
+    const std::vector<int32_t> prompt = synth_ids(271, 180);
+
+    auto make_opt = [&](bool tp, bool use_dflash) {
+        Options opt = synthetic_options(path, true, tp, ar_mode, force_bf16_dense);
+        if (use_dflash) {
+            opt.overrides.drafter = draft::Kind::dflash2;
+            opt.drafter.weights_path = dflash_dir;
+            opt.drafter.max_tokens = k_dflash_block_size - 1;
+            opt.drafter.min_confidence = 0.0f;
+            opt.drafter.min_confidence_explicit = true;
+        }
+        return opt;
+    };
+
+    Sampling greedy_pen{};
+    greedy_pen.temperature = 0.0f;
+    greedy_pen.repetition_penalty = 1.25f;
+    greedy_pen.frequency_penalty = 0.3f;
+    greedy_pen.presence_penalty = 0.2f;
+
+    {
+        auto eng_single = open_engine(make_opt(false, false));
+        auto eng_tp = open_engine(make_opt(true, false));
+        const GenOut r_single = run_generate(*eng_single, prompt, 20, greedy_pen);
+        perf::state().reset();
+        const GenOut r_tp = run_generate(*eng_tp, prompt, 20, greedy_pen);
+        SEPPIA_TEST_CHECK(perf::state().decode_graph.seen && !perf::state().decode_graph.off);
+        SEPPIA_TEST_CHECK(r_tp.tokens == r_single.tokens);
+    }
+
+    {
+        auto eng_single = open_engine(make_opt(false, true));
+        auto eng_tp = open_engine(make_opt(true, true));
+        const GenOut r_single = run_generate(*eng_single, prompt, 20, greedy_pen);
+        perf::state().reset();
+        const GenOut r_tp = run_generate(*eng_tp, prompt, 20, greedy_pen);
+        SEPPIA_TEST_CHECK(perf::state().spec_graph.seen && !perf::state().spec_graph.off);
+        SEPPIA_TEST_CHECK(r_tp.tokens == r_single.tokens);
+    }
+
+    Sampling temp_plain{};
+    temp_plain.temperature = 0.8f;
+    temp_plain.top_p = 1.0f;
+    temp_plain.seed = 42ULL;
+    temp_plain.repetition_penalty = 1.15f;
+    temp_plain.frequency_penalty = 0.1f;
+
+    {
+        auto eng_tp = open_engine(make_opt(true, false));
+        perf::state().reset();
+        const GenOut a = run_generate(*eng_tp, prompt, 20, temp_plain);
+        SEPPIA_TEST_CHECK(perf::state().decode_graph.seen && !perf::state().decode_graph.off);
+        const GenOut b = run_generate(*eng_tp, prompt, 20, temp_plain);
+        SEPPIA_TEST_EQ(a.tokens.size(), std::size_t{20});
+        SEPPIA_TEST_CHECK(a.tokens == b.tokens);
+        for (int32_t t : a.tokens) SEPPIA_TEST_CHECK(t >= 0 && t < k_vocab);
+    }
+
+    {
+        auto eng_tp = open_engine(make_opt(true, true));
+        perf::state().reset();
+        const GenOut a = run_generate(*eng_tp, prompt, 20, temp_plain);
+        SEPPIA_TEST_CHECK(perf::state().spec_graph.seen && !perf::state().spec_graph.off);
+        const GenOut b = run_generate(*eng_tp, prompt, 20, temp_plain);
+        SEPPIA_TEST_EQ(a.tokens.size(), std::size_t{20});
+        SEPPIA_TEST_CHECK(a.tokens == b.tokens);
+        for (int32_t t : a.tokens) SEPPIA_TEST_CHECK(t >= 0 && t < k_vocab);
+
+        Sampling temp_trunc = temp_plain;
+        temp_trunc.top_k = 40;
+        temp_trunc.top_p = 0.9f;
+        const GenOut c = run_generate(*eng_tp, prompt, 16, temp_trunc);
+        const GenOut d = run_generate(*eng_tp, prompt, 16, temp_trunc);
+        SEPPIA_TEST_EQ(c.tokens.size(), std::size_t{16});
+        SEPPIA_TEST_CHECK(c.tokens == d.tokens);
+    }
+    std::printf("PASS [%s] sharded penalties + temp>0 (plain + dflash2 + trunc fallback)\n",
+                fmt_tag);
+}
+
 void run_format_suite(const char* fmt_tag, const std::filesystem::path& path,
                       const std::filesystem::path& dflash_dir, AllReduceMode primary_ar,
                       bool force_bf16_dense) {
@@ -1169,6 +1252,7 @@ void run_format_suite(const char* fmt_tag, const std::filesystem::path& path,
     compare_taps_and_spec_rollback(fmt_tag, path, primary_ar, force_bf16_dense);
     compare_dflash2_generation(fmt_tag, path, dflash_dir, true, primary_ar, force_bf16_dense,
                                greedy);
+    compare_sharded_penalties_and_temp(fmt_tag, path, dflash_dir, primary_ar, force_bf16_dense);
 }
 
 }

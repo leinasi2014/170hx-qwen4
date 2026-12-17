@@ -63,12 +63,30 @@ struct Proposal {
     int host_count = -1;
 };
 
+struct ShardedUnembedTopk {
+    using Fn = void (*)(const void* ctx, const void* pred_hidden_bf16_dev, int rows,
+                        int valid_vocab, int top_k, float output_multiplier, float pre_cap,
+                        int32_t* cand_ids_out, float* unary_logits_out, Stream stream,
+                        bool use_graph);
+    const void* ctx = nullptr;
+    Fn fn = nullptr;
+
+    explicit operator bool() const noexcept { return fn != nullptr; }
+    void operator()(const void* pred_hidden_bf16_dev, int rows, int valid_vocab, int top_k,
+                    float output_multiplier, float pre_cap, int32_t* cand_ids_out,
+                    float* unary_logits_out, Stream stream, bool use_graph) const {
+        fn(ctx, pred_hidden_bf16_dev, rows, valid_vocab, top_k, output_multiplier, pre_cap,
+           cand_ids_out, unary_logits_out, stream, use_graph);
+    }
+};
+
 struct SharedWeights {
     weights::Dense embed{};
     const float* embed_norm_dev = nullptr;
     weights::Dense unembed{};
     int valid_vocab_size = 0;
     bool embed_on_host = false;
+    ShardedUnembedTopk sharded_unembed{};
 };
 
 struct BatchAdvanceReq {

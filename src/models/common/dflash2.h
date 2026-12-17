@@ -359,6 +359,13 @@ std::size_t measure_batched_commit_scratch_bytes(const Config& cfg,
 
 class DFlash2 final : public draft::Drafter {
   public:
+    struct DraftIo {
+        const __nv_bfloat16* pred_hidden = nullptr;
+        int32_t* cand_ids = nullptr;
+        float* unary_logits = nullptr;
+        const __nv_bfloat16* h_sel = nullptr;
+    };
+
     struct SlotState {
         std::byte* kv_ring_base = nullptr;
         std::byte* checkpoint_buf = nullptr;
@@ -372,7 +379,9 @@ class DFlash2 final : public draft::Drafter {
         bool has_checkpoint = false;
         std::vector<int32_t> ckpt_ctx_tokens;
 
+        DraftIo draft_io{};
         cuda::Graph draft_graph{};
+        cuda::Graph draft_post_graph{};
         std::array<cuda::Graph, k_max_block_size> commit_graphs{};
         bool graph_ready = false;
     };
@@ -473,7 +482,9 @@ class DFlash2 final : public draft::Drafter {
     draft::Proposal make_proposal(const SlotState& s) const noexcept;
     void update_fingerprint() noexcept;
     void allocate_slots(int slots, Stream stream);
-    void run_draft_pass(int slot, nn::Ctx& c) const;
+    void run_draft_pass(int slot, nn::Ctx& c, bool skip_unembed = false,
+                        DraftIo* out_io = nullptr) const;
+    void run_draft_post(int slot, const DraftIo& io, Stream stream) const;
     void run_commit_chunk(int slot, nn::Ctx& c, const __nv_bfloat16* taps_bf16_dev, int rows,
                           const int64_t* start_pos_dev, int64_t start_pos) const;
     void run_batched_commit(std::span<const draft::BatchAdvanceReq> reqs, int total_rows,

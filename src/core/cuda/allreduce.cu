@@ -65,6 +65,158 @@ allreduce2_kernel(const AllReduce2RankView v, const uint4* __restrict__ in, uint
     if (t == 0) local->ctr[block][0] = seq;
 }
 
+__device__ __forceinline__ uint32_t allreduce2_wait_small_credit(const AllReduce2RankView& v,
+                                                                 uint32_t seq, uint32_t& seen) {
+    const auto* local = allreduce2_local(v);
+    const uint32_t need = seq - 2u;
+    uint64_t t0 = 0;
+    uint32_t spins = 0;
+    for (;;) {
+        const uint32_t ack = ar_ld_acquire_u32(v.small_ack_me);
+        seen = ack;
+        if (static_cast<int32_t>(ack - need) >= 0) return 0u;
+        if ((++spins & 63u) == 0u) {
+            const uint64_t now = ar_gtimer();
+            if (t0 == 0) {
+                t0 = now;
+            } else if (now - t0 > v.timeout_ns) {
+                return allreduce_code_of(AllReduceFault::timeout);
+            }
+            if (ar_ld_volatile_u32(v.abort_me) != 0u || ar_ld_volatile_u32(&local->status) != 0u) {
+                return allreduce_code_of(AllReduceFault::peer_abort);
+            }
+        }
+    }
+}
+
+__device__ __forceinline__ uint32_t allreduce2_wait_small_flag(const AllReduce2RankView& v,
+                                                               uint32_t slot, uint32_t seq,
+                                                               uint32_t bytes, uint32_t& seen) {
+    const uint64_t* flag =
+        v.small_flags_me + static_cast<std::size_t>(slot) * k_allreduce_flag_stride_u64;
+    const auto* local = allreduce2_local(v);
+    uint64_t t0 = 0;
+    uint32_t spins = 0;
+    for (;;) {
+        const uint64_t word = ar_ld_acquire_u64(flag);
+        const uint32_t lo = static_cast<uint32_t>(word);
+        seen = lo;
+        if (static_cast<int32_t>(lo - seq) >= 0) {
+            if (lo != seq) return allreduce_code_of(AllReduceFault::desync);
+            const uint32_t peer_bytes = static_cast<uint32_t>(word >> 32);
+            if (peer_bytes == bytes) return 0u;
+            seen = peer_bytes;
+            return allreduce_code_of(AllReduceFault::shape_mismatch);
+        }
+        if ((++spins & 63u) == 0u) {
+            const uint64_t now = ar_gtimer();
+            if (t0 == 0) {
+                t0 = now;
+            } else if (now - t0 > v.timeout_ns) {
+                return allreduce_code_of(AllReduceFault::timeout);
+            }
+            if (ar_ld_volatile_u32(v.abort_me) != 0u || ar_ld_volatile_u32(&local->status) != 0u) {
+                return allreduce_code_of(AllReduceFault::peer_abort);
+            }
+        }
+    }
+}
+
+template <bool k_vec16>
+__global__ void __launch_bounds__(k_allreduce_threads, 1)
+allreduce2_small_send_kernel(const AllReduce2RankView v, const void* __restrict__ src,
+                             uint32_t bytes) {
+    __shared__ uint32_t s_code;
+    const uint32_t t = threadIdx.x;
+    auto* local = allreduce2_local(v);
+    if (t == 0) s_code = ar_ld_volatile_u32(&local->status);
+    __syncthreads();
+    if (s_code != 0u) return;
+
+    const uint32_t seq = local->small_send_ctr[0] + 1u;
+    const uint32_t slot = seq & 1u;
+    if (t == 0) {
+        uint32_t seen = 0;
+        const uint32_t code = allreduce2_wait_small_credit(v, seq, seen);
+        if (code != 0u) {
+            allreduce2_raise_fault(v, static_cast<uint32_t>(k_allreduce_max_blocks), code, seq,
+                                   seen, bytes);
+        }
+        s_code = code;
+    }
+    __syncthreads();
+    if (s_code != 0u) return;
+
+    auto* dst_base = static_cast<std::byte*>(v.small_data_peer) +
+                     static_cast<std::size_t>(slot) * k_allreduce_small_max_bytes;
+    if constexpr (k_vec16) {
+        const uint32_t n = bytes >> 4;
+        const auto* s4 = static_cast<const uint4*>(src);
+        auto* d4 = reinterpret_cast<uint4*>(dst_base);
+        for (uint32_t i = t; i < n; i += k_allreduce_threads) d4[i] = s4[i];
+    } else {
+        const uint32_t n = bytes >> 2;
+        const auto* s1 = static_cast<const uint32_t*>(src);
+        auto* d1 = reinterpret_cast<uint32_t*>(dst_base);
+        for (uint32_t i = t; i < n; i += k_allreduce_threads) d1[i] = s1[i];
+    }
+    __syncthreads();
+    if (t == 0) {
+        uint64_t* flag =
+            v.small_flags_peer + static_cast<std::size_t>(slot) * k_allreduce_flag_stride_u64;
+        ar_st_release_u64(flag, (static_cast<uint64_t>(bytes) << 32) | seq);
+        local->small_send_ctr[0] = seq;
+    }
+}
+
+template <bool k_volatile_recv, bool k_vec16>
+__global__ void __launch_bounds__(k_allreduce_threads, 1)
+allreduce2_small_recv_kernel(const AllReduce2RankView v, void* __restrict__ dst, uint32_t bytes) {
+    __shared__ uint32_t s_code;
+    const uint32_t t = threadIdx.x;
+    auto* local = allreduce2_local(v);
+    if (t == 0) s_code = ar_ld_volatile_u32(&local->status);
+    __syncthreads();
+    if (s_code != 0u) return;
+
+    const uint32_t seq = local->small_recv_ctr[0] + 1u;
+    const uint32_t slot = seq & 1u;
+    if (t == 0) {
+        uint32_t seen = 0;
+        const uint32_t code = allreduce2_wait_small_flag(v, slot, seq, bytes, seen);
+        if (code != 0u) {
+            allreduce2_raise_fault(v, static_cast<uint32_t>(k_allreduce_max_blocks + 1), code, seq,
+                                   seen, bytes);
+        }
+        s_code = code;
+    }
+    __syncthreads();
+    if (s_code != 0u) return;
+
+    const auto* src_base = static_cast<const std::byte*>(v.small_data_me) +
+                           static_cast<std::size_t>(slot) * k_allreduce_small_max_bytes;
+    if constexpr (k_vec16) {
+        const uint32_t n = bytes >> 4;
+        const auto* s4 = reinterpret_cast<const uint4*>(src_base);
+        auto* d4 = static_cast<uint4*>(dst);
+        for (uint32_t i = t; i < n; i += k_allreduce_threads) {
+            d4[i] = k_volatile_recv ? ar_ld_volatile_u4(s4 + i) : __ldcg(s4 + i);
+        }
+    } else {
+        const uint32_t n = bytes >> 2;
+        const auto* s1 = reinterpret_cast<const uint32_t*>(src_base);
+        auto* d1 = static_cast<uint32_t*>(dst);
+        for (uint32_t i = t; i < n; i += k_allreduce_threads) {
+            d1[i] = k_volatile_recv ? ar_ld_volatile_u32(s1 + i) : __ldcg(s1 + i);
+        }
+    }
+    __syncthreads();
+    if (t == 0) {
+        ar_st_release_u32(v.small_ack_peer, seq);
+        local->small_recv_ctr[0] = seq;
+    }
+}
+
 class DeviceGuard {
   public:
     explicit DeviceGuard(int device) {
@@ -176,9 +328,9 @@ void AllReduce2::Impl::zero() {
         DeviceGuard guard(dev[r]);
         CUDA_CHECK(cudaMemset(local[r].data(), 0, sizeof(AllReduce2Local)));
         if (backend == AllReduceBackend::direct_p2p) {
-            CUDA_CHECK(cudaMemset(inbox_dev[r].data(), 0, k_allreduce_data_offset_bytes));
+            CUDA_CHECK(cudaMemset(inbox_dev[r].data(), 0, k_allreduce_small_data_offset_bytes));
         } else {
-            std::memset(inbox_host[r]->data(), 0, k_allreduce_data_offset_bytes);
+            std::memset(inbox_host[r]->data(), 0, k_allreduce_small_data_offset_bytes);
         }
     }
     std::memset(host_fault->data(), 0, host_fault->bytes());
@@ -202,6 +354,15 @@ void AllReduce2::Impl::bind(uint64_t timeout_ns) {
             .data_peer = peer + k_allreduce_data_offset_bytes,
             .abort_me = reinterpret_cast<uint32_t*>(me + k_allreduce_abort_offset_bytes),
             .abort_peer = reinterpret_cast<uint32_t*>(peer + k_allreduce_abort_offset_bytes),
+            .small_flags_me =
+                reinterpret_cast<uint64_t*>(me + k_allreduce_small_flags_offset_bytes),
+            .small_flags_peer =
+                reinterpret_cast<uint64_t*>(peer + k_allreduce_small_flags_offset_bytes),
+            .small_data_me = me + k_allreduce_small_data_offset_bytes,
+            .small_data_peer = peer + k_allreduce_small_data_offset_bytes,
+            .small_ack_me = reinterpret_cast<uint32_t*>(me + k_allreduce_small_ack_offset_bytes),
+            .small_ack_peer =
+                reinterpret_cast<uint32_t*>(peer + k_allreduce_small_ack_offset_bytes),
             .local = local[r].data(),
             .host = host_fault->device_ptr(),
             .timeout_ns = timeout_ns,
@@ -283,6 +444,120 @@ void AllReduce2::enqueue(int rank, const uint16_t* in_bf16, uint16_t* out_bf16, 
     } else {
         allreduce2_kernel<true><<<blocks, k_allreduce_threads, 0, stream>>>(
             impl.view[rank], in, out, n_u4, static_cast<uint32_t>(rows));
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void AllReduce2::broadcast_from_rank0(int rank, const void* src_rank0, void* dst_rank1,
+                                      std::size_t bytes, Stream stream) const {
+    if (impl_ == nullptr) {
+        throw std::logic_error("cuda::AllReduce2::broadcast_from_rank0: empty instance");
+    }
+    const Impl& impl = *impl_;
+    if (rank < 0 || rank > 1) {
+        throw std::out_of_range("cuda::AllReduce2::broadcast_from_rank0: rank must be 0 or 1");
+    }
+    if (bytes < 4 || bytes > k_allreduce_small_max_bytes || (bytes & 3u) != 0u) {
+        throw std::invalid_argument(
+            "cuda::AllReduce2::broadcast_from_rank0: bytes must be a 4-byte multiple in 4..65536");
+    }
+    DeviceGuard guard(impl.dev[rank]);
+    const uint32_t bytes_u32 = static_cast<uint32_t>(bytes);
+    if (rank == 0) {
+        if (src_rank0 == nullptr || (reinterpret_cast<std::uintptr_t>(src_rank0) & 3u) != 0u) {
+            throw std::invalid_argument(
+                "cuda::AllReduce2::broadcast_from_rank0: null or unaligned src_rank0");
+        }
+        const bool vec16 =
+            ((reinterpret_cast<std::uintptr_t>(src_rank0) | bytes) & 15u) == 0u;
+        if (vec16) {
+            allreduce2_small_send_kernel<true><<<1, k_allreduce_threads, 0, stream>>>(
+                impl.view[0], src_rank0, bytes_u32);
+        } else {
+            allreduce2_small_send_kernel<false><<<1, k_allreduce_threads, 0, stream>>>(
+                impl.view[0], src_rank0, bytes_u32);
+        }
+    } else {
+        if (dst_rank1 == nullptr || (reinterpret_cast<std::uintptr_t>(dst_rank1) & 3u) != 0u) {
+            throw std::invalid_argument(
+                "cuda::AllReduce2::broadcast_from_rank0: null or unaligned dst_rank1");
+        }
+        const bool vec16 =
+            ((reinterpret_cast<std::uintptr_t>(dst_rank1) | bytes) & 15u) == 0u;
+        if (impl.backend == AllReduceBackend::direct_p2p) {
+            if (vec16) {
+                allreduce2_small_recv_kernel<false, true><<<1, k_allreduce_threads, 0, stream>>>(
+                    impl.view[1], dst_rank1, bytes_u32);
+            } else {
+                allreduce2_small_recv_kernel<false, false><<<1, k_allreduce_threads, 0, stream>>>(
+                    impl.view[1], dst_rank1, bytes_u32);
+            }
+        } else {
+            if (vec16) {
+                allreduce2_small_recv_kernel<true, true><<<1, k_allreduce_threads, 0, stream>>>(
+                    impl.view[1], dst_rank1, bytes_u32);
+            } else {
+                allreduce2_small_recv_kernel<true, false><<<1, k_allreduce_threads, 0, stream>>>(
+                    impl.view[1], dst_rank1, bytes_u32);
+            }
+        }
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void AllReduce2::gather_to_rank0(int rank, const void* src_rank1, void* dst_rank0,
+                                 std::size_t bytes, Stream stream) const {
+    if (impl_ == nullptr) {
+        throw std::logic_error("cuda::AllReduce2::gather_to_rank0: empty instance");
+    }
+    const Impl& impl = *impl_;
+    if (rank < 0 || rank > 1) {
+        throw std::out_of_range("cuda::AllReduce2::gather_to_rank0: rank must be 0 or 1");
+    }
+    if (bytes < 4 || bytes > k_allreduce_small_max_bytes || (bytes & 3u) != 0u) {
+        throw std::invalid_argument(
+            "cuda::AllReduce2::gather_to_rank0: bytes must be a 4-byte multiple in 4..65536");
+    }
+    DeviceGuard guard(impl.dev[rank]);
+    const uint32_t bytes_u32 = static_cast<uint32_t>(bytes);
+    if (rank == 1) {
+        if (src_rank1 == nullptr || (reinterpret_cast<std::uintptr_t>(src_rank1) & 3u) != 0u) {
+            throw std::invalid_argument(
+                "cuda::AllReduce2::gather_to_rank0: null or unaligned src_rank1");
+        }
+        const bool vec16 =
+            ((reinterpret_cast<std::uintptr_t>(src_rank1) | bytes) & 15u) == 0u;
+        if (vec16) {
+            allreduce2_small_send_kernel<true><<<1, k_allreduce_threads, 0, stream>>>(
+                impl.view[1], src_rank1, bytes_u32);
+        } else {
+            allreduce2_small_send_kernel<false><<<1, k_allreduce_threads, 0, stream>>>(
+                impl.view[1], src_rank1, bytes_u32);
+        }
+    } else {
+        if (dst_rank0 == nullptr || (reinterpret_cast<std::uintptr_t>(dst_rank0) & 3u) != 0u) {
+            throw std::invalid_argument(
+                "cuda::AllReduce2::gather_to_rank0: null or unaligned dst_rank0");
+        }
+        const bool vec16 =
+            ((reinterpret_cast<std::uintptr_t>(dst_rank0) | bytes) & 15u) == 0u;
+        if (impl.backend == AllReduceBackend::direct_p2p) {
+            if (vec16) {
+                allreduce2_small_recv_kernel<false, true><<<1, k_allreduce_threads, 0, stream>>>(
+                    impl.view[0], dst_rank0, bytes_u32);
+            } else {
+                allreduce2_small_recv_kernel<false, false><<<1, k_allreduce_threads, 0, stream>>>(
+                    impl.view[0], dst_rank0, bytes_u32);
+            }
+        } else {
+            if (vec16) {
+                allreduce2_small_recv_kernel<true, true><<<1, k_allreduce_threads, 0, stream>>>(
+                    impl.view[0], dst_rank0, bytes_u32);
+            } else {
+                allreduce2_small_recv_kernel<true, false><<<1, k_allreduce_threads, 0, stream>>>(
+                    impl.view[0], dst_rank0, bytes_u32);
+            }
+        }
     }
     CUDA_CHECK(cudaGetLastError());
 }

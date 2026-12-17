@@ -349,6 +349,126 @@ void run_device_view_interleave(const Args& a, cu::AllReduceBackend backend) {
     std::printf("  device_view_interleave backend=%s: %d rounds exact\n", cu::name(backend), step);
 }
 
+void run_small_mailbox(const Args& a, cu::AllReduceBackend backend) {
+    constexpr int k_max_rows = 16;
+    cu::AllReduce2 ar = make_ar(a, backend, k_max_rows);
+    Rank r0, r1;
+    r0.init(a.dev_a, 0, k_max_rows);
+    r1.init(a.dev_b, 1, k_max_rows);
+
+    cu::DeviceBuffer buf0, buf1;
+    {
+        DeviceScope s(r0.dev);
+        buf0 = cu::DeviceBuffer(cu::k_allreduce_small_max_bytes);
+    }
+    {
+        DeviceScope s(r1.dev);
+        buf1 = cu::DeviceBuffer(cu::k_allreduce_small_max_bytes);
+    }
+
+    std::mt19937_64 rng(0x7777cafeull);
+    const std::size_t sizes[] = {4, 8, 12, 16, 64, 128, 896, 4096, 28672, 65536};
+    for (const std::size_t bytes : sizes) {
+        const std::size_t n_u32 = bytes / sizeof(uint32_t);
+        std::vector<uint32_t> src(n_u32);
+        for (uint32_t& x : src) x = static_cast<uint32_t>(rng());
+        std::vector<uint32_t> dst(n_u32, 0u);
+
+        {
+            DeviceScope s(r0.dev);
+            CUDA_CHECK(cudaMemcpyAsync(buf0.data(), src.data(), bytes, cudaMemcpyHostToDevice,
+                                       r0.stream.get()));
+            ar.broadcast_from_rank0(0, buf0.data(), nullptr, bytes, r0.stream.get());
+        }
+        {
+            DeviceScope s(r1.dev);
+            CUDA_CHECK(cudaMemsetAsync(buf1.data(), 0, bytes, r1.stream.get()));
+            ar.broadcast_from_rank0(1, nullptr, buf1.data(), bytes, r1.stream.get());
+        }
+        r0.sync();
+        r1.sync();
+        ar.check();
+        {
+            DeviceScope s(r1.dev);
+            CUDA_CHECK(cudaMemcpy(dst.data(), buf1.data(), bytes, cudaMemcpyDeviceToHost));
+        }
+        SEPPIA_TEST_CHECK(dst == src);
+
+        for (uint32_t& x : src) x ^= 0xA5A55A5Au;
+        {
+            DeviceScope s(r1.dev);
+            CUDA_CHECK(cudaMemcpyAsync(buf1.data(), src.data(), bytes, cudaMemcpyHostToDevice,
+                                       r1.stream.get()));
+            ar.gather_to_rank0(1, buf1.data(), nullptr, bytes, r1.stream.get());
+        }
+        {
+            DeviceScope s(r0.dev);
+            CUDA_CHECK(cudaMemsetAsync(buf0.data(), 0, bytes, r0.stream.get()));
+            ar.gather_to_rank0(0, nullptr, buf0.data(), bytes, r0.stream.get());
+        }
+        r0.sync();
+        r1.sync();
+        ar.check();
+        {
+            DeviceScope s(r0.dev);
+            CUDA_CHECK(cudaMemcpy(dst.data(), buf0.data(), bytes, cudaMemcpyDeviceToHost));
+        }
+        SEPPIA_TEST_CHECK(dst == src);
+    }
+
+    constexpr std::size_t k_burst_bytes = 1024;
+    constexpr int k_burst_ops = 12;
+    constexpr int k_replays = 100;
+    cu::Graph g0, g1;
+    {
+        DeviceScope s(r0.dev);
+        g0.capture(r0.stream.get(), [&] {
+            for (int i = 0; i < k_burst_ops; ++i) {
+                ar.broadcast_from_rank0(0, buf0.data(), nullptr, k_burst_bytes, r0.stream.get());
+                ar.gather_to_rank0(0, nullptr, buf0.data(), k_burst_bytes, r0.stream.get());
+            }
+        });
+        g0.instantiate(r0.stream.get());
+    }
+    {
+        DeviceScope s(r1.dev);
+        g1.capture(r1.stream.get(), [&] {
+            for (int i = 0; i < k_burst_ops; ++i) {
+                ar.broadcast_from_rank0(1, nullptr, buf1.data(), k_burst_bytes, r1.stream.get());
+                ar.gather_to_rank0(1, buf1.data(), nullptr, k_burst_bytes, r1.stream.get());
+            }
+        });
+        g1.instantiate(r1.stream.get());
+    }
+    std::vector<uint32_t> pattern(k_burst_bytes / sizeof(uint32_t));
+    for (uint32_t& x : pattern) x = static_cast<uint32_t>(rng());
+    {
+        DeviceScope s(r0.dev);
+        CUDA_CHECK(cudaMemcpy(buf0.data(), pattern.data(), k_burst_bytes, cudaMemcpyHostToDevice));
+    }
+    for (int rep = 0; rep < k_replays; ++rep) {
+        {
+            DeviceScope s(r0.dev);
+            g0.launch(r0.stream.get());
+        }
+        {
+            DeviceScope s(r1.dev);
+            g1.launch(r1.stream.get());
+        }
+    }
+    r0.sync();
+    r1.sync();
+    ar.check();
+    std::vector<uint32_t> got(pattern.size(), 0u);
+    {
+        DeviceScope s(r0.dev);
+        CUDA_CHECK(cudaMemcpy(got.data(), buf0.data(), k_burst_bytes, cudaMemcpyDeviceToHost));
+    }
+    SEPPIA_TEST_CHECK(got == pattern);
+    std::printf("  small_mailbox backend=%s: 10 sizes + %d graph roundtrips exact\n",
+                cu::name(backend), k_burst_ops * k_replays);
+}
+
 void run_jitter(const Args& a, cu::AllReduceBackend backend) {
     constexpr int k_max_rows = 64;
     constexpr int k_rounds = 200;
@@ -692,6 +812,7 @@ int main(int argc, char** argv) {
                 run_notes();
                 run_correct(a, backend);
                 run_device_view_interleave(a, backend);
+                run_small_mailbox(a, backend);
                 run_jitter(a, backend);
             } else if (a.mode == "timeout") {
                 run_timeout(a, backend);

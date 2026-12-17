@@ -81,6 +81,7 @@ struct BatchedDraftView {
     std::span<const LayerWeights> layers;
     const std::vector<DFlash2::SlotState>* slots = nullptr;
     std::span<const int> wave_slots;
+    draft::ShardedUnembedTopk sharded_unembed{};
 };
 
 struct BatchedCommitView {
@@ -268,7 +269,8 @@ void run_lm_head_topk(const Config& cfg, const nn::LmHead& lm_head, int valid_vo
     }
 }
 
-void run_draft_graph(const DraftView& v, nn::Ctx& c) {
+void run_draft_graph(const DraftView& v, nn::Ctx& c, bool skip_unembed = false,
+                     DFlash2::DraftIo* out_io = nullptr) {
     const Config& cfg = *v.cfg;
     const int blk = cfg.block_size;
     const int hidden = cfg.hidden_size;
@@ -406,10 +408,18 @@ void run_draft_graph(const DraftView& v, nn::Ctx& c) {
 
     auto cand_ids = c.alloc<int32_t>(num_pred, top_k);
     auto unary_logits = c.alloc<float>(num_pred, top_k);
-    run_lm_head_topk(cfg, v.lm_head, v.valid_vocab, c, pred_hidden, cand_ids, unary_logits);
-
     auto h_sel = c.alloc<__nv_bfloat16>(num_pred, rank);
     linear_forward(v.selector_proj, c, pred_hidden, h_sel);
+    if (out_io != nullptr) {
+        out_io->pred_hidden = pred_hidden.data;
+        out_io->cand_ids = cand_ids.data;
+        out_io->unary_logits = unary_logits.data;
+        out_io->h_sel = h_sel.data;
+    }
+    if (skip_unembed) return;
+
+    run_lm_head_topk(cfg, v.lm_head, v.valid_vocab, c, pred_hidden, cand_ids, unary_logits);
+
     if (!c.is_measuring()) {
         const float post_cap = (cfg.softcap_mode == SoftcapMode::after_correction)
                                    ? cfg.final_logit_softcapping
@@ -667,7 +677,26 @@ void run_batched_draft_graph(const BatchedDraftView& v, nn::Ctx& c, int batch_si
 
     auto cand_ids = c.alloc<int32_t>(total_pred, top_k);
     auto unary_logits = c.alloc<float>(total_pred, top_k);
-    run_lm_head_topk(cfg, v.lm_head, v.valid_vocab, c, pred_hidden, cand_ids, unary_logits);
+    if (v.sharded_unembed) {
+        if (!c.is_measuring()) {
+            const float pre_cap = (cfg.softcap_mode == SoftcapMode::before_correction)
+                                      ? cfg.final_logit_softcapping
+                                      : 0.0f;
+            for (int off = 0; off < total_pred; off += seppia::kernels::dense::k_max_decode_m) {
+                const int chunk =
+                    std::min(seppia::kernels::dense::k_max_decode_m, total_pred - off);
+                v.sharded_unembed(
+                    pred_hidden.data + static_cast<std::size_t>(off) * static_cast<std::size_t>(hidden),
+                    chunk, v.valid_vocab, top_k, cfg.output_multiplier, pre_cap,
+                    cand_ids.data + static_cast<std::size_t>(off) * static_cast<std::size_t>(top_k),
+                    unary_logits.data +
+                        static_cast<std::size_t>(off) * static_cast<std::size_t>(top_k),
+                    c.stream, false);
+            }
+        }
+    } else {
+        run_lm_head_topk(cfg, v.lm_head, v.valid_vocab, c, pred_hidden, cand_ids, unary_logits);
+    }
 
     auto h_sel = c.alloc<__nv_bfloat16>(total_pred, rank);
     linear_forward(v.selector_proj, c, pred_hidden, h_sel);
@@ -1299,7 +1328,8 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
     SEPPIA_CHECK(cfg_.mask_token_id < shared_weights.embed.rows,
                  "dflash2: mask_token_id exceeds target embedding rows");
 
-    valid_vocab_ = shared_weights.unembed.rows;
+    valid_vocab_ = shared_weights.sharded_unembed ? shared_weights.valid_vocab_size
+                                                  : shared_weights.unembed.rows;
     if (shared_weights.valid_vocab_size > 0) {
         valid_vocab_ = std::min(valid_vocab_, shared_weights.valid_vocab_size);
     }
@@ -1656,7 +1686,7 @@ int DFlash2::slot_length(int slot) const {
     return slots_[static_cast<std::size_t>(slot)].length;
 }
 
-void DFlash2::run_draft_pass(int slot, nn::Ctx& c) const {
+void DFlash2::run_draft_pass(int slot, nn::Ctx& c, bool skip_unembed, DraftIo* out_io) const {
     const SlotState& st = slots_[static_cast<std::size_t>(slot)];
     DraftView dv{};
     dv.cfg = &cfg_;
@@ -1675,7 +1705,22 @@ void DFlash2::run_draft_pass(int slot, nn::Ctx& c) const {
     dv.kv_rings = st.layer_rings;
     dv.params = st.params_dev;
     dv.embed_stage_dev = st.embed_stage_dev;
-    run_draft_graph(dv, c);
+    run_draft_graph(dv, c, skip_unembed, out_io);
+}
+
+void DFlash2::run_draft_post(int slot, const DraftIo& io, Stream stream) const {
+    const SlotState& st = slots_[static_cast<std::size_t>(slot)];
+    const int num_pred = (max_tokens_ > 0) ? max_tokens_ : cfg_.num_draft_tokens();
+    const float post_cap = (cfg_.softcap_mode == SoftcapMode::after_correction)
+                               ? cfg_.final_logit_softcapping
+                               : 0.0f;
+    kernels::selector_walk(io.cand_ids, io.unary_logits, io.h_sel, pred_codebook_, succ_codebook_,
+                           &st.params_dev->block_ids[0], 0, &st.params_dev->temperature, 0.0f,
+                           &st.params_dev->seed, 0, num_pred, cfg_.selector_top_k,
+                           cfg_.selector_rank, post_cap, st.params_dev->draft_tokens,
+                           &st.params_dev->draft_count,
+                           (min_confidence_ > 0.0f) ? st.params_dev->draft_confidences : nullptr,
+                           min_confidence_, stream);
 }
 
 void DFlash2::run_commit_chunk(int slot, nn::Ctx& c, const __nv_bfloat16* taps_bf16_dev, int rows,
@@ -1757,6 +1802,7 @@ void DFlash2::run_batched_draft_wave(std::span<const int> wave_slots,
     dv.layers = layers_;
     dv.slots = &slots_;
     dv.wave_slots = wave_slots;
+    dv.sharded_unembed = shared_.sharded_unembed;
 
     void* const ws_base = (batch_scratch_base_ != nullptr) ? batch_scratch_base_ : scratch_base_;
     const std::size_t ws_bytes =
@@ -1790,9 +1836,20 @@ void DFlash2::ensure_graphs(Stream stream) {
         run_commit_chunk(0, warm, warm_slot.commit_taps_stage_dev, r,
                          &warm_slot.params_dev->commit_start_pos, 0);
     }
+    seppia::kernels::dense::ensure_q8_scratch(stream);
     {
         nn::Ctx warm = nn::Ctx::over(scratch_base_, scratch_bytes_, stream);
-        run_draft_pass(0, warm);
+        if (shared_.sharded_unembed) {
+            DraftIo warm_io{};
+            run_draft_pass(0, warm, true, &warm_io);
+            const std::size_t n_cand = static_cast<std::size_t>(max_tokens_) *
+                                       static_cast<std::size_t>(cfg_.selector_top_k);
+            CUDA_CHECK(cudaMemsetAsync(warm_io.cand_ids, 0, n_cand * sizeof(int32_t), stream));
+            CUDA_CHECK(cudaMemsetAsync(warm_io.unary_logits, 0, n_cand * sizeof(float), stream));
+            run_draft_post(0, warm_io, stream);
+        } else {
+            run_draft_pass(0, warm);
+        }
     }
     cuda::sync_setup(stream);
 
@@ -1810,11 +1867,22 @@ void DFlash2::ensure_graphs(Stream stream) {
                 });
             st.commit_graphs[static_cast<std::size_t>(r - 1)].instantiate(stream);
         }
-        st.draft_graph.capture(stream, [this, s, stream]() {
-            nn::Ctx c = nn::Ctx::over(scratch_base_, scratch_bytes_, stream);
-            run_draft_pass(s, c);
-        });
-        st.draft_graph.instantiate(stream);
+        if (shared_.sharded_unembed) {
+            st.draft_graph.capture(stream, [this, s, stream, &st]() {
+                nn::Ctx c = nn::Ctx::over(scratch_base_, scratch_bytes_, stream);
+                run_draft_pass(s, c, true, &st.draft_io);
+            });
+            st.draft_graph.instantiate(stream);
+            st.draft_post_graph.capture(
+                stream, [this, s, stream, &st]() { run_draft_post(s, st.draft_io, stream); });
+            st.draft_post_graph.instantiate(stream);
+        } else {
+            st.draft_graph.capture(stream, [this, s, stream]() {
+                nn::Ctx c = nn::Ctx::over(scratch_base_, scratch_bytes_, stream);
+                run_draft_pass(s, c);
+            });
+            st.draft_graph.instantiate(stream);
+        }
         st.graph_ready = true;
     }
 
@@ -1881,9 +1949,30 @@ void DFlash2::launch_draft(int slot, int32_t anchor_token, const int32_t* anchor
                         stream);
     if (use_cuda_graphs_ && st.graph_ready) {
         st.draft_graph.launch(stream);
+        if (shared_.sharded_unembed) {
+            const float pre_cap = (cfg_.softcap_mode == SoftcapMode::before_correction)
+                                      ? cfg_.final_logit_softcapping
+                                      : 0.0f;
+            shared_.sharded_unembed(st.draft_io.pred_hidden, max_tokens_, valid_vocab_,
+                                    cfg_.selector_top_k, cfg_.output_multiplier, pre_cap,
+                                    st.draft_io.cand_ids, st.draft_io.unary_logits, stream, true);
+            st.draft_post_graph.launch(stream);
+        }
     } else {
         nn::Ctx c = nn::Ctx::over(scratch_base_, scratch_bytes_, stream);
-        run_draft_pass(slot, c);
+        if (shared_.sharded_unembed) {
+            DraftIo io{};
+            run_draft_pass(slot, c, true, &io);
+            const float pre_cap = (cfg_.softcap_mode == SoftcapMode::before_correction)
+                                      ? cfg_.final_logit_softcapping
+                                      : 0.0f;
+            shared_.sharded_unembed(io.pred_hidden, max_tokens_, valid_vocab_, cfg_.selector_top_k,
+                                    cfg_.output_multiplier, pre_cap, io.cand_ids, io.unary_logits,
+                                    stream, false);
+            run_draft_post(slot, io, stream);
+        } else {
+            run_draft_pass(slot, c);
+        }
     }
 }
 
@@ -1982,6 +2071,15 @@ draft::Proposal DFlash2::advance_slot(int slot, std::span<const int32_t> verifie
         }
         st.commit_graphs[static_cast<std::size_t>(commit_rows - 1)].launch(stream);
         st.draft_graph.launch(stream);
+        if (shared_.sharded_unembed) {
+            const float pre_cap = (cfg_.softcap_mode == SoftcapMode::before_correction)
+                                      ? cfg_.final_logit_softcapping
+                                      : 0.0f;
+            shared_.sharded_unembed(st.draft_io.pred_hidden, max_tokens_, valid_vocab_,
+                                    cfg_.selector_top_k, cfg_.output_multiplier, pre_cap,
+                                    st.draft_io.cand_ids, st.draft_io.unary_logits, stream, true);
+            st.draft_post_graph.launch(stream);
+        }
         st.length = next_pos;
         return make_proposal(st);
     }
