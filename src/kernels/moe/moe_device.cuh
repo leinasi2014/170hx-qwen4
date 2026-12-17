@@ -962,9 +962,9 @@ __device__ __forceinline__ void reduce_down_par_tile(int warp, int lane, int g, 
 __device__ __forceinline__ void combine_ybuf_to_sbuf(
     int m, const float* __restrict__ wts, const uint8_t (&slot_u)[k_topk * k_max_m],
     const float (&ybuf)[k_topk * k_max_m][k_tile][k_max_m], float (&sbuf)[k_max_m][k_tile]) {
-    if (threadIdx.x < k_tile * m) {
-        const int r = threadIdx.x & (k_tile - 1);
-        const int n = threadIdx.x / k_tile;
+    for (int i = static_cast<int>(threadIdx.x); i < k_tile * m; i += static_cast<int>(blockDim.x)) {
+        const int r = i & (k_tile - 1);
+        const int n = i / k_tile;
         float s = 0.0f;
 #pragma unroll
         for (int k = 0; k < k_topk; ++k) {
@@ -4187,11 +4187,34 @@ struct Q8Split4RowsDown<256> {
     uint32_t d_pair;
 };
 
+template <>
+struct Q8Split4RowsDown<128> {
+    uint4 q0;
+    uint32_t d_pair;
+};
+
+__device__ __forceinline__ float decode_q8_split_128_scale(uint32_t d_pair, int lane) {
+    const uint32_t dw = __shfl_sync(0xFFFFFFFFu, d_pair, lane >> 2);
+    const bool hi = (lane & 2) != 0;
+    return quant_f16_to_f32(static_cast<uint16_t>(hi ? (dw >> 16) : (dw & 0xFFFFu)));
+}
+
+__device__ __forceinline__ float reduce_q8_split_128_row(uint4 wq, uint4 xq, float wd, float xd) {
+    int dp = __dp4a(static_cast<int32_t>(wq.x), static_cast<int32_t>(xq.x), 0);
+    dp = __dp4a(static_cast<int32_t>(wq.y), static_cast<int32_t>(xq.y), dp);
+    dp = __dp4a(static_cast<int32_t>(wq.z), static_cast<int32_t>(xq.z), dp);
+    dp = __dp4a(static_cast<int32_t>(wq.w), static_cast<int32_t>(xq.w), dp);
+    float v = (wd * xd) * static_cast<float>(dp);
+#pragma unroll
+    for (int off = 4; off > 0; off >>= 1) v += __shfl_xor_sync(0xFFFFFFFFu, v, off);
+    return v;
+}
+
 template <int kI, l2::Evict E>
 __device__ __forceinline__ Q8Split4RowsDown<kI> load_q8_split_4rows_down(
     const uint8_t* __restrict__ w_qs, const uint16_t* __restrict__ w_ds, std::size_t row0,
     int lane, uint64_t pol) {
-    static_assert(kI == 512 || kI == 256);
+    static_assert(kI == 512 || kI == 256 || kI == 128);
     Q8Split4RowsDown<kI> r;
     const auto* qs_u4 = reinterpret_cast<const uint4*>(w_qs + row0 * kI);
     const auto* ds_u32 = reinterpret_cast<const uint32_t*>(w_ds + row0 * (kI / 32));
@@ -4201,10 +4224,13 @@ __device__ __forceinline__ Q8Split4RowsDown<kI> load_q8_split_4rows_down(
         r.q2 = l2::ld_stream_256b<E>(qs_u4 + 64 + lane, pol);
         r.q3 = l2::ld_stream_256b<E>(qs_u4 + 96 + lane, pol);
         r.d_pair = ld_u32_hinted<E>(ds_u32 + lane, pol);
-    } else {
+    } else if constexpr (kI == 256) {
         r.q0 = l2::ld_stream_256b<E>(qs_u4 + lane, pol);
         r.q1 = l2::ld_stream_256b<E>(qs_u4 + 32 + lane, pol);
         r.d_pair = (lane < 16) ? ld_u32_hinted<E>(ds_u32 + lane, pol) : 0u;
+    } else {
+        r.q0 = l2::ld_stream_256b<E>(qs_u4 + lane, pol);
+        r.d_pair = (lane < 8) ? ld_u32_hinted<E>(ds_u32 + lane, pol) : 0u;
     }
     return r;
 }
@@ -4216,7 +4242,7 @@ moe_down_q8_split_m1_preq_kernel(const Q8Block* __restrict__ q_act, const int32_
                                  const uint16_t* __restrict__ w_ds, const float* __restrict__ conv_w,
                                  float* __restrict__ conv_state, float* __restrict__ out,
                                  float* __restrict__ conv_hist) {
-    static_assert((kI == 512 || kI == 256) && (kRows % 4) == 0 && (kH % kRows) == 0);
+    static_assert((kI == 512 || kI == 256 || kI == 128) && (kRows % 4) == 0 && (kH % kRows) == 0);
     constexpr int k_iters = kRows / 4;
     constexpr int k_blocks = kI / 32;
 
@@ -4274,7 +4300,7 @@ moe_down_q8_split_m1_preq_kernel(const Q8Block* __restrict__ q_act, const int32_
             }
             cur = nxt;
         }
-    } else {
+    } else if constexpr (kI == 256) {
         const int hw = lane >> 4;
         const int l16 = lane & 15;
         const int b = l16 >> 1;
@@ -4317,6 +4343,26 @@ moe_down_q8_split_m1_preq_kernel(const Q8Block* __restrict__ q_act, const int32_
             }
             cur = nxt;
         }
+    } else {
+        const int r = lane >> 3;
+        const int l8 = lane & 7;
+        const int b = l8 >> 1;
+        const int h = l8 & 1;
+        const Q8Block* qb = q_act + static_cast<std::size_t>(warp) * k_blocks + b;
+        const uint4 xq = load_ro_u4(qb->qs + h * 4);
+        const float xd = load_ro_f32(&qb->d);
+
+#pragma unroll
+        for (int b4 = 0; b4 < k_iters; ++b4) {
+            Q8Split4RowsDown<kI> nxt{};
+            if (b4 + 1 < k_iters) {
+                nxt = load_q8_split_4rows_down<kI, E>(w_qs, w_ds, row0 + (b4 + 1) * 4, lane, pol);
+            }
+            const float wd = decode_q8_split_128_scale(cur.d_pair, lane);
+            const float v = reduce_q8_split_128_row(cur.q0, xq, wd, xd);
+            if (l8 == 0) s_red[warp][b4 * 4 + r] = __fmul_rn(wt, round_bf16(v));
+            cur = nxt;
+        }
     }
 
     __syncthreads();
@@ -4337,7 +4383,7 @@ moe_down_q8_split_m1_kernel(const uint16_t* __restrict__ act, const int32_t* __r
                             const uint16_t* __restrict__ w_ds, const float* __restrict__ conv_w,
                             float* __restrict__ conv_state, float* __restrict__ out,
                             float* __restrict__ conv_hist) {
-    static_assert(kI == 512 || kI == 256);
+    static_assert(kI == 512 || kI == 256 || kI == 128);
     constexpr int k_rows = 4;
     constexpr int k_blocks = kI / 32;
 
@@ -4387,7 +4433,7 @@ moe_down_q8_split_m1_kernel(const uint16_t* __restrict__ act, const int32_t* __r
 #pragma unroll
             for (int r = 0; r < 4; ++r) s_red[warp][r] = __fmul_rn(wt, round_bf16(v[r]));
         }
-    } else {
+    } else if constexpr (kI == 256) {
         const int hw = lane >> 4;
         const int l16 = lane & 15;
         const int b = l16 >> 1;
@@ -4420,6 +4466,16 @@ moe_down_q8_split_m1_kernel(const uint16_t* __restrict__ act, const int32_t* __r
             s_red[warp][hw] = __fmul_rn(wt, round_bf16(v0));
             s_red[warp][2 + hw] = __fmul_rn(wt, round_bf16(v1));
         }
+    } else {
+        const int r = lane >> 3;
+        const int l8 = lane & 7;
+        const int b = l8 >> 1;
+        const int h = l8 & 1;
+        const float wd = decode_q8_split_128_scale(w.d_pair, lane);
+        const uint4 xq = *reinterpret_cast<const uint4*>(&q_qs[warp][b][h * 4]);
+        const float xd = q_d[warp][b];
+        const float v = reduce_q8_split_128_row(w.q0, xq, wd, xd);
+        if (l8 == 0) s_red[warp][r] = __fmul_rn(wt, round_bf16(v));
     }
 
     __syncthreads();
@@ -4443,7 +4499,7 @@ moe_down_q8_split_multi_preq_kernel(const Q8Block* __restrict__ q_act,
                                     float* __restrict__ conv_state, float* __restrict__ out,
                                     float* __restrict__ conv_hist,
                                     const uint8_t* __restrict__ tree_mask = nullptr) {
-    static_assert((kI == 512 || kI == 256) && (kWarps == 4 || kWarps == 8));
+    static_assert((kI == 512 || kI == 256 || kI == 128) && (kWarps == 4 || kWarps == 8));
     constexpr int k_rows = 4;
     constexpr int k_blocks = kI / 32;
     constexpr int k_max_slots = k_topk * k_max_m;
@@ -4526,7 +4582,7 @@ moe_down_q8_split_multi_preq_kernel(const Q8Block* __restrict__ q_act,
                     }
                 }
             }
-        } else {
+        } else if constexpr (kI == 256) {
             const int hw = lane >> 4;
             const int l16 = lane & 15;
             const int b = l16 >> 1;
@@ -4566,6 +4622,26 @@ moe_down_q8_split_multi_preq_kernel(const Q8Block* __restrict__ q_act,
                         __fadd_rn(s_acc[warp][hw][mi], __fmul_rn(wt, round_bf16(v0)));
                     s_acc[warp][2 + hw][mi] =
                         __fadd_rn(s_acc[warp][2 + hw][mi], __fmul_rn(wt, round_bf16(v1)));
+                }
+            }
+        } else {
+            const int r = lane >> 3;
+            const int l8 = lane & 7;
+            const int b = l8 >> 1;
+            const int h = l8 & 1;
+            const float wd = decode_q8_split_128_scale(cur.d_pair, lane);
+            while (rem != 0ull) {
+                const int sl = __ffsll(static_cast<long long>(rem)) - 1;
+                rem &= rem - 1ull;
+                const Q8Block* qb = q_act + static_cast<std::size_t>(sl) * k_blocks + b;
+                const uint4 xq = load_ro_u4(qb->qs + h * 4);
+                const float xd = load_ro_f32(&qb->d);
+                const float v = reduce_q8_split_128_row(cur.q0, xq, wd, xd);
+                if (l8 == 0) {
+                    const int mi = sl >> 3;
+                    const float wt = swts[sl];
+                    s_acc[warp][r][mi] =
+                        __fadd_rn(s_acc[warp][r][mi], __fmul_rn(wt, round_bf16(v)));
                 }
             }
         }

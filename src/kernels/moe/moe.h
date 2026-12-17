@@ -23,6 +23,7 @@ enum class TileSpec : uint8_t {
     h2304_i1152_e128,
     h2048_i512_e256,
     h2048_i256_e256,
+    h2048_i128_e256,
 };
 
 struct Shape {
@@ -40,6 +41,7 @@ struct Shape {
         if (matches(2304, 1152, 128)) return TileSpec::h2304_i1152_e128;
         if (matches(2048, 512, 256)) return TileSpec::h2048_i512_e256;
         if (matches(2048, 256, 256)) return TileSpec::h2048_i256_e256;
+        if (matches(2048, 128, 256)) return TileSpec::h2048_i128_e256;
         return TileSpec::unsupported;
     }
 
@@ -191,7 +193,8 @@ inline RouteWork bind_route_work(const Workspace& ws, int max_prefill_tokens,
 }
 
 inline bool supports_q8_fused_up_down(const weights::Expert& expert, const Shape& shape) noexcept {
-    if (shape.hidden != 2048 || (shape.inter != 512 && shape.inter != 256) ||
+    if (shape.hidden != 2048 ||
+        (shape.inter != 512 && shape.inter != 256 && shape.inter != 128) ||
         shape.experts != 256 || shape.top_k != 8) {
         return false;
     }

@@ -642,8 +642,8 @@ void down_impl(const uint16_t* act_bf16, int m, const int32_t* idx, const float*
     SEPPIA_CHECK(kI % expert_block_qk(fmt) == 0,
                  "moe::down: inter dim is not divisible by expert w2 block size");
     if (act_q8_ready) {
-        SEPPIA_CHECK(m == 1 && kH == 2048 && (kI == 512 || kI == 256) && kExperts == 256 &&
-                         fmt == weights::ExpertFormat::q8_0 &&
+        SEPPIA_CHECK(m == 1 && kH == 2048 && (kI == 512 || kI == 256 || kI == 128) &&
+                         kExperts == 256 && fmt == weights::ExpertFormat::q8_0 &&
                          is_q8_0_split_aligned(expert.w2, expert.w2_scale, 4) &&
                          ws.scratch != nullptr &&
                          (reinterpret_cast<std::uintptr_t>(ws.scratch) & 15u) == 0u,
@@ -664,7 +664,7 @@ void down_impl(const uint16_t* act_bf16, int m, const int32_t* idx, const float*
     } else if (kH == 2048 && kI == 512 && kExperts == 256 &&
                (fmt == weights::ExpertFormat::iq4_xs || fmt == weights::ExpertFormat::q4_k)) {
         use_split = false;
-    } else if (kH == 2048 && (kI == 512 || kI == 256) && kExperts == 256 &&
+    } else if (kH == 2048 && (kI == 512 || kI == 256 || kI == 128) && kExperts == 256 &&
                fmt == weights::ExpertFormat::q8_0 &&
                is_q8_0_split_aligned(expert.w2, expert.w2_scale, 4)) {
         use_split = false;
@@ -687,7 +687,7 @@ void down_impl(const uint16_t* act_bf16, int m, const int32_t* idx, const float*
     const uint8_t* active_tree_mask = use_tree ? tree_mask : nullptr;
 
 #ifdef SEPPIA_HAS_SM120A
-    if (kI != 256 && !use_tree && paths.moe_mma == gpu::MoeMmaPath::block_scaled_120a &&
+    if (kI >= 512 && !use_tree && paths.moe_mma == gpu::MoeMmaPath::block_scaled_120a &&
         facts.has_block_scaled_mma &&
         (fmt == weights::ExpertFormat::nvfp4 || fmt == weights::ExpertFormat::mxfp8)) {
         detail::down_120a(act_bf16, m, idx, wts, expert, conv_w, conv_state, out_f32,
@@ -730,7 +730,8 @@ void down_impl(const uint16_t* act_bf16, int m, const int32_t* idx, const float*
                     act_bf16, m, idx, wts, expert, conv_w, conv_state, out_f32, conv_hist_f32,
                     active_tree_mask, ws, facts, use_tree, enable_pdl, stream);
             });
-        } else if constexpr (kH == 2048 && (kI == 512 || kI == 256) && kExperts == 256 &&
+        } else if constexpr (kH == 2048 && (kI == 512 || kI == 256 || kI == 128) &&
+                             kExperts == 256 &&
                              std::decay_t<decltype(fmt_tag)>::value ==
                                  weights::ExpertFormat::q8_0) {
             if (is_q8_0_split_aligned(expert.w2, expert.w2_scale, 4)) {
@@ -784,6 +785,11 @@ void down(const uint16_t* act_bf16, int m, const int32_t* idx, const float* wts,
                                       conv_hist_f32, nullptr, ws, facts, paths, stream,
                                       act_q8_ready);
             return;
+        case TileSpec::h2048_i128_e256:
+            down_impl<2048, 128, 256>(act_bf16, m, idx, wts, expert, conv_w, conv_state, out_f32,
+                                      conv_hist_f32, nullptr, ws, facts, paths, stream,
+                                      act_q8_ready);
+            return;
         case TileSpec::unsupported:
             SEPPIA_CHECK(false, "moe::down: unsupported MoE shape");
             return;
@@ -806,6 +812,10 @@ void down_tree(const uint16_t* act_bf16, int m, const int32_t* idx, const float*
             return;
         case TileSpec::h2048_i256_e256:
             down_impl<2048, 256, 256>(act_bf16, m, idx, wts, expert, conv_w, conv_state, out_f32,
+                                      conv_hist_f32, tree_mask, ws, facts, paths, stream, false);
+            return;
+        case TileSpec::h2048_i128_e256:
+            down_impl<2048, 128, 256>(act_bf16, m, idx, wts, expert, conv_w, conv_state, out_f32,
                                       conv_hist_f32, tree_mask, ws, facts, paths, stream, false);
             return;
         case TileSpec::unsupported:

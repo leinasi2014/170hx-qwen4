@@ -67,6 +67,7 @@ void down_120a(const uint16_t* act_bf16, int m, const int32_t* idx, const float*
                                              enable_pdl, stream);
             return;
         case TileSpec::h2048_i256_e256:
+        case TileSpec::h2048_i128_e256:
         case TileSpec::unsupported:
             SEPPIA_CHECK(false, "moe::down_120a: unsupported MoE shape");
             return;

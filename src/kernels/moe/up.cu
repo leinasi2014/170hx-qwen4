@@ -133,8 +133,8 @@ void up_impl(const uint16_t* x_bf16, int m, const int32_t* idx, const weights::E
     }
     SEPPIA_CHECK(kH % expert_block_qk(fmt) == 0, "moe::up: hidden dim not divisible by block size");
     if (out_q8_act != nullptr) {
-        SEPPIA_CHECK(m == 1 && kH == 2048 && (kI == 512 || kI == 256) && kExperts == 256 &&
-                         fmt == weights::ExpertFormat::q8_0 &&
+        SEPPIA_CHECK(m == 1 && kH == 2048 && (kI == 512 || kI == 256 || kI == 128) &&
+                         kExperts == 256 && fmt == weights::ExpertFormat::q8_0 &&
                          is_q8_0_split_aligned(expert.w13, expert.w13_scale, 4) &&
                          x_q8_qs != nullptr && x_q8_ds != nullptr &&
                          (reinterpret_cast<std::uintptr_t>(out_q8_act) & 15u) == 0u,
@@ -149,7 +149,7 @@ void up_impl(const uint16_t* x_bf16, int m, const int32_t* idx, const weights::E
     const bool loop = gy < m * k_topk;
 
 #ifdef SEPPIA_HAS_SM120A
-    if (kI != 256 && paths.moe_mma == gpu::MoeMmaPath::block_scaled_120a &&
+    if (kI >= 512 && paths.moe_mma == gpu::MoeMmaPath::block_scaled_120a &&
         facts.has_block_scaled_mma &&
         (fmt == weights::ExpertFormat::nvfp4 || fmt == weights::ExpertFormat::mxfp8)) {
         detail::up_120a(x_bf16, m, idx, expert, out_bf16, grid, split, loop, evict_first,
@@ -200,7 +200,8 @@ void up_impl(const uint16_t* x_bf16, int m, const int32_t* idx, const weights::E
                     }
                 });
             });
-        } else if constexpr (kH == 2048 && (kI == 512 || kI == 256) && kExperts == 256 &&
+        } else if constexpr (kH == 2048 && (kI == 512 || kI == 256 || kI == 128) &&
+                             kExperts == 256 &&
                              std::decay_t<decltype(fmt_tag)>::value ==
                                  weights::ExpertFormat::q8_0) {
             if (is_q8_0_split_aligned(expert.w13, expert.w13_scale, 4)) {
@@ -404,6 +405,15 @@ void up(const uint16_t* x_bf16, int m, const int32_t* idx, const weights::Expert
                                               stream, x_q8_qs, x_q8_ds, out_q8_act);
             } else {
                 up_impl<2048, 256, 256, false>(x_bf16, m, idx, expert, out_bf16, facts, paths,
+                                               stream, x_q8_qs, x_q8_ds, out_q8_act);
+            }
+            return;
+        case TileSpec::h2048_i128_e256:
+            if (shape.softcap_act) {
+                up_impl<2048, 128, 256, true>(x_bf16, m, idx, expert, out_bf16, facts, paths,
+                                              stream, x_q8_qs, x_q8_ds, out_q8_act);
+            } else {
+                up_impl<2048, 128, 256, false>(x_bf16, m, idx, expert, out_bf16, facts, paths,
                                                stream, x_q8_qs, x_q8_ds, out_q8_act);
             }
             return;

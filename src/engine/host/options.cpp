@@ -91,8 +91,8 @@ void validate_parallel(const Options& options) {
             }
             return;
         case ParallelMode::tp:
-            if (devices.size() != 2) {
-                throw std::invalid_argument("--parallel tp requires exactly 2 devices, got " +
+            if (devices.size() != 2 && devices.size() != 4) {
+                throw std::invalid_argument("--parallel tp requires 2 or 4 devices, got " +
                                             std::to_string(devices.size()));
             }
             return;
