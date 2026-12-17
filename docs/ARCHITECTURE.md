@@ -1,8 +1,8 @@
-# `170hx-seppia-mflashkv-qwen4` 系统架构规范
+# `170hx-qwen4` 系统架构规范
 
-> 配套文档：[README.md](../README.md) · [BENCHMARKS.md](BENCHMARKS.md) · [sealkv.md](sealkv.md) · [PERF_ENGINEERING.md](PERF_ENGINEERING.md) · [CODING_STYLE.md](CODING_STYLE.md)
+> 配套文档：[README.md](../README.md) · [简体中文 README](../README.zh-CN.md) · [BENCHMARKS.md](BENCHMARKS.md) · [sealkv.md](sealkv.md) · [PERF_ENGINEERING.md](PERF_ENGINEERING.md) · [CODING_STYLE.md](CODING_STYLE.md)
 
-本文说明 `seppia`（纯 C++20 / CUDA 12.8 单二进制推理引擎）与 `tools/seppia-router`（零外部依赖 Go 前缀亲和路由器）的当前生产架构。重点覆盖六层无环依赖底座、`Qwen4-35B-A3B` 混合执行流、`SealKV (seal4)` + `MFlashKV (QSA)` 内存模型、`INT8` Dense + `Q8_0_split` MoE 双流融合算子、Direct-P2P `TP=2/TP=4` 与 `< 2 KB` 分布式采样协议，以及单卡 `B=1..8` 连续批处理和协作前缀分叉机制。
+本文说明 `seppia`（纯 C++20 / CUDA 12.8 单二进制推理引擎）与 `tools/seppia-router`（零外部依赖 Go 多槽前缀亲和路由器）的当前生产架构。重点覆盖六层无环依赖底座、`Qwen4-35B-A3B` 混合执行流、`SealKV (seal4)` + `MFlashKV (QSA)` 内存模型、`INT8` Dense + `M=1..8` 融合 `Q8_0_split` MoE 与 `TP=1` 融合 Argmax、Direct-P2P `TP=2/TP=4` `< 2 KB` 分布式采样，以及单卡 `{1, 2, 3, 4, 8}` 连续批处理、图化批处理 `DFlash2` 和协作前缀分叉机制。
 
 ---
 
@@ -11,9 +11,9 @@
 1. [六层无环依赖 DAG 与零溢出工程底座](#1-六层无环依赖-dag-与零溢出工程底座)
 2. [`Qwen4-35B-A3B` 混合执行架构与延迟融合 GDN 提交](#2-qwen4-35b-a3b-混合执行架构与延迟融合-gdn-提交)
 3. [`SealKV (seal4)` 无损格型 KV 缓存、`MFlashKV (QSA)` 与三级 Direct-I/O 存储](#3-sealkv-seal4-无损格型-kv-缓存mflashkv-qsa-与三级-direct-io-存储)
-4. [`INT8` Dense 与 `Q8_0_split` MoE 协同设计 (`TP=1/2/4` 通用加速)](#4-int8-dense-与-q8_0_split-moe-协同设计-tp124-通用加速)
+4. [`INT8` Dense、`M=1..8` 融合 `Q8_0_split` MoE 与 `TP=1` 融合 Argmax (`TP=1/2/4` 通用加速)](#4-int8-densem18-融合-q8_0_split-moe-与-tp1-融合-argmax-tp124-通用加速)
 5. [Direct-P2P 多卡张量并行 (`TP=2` / `TP=4`) 与 `< 2 KB` 零 Logit 聚合分布式采样](#5-direct-p2p-多卡张量并行-tp2--tp4-与--2-kb-零-logit-聚合分布式采样)
-6. [单卡 `B=1..8` 动态连续批处理、协作前缀分叉 (`H4 + H6`) 与 `DFlash2` 投机解码](#6-单卡-b18-动态连续批处理协作前缀分叉-h4--h6-与-dflash2-投机解码)
+6. [单卡 `{1, 2, 3, 4, 8}` 连续批处理、图化批处理 `DFlash2`、协作前缀分叉 (`H4 + H6`) 与多槽集群路由](#6-单卡-1-2-3-4-8-连续批处理图化批处理-dflash2协作前缀分叉-h4--h6-与多槽集群路由)
 
 ---
 
@@ -127,15 +127,15 @@ flowchart LR
 
 ---
 
-## 4. `INT8` Dense 与 `Q8_0_split` MoE 协同设计 (`TP=1/2/4` 通用加速)
+## 4. `INT8` Dense、`M=1..8` 融合 `Q8_0_split` MoE 与 `TP=1` 融合 Argmax (`TP=1/2/4` 通用加速)
 
-`Qwen4-35B-A3B` 解码期单 token 仅激活 `8 / 256` 专家（`~3B` 活跃参数），性能由 HBM2e 带宽、启动次数和重复量化开销共同决定。Wave 2 对 `INT8` Dense 与 `Q8_0_split` MoE 实施四项 `TP=1/2/4` 通用协同重构：
+`Qwen4-35B-A3B` 解码期单 token 仅激活 `8 / 256` 专家（`~3B` 活跃参数），性能由 HBM2e 带宽、内核启动次数与重复量化开销共同决定。Wave 2 与 Wave 3 对 `INT8` Dense、`Q8_0_split` MoE 与 `lm_head` 实施全路径协同重构：
 
-### 4.1 预量化 `x_q8` 融合与 `M=1` / `M=2..8` 双路径 MoE
+### 4.1 预量化 `x_q8` 融合与 `M=1..8` 全路径 `up -> act_q8 -> down` 融合 MoE
 
 1. **融合输出 `x_q8`**：`hc_up_pre_mix_int8`（[src/models/qwen4/qwen4_kernels.cu](../src/models/qwen4/qwen4_kernels.cu)）在生成 4 流混合激活 `mixed (BF16)` 的同时，直接将量化后的 `Q8_1` 码字 `q8_qs` 与块缩放 `q8_ds` 写入工作区，零额外内存读写。
-2. **`M=1` 融合 `up->down` 路径**：`moe_up_q8_split_m1_preq_kernel`（[src/kernels/moe/moe_device.cuh](../src/kernels/moe/moe_device.cuh)）直接读取 `x_q8`，在完成门控 SwiGLU 激活后直接输出 `act_q8` 到工作区（`supports_q8_fused_up_down`），由 `moe::down` 直接消费 `act_q8_ready = true`，彻底绕开 `BF16` 中间张量回写与重读。
-3. **`M=2..8` 投机验证路径**：`moe_up_q8_split_multi_preq_kernel` 直接复用预量化 `x_q8`，消除每个 CTA 重复执行 `BF16 -> Q8_1` 激活量化的指令与带宽开销。
+2. **`M=1` 融合 `up -> act_q8 -> down`**：`moe_up_q8_split_m1_preq_kernel`（[src/kernels/moe/moe_device.cuh](../src/kernels/moe/moe_device.cuh)）直接读取 `x_q8`，在完成门控 SwiGLU 激活后直接输出 `act_q8` 到工作区（`supports_q8_fused_up_down`），由 `moe::down` 直接消费 `act_q8_ready = true`，彻底绕开 `BF16` 中间张量回写与重读。
+3. **`M=2..8` 投机验证与批处理融合 `up -> act_q8 -> down` (Wave-3B)**：`moe_up_q8_split_multi_preq_kernel<..., k_emit_q8 = true>`（[src/kernels/moe/moe_device.cuh](../src/kernels/moe/moe_device.cuh)、[src/kernels/moe/up.cu](../src/kernels/moe/up.cu)）复用预量化 `x_q8`，在共享内存 `s_act` 内直接量化 SwiGLU 结果并写出 `Q8Block` 供 `moe_down_q8_split_multi_preq_kernel`（[src/kernels/moe/down.cu](../src/kernels/moe/down.cu)）直接消费（`act_q8_ready = true`，[src/models/qwen4/qwen4_forward.cpp](../src/models/qwen4/qwen4_forward.cpp)）。这在 `M=2..8` 投机校验与连续批处理解码中彻底省去 `BF16` 中间激活往返及二次 `quantize_q8_1_global_kernel` 启动，在 `sm_80` 上经 `cuobjdump` 验证 `0 B` 栈帧、`0 B` 本地显存与 `0` 条 SASS `STL`/`LDL`。
 
 ### 4.2 双流并发：`SharedAuxMode` 将共享 MLP 与 MoE 在 CUDA Graph 内重叠
 
@@ -151,6 +151,12 @@ flowchart LR
 - **内联小 K `Q8_0_split` MMA**：`supports_inline_small_k_q8_split` 覆盖 `K in {128, 256, 512}`；
 - **原生 `BF16/FP8/INT8` `GEMV`**：补齐 `K in {128, 1024}` 原生核函数，覆盖 `TP=4` 的 `shared_down` 与注意力输出投影；
 - **`TP=4` MoE 下投影核**：新增 `TileSpec::h2048_i128_e256`、`Q8Split4RowsDown<128>`（每线程仅 `1 uint4/lane` 向量化加载）以及 `combine_ybuf_to_sbuf` 跨步归约，将 `TP=4` 运行期 `dequant_fallback` 降至 **`0`**。
+
+### 4.4 `TP=1` / 非切分贪婪 `HeadMode::fused_argmax` (Wave-3A)
+
+对于未切分词表的 `TP=1`（及 `PP=2` 尾段 `st.head`），Wave-3A 在 [src/models/qwen4/qwen4_internal.h](../src/models/qwen4/qwen4_internal.h)、[src/models/qwen4/qwen4_forward.cpp](../src/models/qwen4/qwen4_forward.cpp)、[src/models/qwen4/qwen4_spec.cpp](../src/models/qwen4/qwen4_spec.cpp) 与 [src/models/qwen4/qwen4_kernels.cu](../src/models/qwen4/qwen4_kernels.cu) 中引入 `HeadMode::fused_argmax`：
+- 当处于贪婪解码（`temperature <= 0`，或非投机单步 `top_k == 1`）、无 forced token 且 `can_fuse_unsharded_argmax(m)`（即 `kernels::dense::supports_gemv_topk(lm_head, m, 1)`）成立时，`emit_decode_segment` 直接调用 `kernels::dense::gemv_topk(..., top_k = 1)` 与 `kernels_q4::reduce_topk1_argmax`，将最终 `argmax` token ID 直接写入 `state_->dev_argmax`，彻底省去 `[m, 248320]` FP32 Logits 显存写回与再次读取。
+- 当重复/频率/存在惩罚（repetition/frequency/presence）激活时，通过 `kernels::dense::GemvTopkPenalty`（结合 `st.dev_penalty_state`、`st.dev_pen_cfg` 与 `GraphKey::with_penalty`）直接在 `gemv_topk` 核内施加惩罚；非贪婪采样、forced token、批处理异构采样或不支持 `supports_gemv_topk` 的词表形态自动走 `HeadMode::full_logits`。
 
 ---
 
@@ -195,24 +201,30 @@ flowchart LR
 
 ---
 
-## 6. 单卡 `B=1..8` 动态连续批处理、协作前缀分叉 (`H4 + H6`) 与 `DFlash2` 投机解码
+## 6. 单卡 `{1, 2, 3, 4, 8}` 连续批处理、图化批处理 `DFlash2`、协作前缀分叉 (`H4 + H6`) 与多槽集群路由
 
-### 6.1 `{1, 2, 3, 4, 8}` 分桶 CUDA Graph 与批处理 `DFlash2`
+### 6.1 `{1, 2, 3, 4, 8}` 精确分桶 CUDA Graph 与图化批处理 `DFlash2` (Wave-3A)
 
-- **分桶图执行（[src/models/qwen4/arch.h](../src/models/qwen4/arch.h)）**：`bucket_batch_size` 将活跃槽数映射至 `{1, 2, 3, 4, 8}` 五个静态图桶，`batch_draft_cap` 按 `k_qwen4_batch_m_budget = 8` 动态分配每槽投机窗口（`B=1` 时 `draft=7` 满窗；`B=2` 时每槽 `draft=3`；`B=3` 时每槽 `draft=2`；`B=4` 时每槽 `draft=1`；`B=8` 时每槽 `M=1`），由设备端描述表 `Qwen4BatchLaneDesc` 驱动各槽独立位置、KV 指针与惩罚状态。
-- **`DFlash2` 5 层块扩散草稿器（[src/models/common/dflash2.h](../src/models/common/dflash2.h)）**：`BF16` 加载，默认置信度截断阈值 `k_default_min_confidence = 0.40f`（在保证分布严格等价的前提下提高有效提议覆盖率），支持多槽独立 `SlotState`、批提交 `run_batched_commit` 与批草稿波次 `run_batched_draft_wave`。
+- **五档静态图桶（[src/models/qwen4/arch.h](../src/models/qwen4/arch.h)）**：`bucket_batch_size` 将活跃槽数精确映射至 `{1, 2, 3, 4, 8}`，`batch_draft_cap` 按 `k_qwen4_batch_m_budget = 8` 分配每槽投机草稿上限（`B=1 -> 7`, `B=2 -> 3`, `B=3 -> 2`, `B=4 -> 1`, `B=8 -> 0`），由设备端描述表 `Qwen4BatchLaneDesc` 驱动各槽独立位置、KV 指针与惩罚状态。新增精确 `B=3` 桶消除了此前 3 路 `1M seal4` 槽位向上取整到 `B=4` 带来的 25% 空闲填充计算浪费。
+- **全图化批处理 `DFlash2`（[src/models/common/dflash2.h](../src/models/common/dflash2.h), [dflash2.cpp](../src/models/common/dflash2.cpp), [dflash2_kernels.cu](../src/models/common/dflash2_kernels.cu)）**：
+  - `BF16` 5 层块扩散草稿器（默认 `k_default_min_confidence = 0.40f`）通过 `model::GraphCache` + `model::capture_or_replay` 将多槽批提交（`batch_commit_graphs_`，键 `BatchCommitKey{total_rows, stream}`）、批草稿前向波次（`batch_draft_graphs_`，键 `BatchDraftKey{wave_n, pred_k, stream}`）以及切分反嵌入后处理（`batch_draft_post_graphs_`）全部纳入 CUDA Graph 回放。
+  - `Qwen4Runtime::step_decode_batch`（[src/models/qwen4/qwen4_batch.cpp](../src/models/qwen4/qwen4_batch.cpp)）经 `draft::BatchAdvanceReq::max_draft_tokens`（[include/seppia/draft.h](../include/seppia/draft.h)）向草稿器透传当前桶的 `draft_cap`；`DFlash2` 在因果模式下按 `eff_blk = min(block_size, shift_label ? num_pred : num_pred + 1)` 收缩块长减少冗余注意力与 MLP 计算，并在设备端通过 `BatchDraftWaveDesc::slot_cap` 对每槽提议长度做精确截断。
+  - 批描述表采用 16 槽锁页环（`k_batch_desc_ring = 16`，`BatchCommitDevDesc` / `BatchDraftWaveDesc`）配合每槽 `cuda::Event` 同步，在析构与重配置路径由 `drain_desc_rings()` 保障生命周期安全；lm_head Top-K 或图捕获回退通过 `perf::state().note("draft_topk_fallback", ...)` 与 `dflash2_batch_graph_fallback` 显式遥测，并同步删除了全部 6 个旧版非 `_dev` 批包装核（`pack_commit_taps_batched`、`fused_kv_norm_rope_store_batched`、`set_batch_draft_params`、`fused_qkv_norm_rope_batched`、`block_attention_batched`、`selector_walk_batched`，净删约 350 LOC）。
 
 ### 6.2 SRPF 切片抢占与协作共享前缀分叉 (`H4 + H6`)
 
-多 Agent 并发场景下常出现 `4–8` 个请求携带完全相同的 `16K+` 系统/仓库前缀同时到达。若逐路冷预填充，会产生 `C×` 重复计算与数十秒的队头阻塞。
+多 Agent 并发场景下常出现 `4-8` 个请求携带完全相同的 `16K+` 系统/仓库前缀同时到达。若逐路冷预填充，会产生 `C×` 重复计算与数十秒的队头阻塞。
 
 [src/engine/cuda/slot_pool.h](../src/engine/cuda/slot_pool.h) 实现了 `H4 + H6` 协作前缀分叉与 SRPF 抢占调度：
 1. **前缀对齐识别**：`shared_fork_prefix_tokens` 检测排队与预填充中的请求间最长公共前缀，按 `k_seal_block_tokens = 16` 向下对齐（最小触发长度 `k_min_shared_prefix_fork_tokens = 512`）。
 2. **先导槽唯一冷预填充**：`plan_cooperative_prefill` 选定单个先导槽优先推进至 `target_fork_pos`，其余共享相同前缀的从属槽暂缓重复预填充（同时用 `starvation_slices` 防止异构非共享短请求饥饿）。
-3. **卡内 HBM2e 零重算分叉**：先导槽到达 `target_fork_pos` 时调用 `save_shared_prefix_checkpoint`，随后通过 `clone_shared_prefix_to_slot` 在 GPU HBM2e 内部异步复制 `seal4` KV 池、`QSA` 索引、`GDN`/`PLE` 状态及 `DFlash2` 环形状态到各从属槽；各从属槽仅需预填充各自独有的尾部后缀即可进入 `B=8` 连续批处理解码。
+3. **卡内 HBM2e 零重算分叉**：先导槽到达 `target_fork_pos` 时调用 `save_shared_prefix_checkpoint`，随后通过 `clone_shared_prefix_to_slot` 在 GPU HBM2e 内部异步复制 `seal4` KV 池、`QSA` 索引、`GDN`/`PLE` 状态及 `DFlash2` 环形状态到各从属槽；各从属槽仅需预填充各自独有的尾部后缀即可进入连续批处理解码。
 4. **SRPF 可重入预填充切片**：长上下文预填充按 `--prefill-slice`（默认 `4096` token）切片执行，每片间隙穿插活跃解码轮次与短请求，消除长文预填充造成的交互卡顿。
 
-### 6.3 协议兼容层与集群路由
+### 6.3 协议兼容层与多槽前缀亲和集群路由 (`0ac4f77`)
 
-- **协议层（[src/serve/](../src/serve/)）**：单端口原生支持 OpenAI `/v1/chat/completions`、有状态 `/v1/responses`（`previous_response_id` 链式上下文）、Anthropic `/v1/messages` 与 `/v1/messages/count_tokens`，内置 `Qwen4` Thinking ON/OFF 双模默认采样和推理循环守护。
-- **集群路由层（[tools/seppia-router/](../tools/seppia-router/)）**：零外部依赖 Go HTTP/SSE 路由器，按前缀哈希和 `previous_response_id` 将多轮请求路由至持有热 KV 的物理后端，在单机多卡或多节点部署下自动兼顾前缀命中率与空闲算力溢出。
+- **协议层与低延迟传输（[src/serve/](../src/serve/)）**：单端口原生支持 OpenAI `/v1/chat/completions`、有状态 `/v1/responses`（`previous_response_id` 链式上下文）、Anthropic `/v1/messages` 与 `/v1/messages/count_tokens`，内置 `Qwen4` Thinking ON/OFF 双模默认采样和推理循环守护。`src/serve/http.cpp` 的 `configure_socket` 在全平台（Linux 与 Windows）对服务套接字启用 `TCP_NODELAY`（Linux 同时配置 TCP keep-alive 与 `TCP_USER_TIMEOUT`），避免 SSE 流式 token 触发 Nagle 聚合停顿。
+- **多槽集群路由层（[tools/seppia-router/](../tools/seppia-router/)）**：零外部依赖 Go HTTP/SSE 路由器针对多卡连续批处理集群完成全面重构（`0ac4f77`）：
+  - **多槽容量感知与 `vramSlots` LRU**：通过 `/health` 实时采集各卡 `max_batch` 与 `running_slots`，在每个 Worker 上维护与 `--max-batch`（`1..8`，生产 `1M` 甜点为 `3`）对齐的多槽 `vramSlots` LRU 表（追踪 `leafHash` 与 `persisted` 状态）。
+  - **`inflightPrefixes` 并发 `H4+H6` 共享前缀归并**：当多路携带相同长前缀的冷请求同时到达时，路由器将它们归并至同一张仍有空闲批槽位的 GPU，触发卡内 HBM2e `clone_slot_checkpoint` 零重算分叉，避免多卡各自重复冷预填充。
+  - **高可靠连接治理与热路径零分配**：限制上游保活连接池（`MaxIdleConns=32`, `MaxIdleConnsPerHost=4`, `IdleConnTimeout=3s`）防止耗尽 `cpp-httplib` 工作线程；实施 2-strike 健康探测迟滞（`healthFailThreshold=2`）、`<250 ms`（`staleConnRetryWindow`）安全陈旧保活连接单次重试、按后端宿主机隔离的 `ssdRestoreSems` 并发信号量、`toolsCanonCache` v1 比特精确 SHA-256 工具定义缓存、零分配流式 JSON 字符串解转义（`unescapeJSONStringToBuf` / `streamUnescapeJSONString`），以及紧凑型 `affinity.json` 原子持久化。
