@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <compare>
 #include <limits>
 #include <memory>
@@ -249,6 +250,15 @@ int fit_multi_slot_ctx_or_throw(const gpu::Profile& profile, std::size_t free_vr
                                  std::to_string(num_slots) + " slots");
     }
     return fitted;
+}
+
+ModelConfig fit_model_for_parallel(ModelConfig model, ParallelMode parallel,
+                                   std::span<const models::DeviceShare> shares) noexcept {
+    if (parallel == ParallelMode::tp && shares.size() > 1 && model.indexer_head_dim > 0) {
+        const double share = std::max(shares.front().fraction, 1e-6);
+        model.indexer_head_dim *= std::max(1, static_cast<int>(std::lround(1.0 / share)));
+    }
+    return model;
 }
 
 int fit_ctx_or_throw(const gpu::Profile& profile, std::size_t margin_bytes, const char* caller,

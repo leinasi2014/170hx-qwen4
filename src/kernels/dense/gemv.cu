@@ -5143,7 +5143,7 @@ void gemv_topk(const void* x_bf16, int m, int k, const weights::Dense& w, int va
     SEPPIA_CHECK(x_bf16 && stage_vals && stage_ids, "dense::gemv_topk: null argument");
     SEPPIA_CHECK(supports_gemv_topk(w, m, top_k) && k == w.cols,
                  "dense::gemv_topk: unsupported shape or format");
-    SEPPIA_CHECK(valid_rows >= top_k && valid_rows <= w.rows,
+    SEPPIA_CHECK(valid_rows >= 1 && valid_rows <= w.rows,
                  "dense::gemv_topk: invalid valid_rows");
     validate_dense(w, k, true);
     const int n_blocks = gemv_topk_blocks(valid_rows);

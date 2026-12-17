@@ -781,7 +781,7 @@ void Qwen4Runtime::sharded_unembed_topk(const void* pred_hidden_bf16_dev, int ro
             if (r > 0) kernels_q4::fill_empty_val_id(su.send_buf[ru], rows * top_k, s);
             return;
         }
-        if (valid_r >= top_k && kernels::dense::supports_gemv_topk(w, rows, top_k)) {
+        if (kernels::dense::supports_gemv_topk(w, rows, top_k)) {
             const int n_blocks = kernels::dense::gemv_topk_blocks(valid_r);
             kernels::dense::gemv_topk(x_dev, rows, hidden, w, valid_r, top_k, su.stage_vals[ru],
                                       su.stage_ids[ru], cfg_.facts, cfg_.profile.precision.paths, s,
@@ -854,6 +854,7 @@ void Qwen4Runtime::sharded_unembed_topk(const void* pred_hidden_bf16_dev, int ro
         .cap_bits = cap_bits,
     };
 
+    std::atomic<bool> graph_fallback{false};
     tp_pool_.run_all(tp, [&](int r) {
         const auto ru = static_cast<std::size_t>(r);
         const StageState& st = state_->stages[ru];
@@ -862,8 +863,16 @@ void Qwen4Runtime::sharded_unembed_topk(const void* pred_hidden_bf16_dev, int ro
         kernels::dense::ensure_q8_scratch(sr);
         auto emit = [&] { emit_rank(r, sr); };
         const auto res = model::capture_or_replay(*su.graphs[ru], key, sr, emit);
-        if (res.status == model::GraphReplay::fallback) emit();
+        if (res.status == model::GraphReplay::fallback) {
+            perf::state().note("sharded_unembed_graph_fallback",
+                               res.error ? res.error : "sharded unembed graph capture failed");
+            graph_fallback.store(true, std::memory_order_relaxed);
+            emit();
+        }
     });
+    if (graph_fallback.load(std::memory_order_relaxed)) {
+        perf::state().spec_graph.hit(false, "sharded_unembed_graph_fallback");
+    }
 }
 
 void Qwen4Runtime::sharded_lm_head_logits(const __nv_bfloat16* final_h_rank0, int rows,
@@ -1003,6 +1012,11 @@ void Qwen4Runtime::allocate_stage_state(StageState& st, int ctx_tokens) {
         st.batch_commit_h2d_done[i] = cuda::Event::create();
         st.batch_commit_h2d_in_flight[i] = false;
     }
+    if (st.penalty_h2d_in_flight && st.penalty_h2d_done) {
+        st.penalty_h2d_done.sync();
+    }
+    st.penalty_h2d_done = cuda::Event::create();
+    st.penalty_h2d_in_flight = false;
     if (!st.aux_stream) st.aux_stream = cuda::OwnedStream::create(true);
     if (!st.aux_fork_event) st.aux_fork_event = cuda::Event::create();
     if (!st.aux_join_event) st.aux_join_event = cuda::Event::create();

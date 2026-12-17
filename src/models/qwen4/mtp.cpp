@@ -4,6 +4,7 @@
 #include "core/host/check.h"
 #include "core/host/math.h"
 #include "core/host/os.h"
+#include "core/host/perf.h"
 #include "kernels/attn/gqa_qsa.h"
 #include "kernels/norm/norm.h"
 #include "kernels/rope/rope.h"
@@ -128,6 +129,10 @@ MtpDrafter::MtpDrafter(Qwen4Runtime& rt, const draft::Settings& settings, int ma
       max_steps_(resolve_mtp_steps(settings)),
       vocab_override_(resolve_mtp_vocab_override(rt.model_.vocab_size)),
       graphs_enabled_(rt.graphs_enabled_ && !rt.is_sharded_head()) {
+    if (rt.graphs_enabled_ && rt.is_sharded_head()) {
+        perf::state().note("mtp_sharded_head_eager",
+                           "MTP draft graphs disabled under sharded TP head");
+    }
     weights_ = load_mtp_weights(rt_.cfg_, rt_.model_, rt_.stream());
     uint64_t fp = math::fnv1a64("seppia.qwen4.mtp.v1");
     fp = math::hash_combine(fp, weights_->hash);

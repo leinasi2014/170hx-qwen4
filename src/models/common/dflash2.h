@@ -485,6 +485,7 @@ class DFlash2 final : public draft::Drafter {
     void run_draft_pass(int slot, nn::Ctx& c, bool skip_unembed = false,
                         DraftIo* out_io = nullptr) const;
     void run_draft_post(int slot, const DraftIo& io, Stream stream) const;
+    void run_sharded_draft_tail(int slot, const DraftIo& io, Stream stream, bool use_graph) const;
     void run_commit_chunk(int slot, nn::Ctx& c, const __nv_bfloat16* taps_bf16_dev, int rows,
                           const int64_t* start_pos_dev, int64_t start_pos) const;
     void run_batched_commit(std::span<const draft::BatchAdvanceReq> reqs, int total_rows,

@@ -2197,12 +2197,16 @@ topk_stage2_kernel(const float* __restrict__ stage_vals, const int32_t* __restri
     }
 
     if (tid < top_k) {
-        float v = sm_vals[tid] * output_multiplier;
-        if (pre_softcap > 0.0f) v = pre_softcap * fast_tanh_f32(v / pre_softcap);
+        const int32_t id = sm_ids[tid];
+        float v = -INFINITY;
+        if (id != 0x7FFFFFFF) {
+            v = sm_vals[tid] * output_multiplier;
+            if (pre_softcap > 0.0f) v = pre_softcap * fast_tanh_f32(v / pre_softcap);
+        }
         const std::size_t out_idx =
             static_cast<std::size_t>(row) * static_cast<std::size_t>(top_k) +
             static_cast<std::size_t>(tid);
-        cand_ids_out[out_idx] = sm_ids[tid];
+        cand_ids_out[out_idx] = id;
         unary_logits_out[out_idx] = v;
     }
 }
@@ -2736,7 +2740,7 @@ void topk_candidates(const float* logits, int rows, int valid_vocab, int row_str
     SEPPIA_CHECK(logits != nullptr && stage_vals != nullptr && stage_ids != nullptr &&
                      cand_ids_out != nullptr && unary_logits_out != nullptr,
                  "dflash2::topk_candidates: null pointer");
-    SEPPIA_CHECK(valid_vocab >= top_k && row_stride >= valid_vocab && top_k >= 1 &&
+    SEPPIA_CHECK(valid_vocab >= 1 && row_stride >= valid_vocab && top_k >= 1 &&
                      top_k <= k_max_top_k,
                  "dflash2::topk_candidates: invalid shape");
     const dim3 grid1(static_cast<unsigned>(k_topk_chunks), static_cast<unsigned>(rows));

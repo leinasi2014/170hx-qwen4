@@ -390,6 +390,8 @@ struct StageState {
     std::array<bool, k_input_stage_slots> batch_input_h2d_in_flight{};
     std::array<cuda::Event, k_input_stage_slots> batch_commit_h2d_done;
     std::array<bool, k_input_stage_slots> batch_commit_h2d_in_flight{};
+    cuda::Event penalty_h2d_done;
+    bool penalty_h2d_in_flight = false;
     BatchInputStageSlot* dev_batch_input = nullptr;
     BatchCommitStageSlot* dev_batch_commit = nullptr;
     int32_t* dev_tokens = nullptr;
@@ -870,9 +872,15 @@ class Qwen4Runtime final : public ModelRuntime {
                               int top_k, float output_multiplier, float pre_cap,
                               int32_t* cand_ids_out, float* unary_logits_out, Stream stream,
                               bool use_graph) const;
+    void wait_penalty_h2d_all();
+    void drain_non_head_streams();
     void init_penalties_all(const kernels::head::PenaltyParams& pen,
                             std::span<const int32_t> prompt_ids);
     void record_generated_all(std::span<const int32_t> toks);
+    void run_sharded_step1(int32_t tok, int pos, bool greedy, bool temp_only,
+                           const kernels::head::PenaltyParams& pen,
+                           const kernels::head::SamplingParams& params,
+                           kernels::head::SamplerRng& rng);
     void run_sharded_verify_temp(int m, const draft::Proposal& clipped,
                                  const kernels::head::PenaltyParams& pen, float temperature,
                                  kernels::head::SamplerRng& rng);

@@ -67,6 +67,7 @@ struct AllReduceRankView {
     uint32_t slot_u4 = 0;
     uint32_t rank = 0;
     uint32_t num_ranks = 0;
+    bool is_p2p = false;
 };
 
 static_assert(std::is_trivially_copyable_v<AllReduceRankView>);

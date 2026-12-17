@@ -8,6 +8,7 @@
 #include "engine/cuda/slot_pool.h"
 #include "engine/cuda/validate.h"
 #include "engine/host/options.h"
+#include "kernels/dense/dense.h"
 #include "l1_common.h"
 #include "models/common/model.h"
 #include "models/common/registry.h"
@@ -26,6 +27,7 @@
 #include <fstream>
 #include <limits>
 #include <map>
+#include <numeric>
 #include <string>
 #include <vector>
 
@@ -1202,6 +1204,17 @@ void compare_sharded_penalties_and_temp(const char* fmt_tag, const std::filesyst
         const GenOut r_tp = run_generate(*eng_tp, prompt, 20, greedy_pen);
         SEPPIA_TEST_CHECK(perf::state().decode_graph.seen && !perf::state().decode_graph.off);
         SEPPIA_TEST_CHECK(r_tp.tokens == r_single.tokens);
+
+        Sampling topk1_temp = greedy_pen;
+        topk1_temp.temperature = 0.7f;
+        topk1_temp.top_k = 1;
+        topk1_temp.seed = 42ULL;
+        const GenOut k1_single = run_generate(*eng_single, prompt, 20, topk1_temp);
+        perf::state().reset();
+        const GenOut k1_tp = run_generate(*eng_tp, prompt, 20, topk1_temp);
+        SEPPIA_TEST_CHECK(perf::state().decode_graph.seen && !perf::state().decode_graph.off);
+        SEPPIA_TEST_CHECK(k1_tp.tokens == k1_single.tokens);
+        SEPPIA_TEST_CHECK(k1_tp.tokens == r_single.tokens);
     }
 
     {
@@ -1279,6 +1292,108 @@ void compare_sharded_penalties_and_temp(const char* fmt_tag, const std::filesyst
                 tp_ranks, fmt_tag);
 }
 
+void compare_sharded_unembed_partial_shard(const char* fmt_tag, const std::filesystem::path& path,
+                                           int tp_ranks, AllReduceMode ar_mode,
+                                           bool force_bf16_dense) {
+    auto open_rt = [&](int ranks) {
+        Options opt = synthetic_options(path, true, ranks, ar_mode, force_bf16_dense);
+        const std::vector<int> devs = resolved_devices(opt);
+        CUDA_CHECK(cudaSetDevice(devs.front()));
+        const gpu::Facts facts = gpu::read(devs.front());
+        const ResolvedOptions resolved = resolve_options(opt, facts);
+        register_builtin_models();
+        const models::RuntimeConfig cfg = make_runtime_config(resolved, facts, false, true);
+        auto rt = models::open_model(cfg, edit::Plan{});
+        const int hd = rt->head_device() >= 0 ? rt->head_device() : devs.front();
+        CUDA_CHECK(cudaSetDevice(hd));
+        rt->finalize_ctx_and_graphs(2048);
+        return rt;
+    };
+
+    constexpr int k_rows = 4;
+    constexpr int k_topk = 16;
+    const int vocab_loc = k_vocab / tp_ranks;
+    const int valid_vocab = vocab_loc + 3;
+
+    std::vector<uint16_t> h_x(static_cast<std::size_t>(k_rows) * k_hidden);
+    for (std::size_t i = 0; i < h_x.size(); ++i) {
+        const uint64_t h = math::splitmix64(0x5A170000ULL + static_cast<uint64_t>(i));
+        const float v = (static_cast<float>(h >> 40) / 16777216.0f - 0.5f) * 0.6f;
+        h_x[i] = f32_to_bf16(v);
+    }
+
+    std::vector<float> ref_logits(static_cast<std::size_t>(k_rows) * k_vocab);
+    {
+        auto rt_single = open_rt(1);
+        const draft::SharedWeights sw = rt_single->shared_drafter_weights();
+        const cuda::ScopedDevice guard(rt_single->head_device());
+        const Stream s = rt_single->stream();
+        cuda::DeviceBuffer d_x(h_x.size() * sizeof(uint16_t));
+        d_x.copy_from_host_async(h_x.data(), h_x.size() * sizeof(uint16_t), s);
+        cuda::DeviceBuffer d_logits(ref_logits.size() * sizeof(float));
+        kernels::dense::gemv(d_x.data(), k_rows, k_hidden, sw.unembed,
+                             reinterpret_cast<float*>(d_logits.data()), rt_single->facts(),
+                             rt_single->paths(), s);
+        CUDA_CHECK(cudaMemcpyAsync(ref_logits.data(), d_logits.data(),
+                                   ref_logits.size() * sizeof(float), cudaMemcpyDeviceToHost, s));
+        cuda::sync_download(s);
+    }
+
+    std::vector<int32_t> exp_ids(static_cast<std::size_t>(k_rows) * k_topk);
+    std::vector<float> exp_vals(static_cast<std::size_t>(k_rows) * k_topk);
+    for (int r = 0; r < k_rows; ++r) {
+        std::vector<int32_t> order(static_cast<std::size_t>(valid_vocab));
+        std::iota(order.begin(), order.end(), 0);
+        const float* row = ref_logits.data() + static_cast<std::size_t>(r) * k_vocab;
+        std::partial_sort(order.begin(), order.begin() + k_topk, order.end(),
+                          [row](int32_t a, int32_t b) {
+                              if (row[a] != row[b]) return row[a] > row[b];
+                              return a < b;
+                          });
+        for (int k = 0; k < k_topk; ++k) {
+            const std::size_t idx = static_cast<std::size_t>(r) * k_topk + k;
+            exp_ids[idx] = order[static_cast<std::size_t>(k)];
+            exp_vals[idx] = row[order[static_cast<std::size_t>(k)]];
+        }
+    }
+
+    {
+        auto rt_tp = open_rt(tp_ranks);
+        const draft::SharedWeights sw = rt_tp->shared_drafter_weights();
+        SEPPIA_TEST_CHECK(static_cast<bool>(sw.sharded_unembed));
+        const cuda::ScopedDevice guard(rt_tp->head_device());
+        const Stream s = rt_tp->stream();
+        cuda::DeviceBuffer d_x(h_x.size() * sizeof(uint16_t));
+        d_x.copy_from_host_async(h_x.data(), h_x.size() * sizeof(uint16_t), s);
+        const std::size_t out_n = static_cast<std::size_t>(k_rows) * k_topk;
+        cuda::DeviceBuffer d_ids(out_n * sizeof(int32_t));
+        cuda::DeviceBuffer d_vals(out_n * sizeof(float));
+        std::vector<int32_t> got_ids(out_n);
+        std::vector<float> got_vals(out_n);
+
+        for (const bool use_graph : {false, true, true}) {
+            perf::state().reset();
+            sw.sharded_unembed(d_x.data(), k_rows, valid_vocab, k_topk, 1.0f, 0.0f,
+                               reinterpret_cast<int32_t*>(d_ids.data()),
+                               reinterpret_cast<float*>(d_vals.data()), s, use_graph);
+            CUDA_CHECK(cudaMemcpyAsync(got_ids.data(), d_ids.data(), out_n * sizeof(int32_t),
+                                       cudaMemcpyDeviceToHost, s));
+            CUDA_CHECK(cudaMemcpyAsync(got_vals.data(), d_vals.data(), out_n * sizeof(float),
+                                       cudaMemcpyDeviceToHost, s));
+            cuda::sync_download(s);
+            rt_tp->drain_all();
+            if (use_graph) SEPPIA_TEST_CHECK(!perf::state().spec_graph.off);
+            for (std::size_t i = 0; i < out_n; ++i) {
+                SEPPIA_TEST_CHECK(got_ids[i] >= 0 && got_ids[i] < valid_vocab);
+                SEPPIA_TEST_EQ(got_ids[i], exp_ids[i]);
+                SEPPIA_TEST_NEAR(got_vals[i], exp_vals[i], 1e-4);
+            }
+        }
+    }
+    std::printf("PASS [TP=%d %s] sharded_unembed partial shard (valid_vocab=%d=%d+3, top_k=%d)\n",
+                tp_ranks, fmt_tag, valid_vocab, vocab_loc, k_topk);
+}
+
 void run_format_suite(const char* fmt_tag, const std::filesystem::path& path,
                       const std::filesystem::path& dflash_dir, int tp_ranks,
                       AllReduceMode primary_ar, bool force_bf16_dense) {
@@ -1290,6 +1405,7 @@ void run_format_suite(const char* fmt_tag, const std::filesystem::path& path,
                                force_bf16_dense, greedy);
     compare_sharded_penalties_and_temp(fmt_tag, path, dflash_dir, tp_ranks, primary_ar,
                                        force_bf16_dense);
+    compare_sharded_unembed_partial_shard(fmt_tag, path, tp_ranks, primary_ar, force_bf16_dense);
 }
 
 bool all_pairs_p2p(int n_devs) {

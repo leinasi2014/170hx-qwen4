@@ -369,80 +369,67 @@ allreduce_small_gather_recv_kernel(const AllReduceRankView v, void* __restrict__
     }
 }
 
+template <class Fn>
+void dispatch_bool(bool flag, Fn&& fn) {
+    if (flag) fn(std::true_type{});
+    else fn(std::false_type{});
+}
+
+template <class Fn>
+void dispatch_bool(bool a, bool b, Fn&& fn) {
+    if (a) {
+        if (b) fn(std::true_type{}, std::true_type{});
+        else fn(std::true_type{}, std::false_type{});
+    } else {
+        if (b) fn(std::false_type{}, std::true_type{});
+        else fn(std::false_type{}, std::false_type{});
+    }
+}
+
 template <int Ranks>
 void launch_allreduce(const AllReduceRankView& view, const uint4* in, uint4* out, uint32_t n_u4,
                       uint32_t rows, uint32_t blocks, bool bounce, Stream stream) {
-    if (bounce) {
-        allreduce_kernel<Ranks, true><<<blocks, k_allreduce_threads, 0, stream>>>(view, in, out,
-                                                                                  n_u4, rows);
-    } else {
-        allreduce_kernel<Ranks, false><<<blocks, k_allreduce_threads, 0, stream>>>(view, in, out,
-                                                                                   n_u4, rows);
-    }
+    dispatch_bool(bounce, [&](auto bounce_c) {
+        allreduce_kernel<Ranks, decltype(bounce_c)::value>
+            <<<blocks, k_allreduce_threads, 0, stream>>>(view, in, out, n_u4, rows);
+    });
 }
 
 template <int Ranks>
 void launch_small_broadcast_send(const AllReduceRankView& view, const void* src, uint32_t bytes,
                                  bool vec16, Stream stream) {
-    if (vec16) {
-        allreduce_small_broadcast_send_kernel<Ranks, true>
+    dispatch_bool(vec16, [&](auto vec16_c) {
+        allreduce_small_broadcast_send_kernel<Ranks, decltype(vec16_c)::value>
             <<<1, k_allreduce_threads, 0, stream>>>(view, src, bytes);
-    } else {
-        allreduce_small_broadcast_send_kernel<Ranks, false>
-            <<<1, k_allreduce_threads, 0, stream>>>(view, src, bytes);
-    }
+    });
 }
 
 template <int Ranks>
 void launch_small_recv_one(const AllReduceRankView& view, void* dst, uint32_t bytes, bool bounce,
                            bool vec16, Stream stream) {
-    if (bounce) {
-        if (vec16) {
-            allreduce_small_recv_one_kernel<Ranks, true, true>
-                <<<1, k_allreduce_threads, 0, stream>>>(view, dst, bytes);
-        } else {
-            allreduce_small_recv_one_kernel<Ranks, true, false>
-                <<<1, k_allreduce_threads, 0, stream>>>(view, dst, bytes);
-        }
-    } else if (vec16) {
-        allreduce_small_recv_one_kernel<Ranks, false, true>
+    dispatch_bool(bounce, vec16, [&](auto bounce_c, auto vec16_c) {
+        allreduce_small_recv_one_kernel<Ranks, decltype(bounce_c)::value, decltype(vec16_c)::value>
             <<<1, k_allreduce_threads, 0, stream>>>(view, dst, bytes);
-    } else {
-        allreduce_small_recv_one_kernel<Ranks, false, false>
-            <<<1, k_allreduce_threads, 0, stream>>>(view, dst, bytes);
-    }
+    });
 }
 
 template <int Ranks>
 void launch_small_send_one(const AllReduceRankView& view, const void* src, uint32_t bytes,
                            bool vec16, Stream stream) {
-    if (vec16) {
-        allreduce_small_send_one_kernel<Ranks, true>
+    dispatch_bool(vec16, [&](auto vec16_c) {
+        allreduce_small_send_one_kernel<Ranks, decltype(vec16_c)::value>
             <<<1, k_allreduce_threads, 0, stream>>>(view, src, bytes);
-    } else {
-        allreduce_small_send_one_kernel<Ranks, false>
-            <<<1, k_allreduce_threads, 0, stream>>>(view, src, bytes);
-    }
+    });
 }
 
 template <int Ranks>
 void launch_small_gather_recv(const AllReduceRankView& view, void* dst, uint32_t bytes_per_rank,
                               bool bounce, bool vec16, Stream stream) {
-    if (bounce) {
-        if (vec16) {
-            allreduce_small_gather_recv_kernel<Ranks, true, true>
-                <<<1, k_allreduce_threads, 0, stream>>>(view, dst, bytes_per_rank);
-        } else {
-            allreduce_small_gather_recv_kernel<Ranks, true, false>
-                <<<1, k_allreduce_threads, 0, stream>>>(view, dst, bytes_per_rank);
-        }
-    } else if (vec16) {
-        allreduce_small_gather_recv_kernel<Ranks, false, true>
+    dispatch_bool(bounce, vec16, [&](auto bounce_c, auto vec16_c) {
+        allreduce_small_gather_recv_kernel<Ranks, decltype(bounce_c)::value,
+                                           decltype(vec16_c)::value>
             <<<1, k_allreduce_threads, 0, stream>>>(view, dst, bytes_per_rank);
-    } else {
-        allreduce_small_gather_recv_kernel<Ranks, false, false>
-            <<<1, k_allreduce_threads, 0, stream>>>(view, dst, bytes_per_rank);
-    }
+    });
 }
 
 class DeviceGuard {
@@ -623,6 +610,7 @@ void AllReduce::Impl::bind(uint64_t timeout_ns) {
         v.slot_u4 = slot_u4;
         v.rank = static_cast<uint32_t>(r);
         v.num_ranks = static_cast<uint32_t>(num_ranks);
+        v.is_p2p = (backend == AllReduceBackend::direct_p2p);
         view[r] = v;
     }
 }

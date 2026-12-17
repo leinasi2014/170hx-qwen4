@@ -55,6 +55,9 @@ int fit_multi_slot_ctx_or_throw(const gpu::Profile& profile, std::size_t free_vr
                                 int num_slots = 1,
                                 std::size_t multi_slot_overhead_bytes = 0);
 
+ModelConfig fit_model_for_parallel(ModelConfig model, ParallelMode parallel,
+                                   std::span<const models::DeviceShare> shares) noexcept;
+
 int fit_ctx_or_throw(const gpu::Profile& profile, std::size_t margin_bytes, const char* caller,
                      const ModelConfig& model = ModelConfig::inkling2_mini(),
                      std::span<const models::DeviceShare> shares = {}, int num_slots = 1,

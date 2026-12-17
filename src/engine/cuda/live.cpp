@@ -17,7 +17,6 @@
 #include <array>
 #include <atomic>
 #include <chrono>
-#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -198,14 +197,9 @@ class LiveEngine final : public Engine {
 
         gpu::Profile fit_profile = resolved.profile;
         fit_profile.precision.kv = runtime_->kv_format();
-        ModelConfig fit_model = runtime_->config();
         const std::vector<models::DeviceShare> shares = runtime_->device_shares();
-        if (options.parallel == ParallelMode::tp && shares.size() > 1 &&
-            fit_model.indexer_head_dim > 0) {
-            const double share = std::max(shares.front().fraction, 1e-6);
-            fit_model.indexer_head_dim *=
-                std::max(1, static_cast<int>(std::lround(1.0 / share)));
-        }
+        const ModelConfig fit_model =
+            fit_model_for_parallel(runtime_->config(), options.parallel, shares);
         const std::size_t fit_margin =
             k_auto_fit_margin_bytes + (runtime_->has_vision() ? k_vision_fit_margin_bytes : 0);
         const int fit_slots =
