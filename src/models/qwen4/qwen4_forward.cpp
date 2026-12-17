@@ -106,6 +106,20 @@ bool any_dp4a_weight(int tokens, std::initializer_list<const weights::Dense*> ws
     return false;
 }
 
+bool expert_wants_preq_x(const weights::Expert& expert, const kernels::moe::Shape& shape,
+                         int tokens) noexcept {
+    if (tokens < 1 || tokens > kernels::moe::k_max_decode_m) return false;
+    if (shape.hidden != 2048 || (shape.hidden & 255) != 0 ||
+        (shape.inter != 512 && shape.inter != 256 && shape.inter != 128) ||
+        shape.experts != 256 || shape.top_k != 8) {
+        return false;
+    }
+    return expert.w13_format == weights::ExpertFormat::q8_0 && expert.w13 != nullptr &&
+           expert.w13_scale != nullptr &&
+           ((reinterpret_cast<std::uintptr_t>(expert.w13) & 15u) == 0u) &&
+           ((reinterpret_cast<std::uintptr_t>(expert.w13_scale) & 3u) == 0u);
+}
+
 bool can_prefill_quant_dense(const weights::Dense& w, int m) noexcept {
     if (m < 64 || w.rows < 64 || w.cols < 256 || (w.cols % 16) != 0) {
         return false;
@@ -1792,8 +1806,10 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const StageState& st, const L
     auto shared_out = c.alloc<__nv_bfloat16>(tokens, lw.moe.shared_down.rows);
     auto shared_gate = c.alloc<__nv_bfloat16>(tokens, lw.moe.shared_gate_inp.rows);
     nn::Tensor<__nv_bfloat16> gate_buf{};
+    nn::Tensor<__nv_bfloat16> up_buf{};
     bool q8_x_for_moe = false;
-    bool defer_shared_to_aux = false;
+    enum class SharedAuxMode : uint8_t { none, q8_swiglu, native_gemv };
+    SharedAuxMode shared_aux_mode = SharedAuxMode::none;
     {
         const bool q8_x =
             x_q8_ready ||
@@ -1801,29 +1817,51 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const StageState& st, const L
                              {&lw.moe.shared_gate, &lw.moe.shared_up,
                               piggyback_gate ? nullptr : &lw.moe.shared_gate_inp});
         q8_x_for_moe = q8_x;
-        const bool can_swiglu =
-            q8_x &&
+        const bool can_swiglu_weights =
             kernels::dense::supports_gemv_swiglu(lw.moe.shared_gate, lw.moe.shared_up, tokens);
+        const bool can_swiglu = (c.is_measuring() || q8_x) && can_swiglu_weights;
+        const bool router_fused_safe =
+            st.router_counters != nullptr && st.router_counter_bytes >= sizeof(uint32_t) &&
+            ((reinterpret_cast<std::uintptr_t>(x.data) & 15u) == 0u) &&
+            ((reinterpret_cast<std::uintptr_t>(lw.moe.router_w) & 15u) == 0u) &&
+            ((reinterpret_cast<std::uintptr_t>(lw.moe.shared_gate_inp.data) & 15u) == 0u);
+        const bool aux_base_eligible =
+            !is_prefill && piggyback_gate && tokens >= 1 &&
+            tokens <= kernels::dense::k_max_batched_decode_m && router_fused_safe &&
+            st.aux_stream && st.aux_fork_event && st.aux_join_event &&
+            (c.is_measuring() || c.stream == st.stream.get());
         if (can_swiglu) {
             gate_buf = c.alloc<__nv_bfloat16>(tokens, lw.moe.shared_gate.rows);
             const bool sh_down_inline_smem =
                 kernels::dense::supports_inline_small_k_q8_split(lw.moe.shared_down, tokens);
-            const bool router_fused_safe =
-                st.router_counters != nullptr && st.router_counter_bytes >= sizeof(uint32_t) &&
-                ((reinterpret_cast<std::uintptr_t>(x.data) & 15u) == 0u) &&
-                ((reinterpret_cast<std::uintptr_t>(lw.moe.router_w) & 15u) == 0u) &&
-                ((reinterpret_cast<std::uintptr_t>(lw.moe.shared_gate_inp.data) & 15u) == 0u);
-            defer_shared_to_aux = !c.is_measuring() && !is_prefill && piggyback_gate &&
-                                  tokens >= 1 &&
-                                  tokens <= kernels::dense::k_max_batched_decode_m &&
-                                  sh_down_inline_smem && router_fused_safe && st.aux_stream &&
-                                  st.aux_fork_event && st.aux_join_event &&
-                                  c.stream == st.stream.get();
-            if (!c.is_measuring() && !defer_shared_to_aux) {
+            if (aux_base_eligible && sh_down_inline_smem) {
+                shared_aux_mode = SharedAuxMode::q8_swiglu;
+            }
+            if (!c.is_measuring() && shared_aux_mode == SharedAuxMode::none) {
                 kernels::dense::gemv_swiglu_bf16_prepared(
                     x.data, tokens, x.cols, lw.moe.shared_gate, lw.moe.shared_up, gate_buf.data,
                     cfg_.facts, cfg_.profile.precision.paths, c.stream);
             }
+            if (!piggyback_gate) {
+                run_linear_bf16_prepared(c, lw.moe.shared_gate_inp, x, shared_gate, q8_x);
+            }
+            if (is_prefill) {
+                run_linear_bf16(c, lw.moe.shared_down, gate_buf, shared_out);
+                gate_buf = {};
+            }
+        } else if (aux_base_eligible && lw.moe.shared_gate.data != nullptr &&
+                   lw.moe.shared_up.data != nullptr && lw.moe.shared_down.data != nullptr &&
+                   lw.moe.shared_gate.row_map == nullptr && lw.moe.shared_up.row_map == nullptr &&
+                   lw.moe.shared_down.row_map == nullptr && lw.moe.shared_gate.cols == x.cols &&
+                   lw.moe.shared_up.cols == x.cols &&
+                   lw.moe.shared_gate.rows == lw.moe.shared_up.rows &&
+                   lw.moe.shared_down.cols == lw.moe.shared_gate.rows &&
+                   kernels::dense::supports_gemv(lw.moe.shared_gate, tokens) &&
+                   kernels::dense::supports_gemv(lw.moe.shared_up, tokens) &&
+                   kernels::dense::supports_gemv(lw.moe.shared_down, tokens)) {
+            shared_aux_mode = SharedAuxMode::native_gemv;
+            gate_buf = c.alloc<__nv_bfloat16>(tokens, lw.moe.shared_gate.rows);
+            up_buf = c.alloc<__nv_bfloat16>(tokens, lw.moe.shared_up.rows);
         } else {
             auto sh_sc = c.scope();
             const QuantAct qx_sh =
@@ -1831,9 +1869,9 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const StageState& st, const L
                            : QuantAct{};
             auto gb = run_linear_bf16_prepared(c, lw.moe.shared_gate, x, q8_x, &qx_sh);
             auto up_sc = c.scope();
-            auto up_buf = run_linear_bf16_prepared(c, lw.moe.shared_up, x, q8_x, &qx_sh);
+            auto up = run_linear_bf16_prepared(c, lw.moe.shared_up, x, q8_x, &qx_sh);
             if (!c.is_measuring()) {
-                kernels_q4::swiglu_split_bf16(gb.data, up_buf.data, gb.data, gb.numel(), c.stream);
+                kernels_q4::swiglu_split_bf16(gb.data, up.data, gb.data, gb.numel(), c.stream);
             }
             if (!piggyback_gate) {
                 run_linear_bf16_prepared(c, lw.moe.shared_gate_inp, x, shared_gate, q8_x);
@@ -1844,32 +1882,35 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const StageState& st, const L
             }
             gate_buf = {};
         }
-        if (can_swiglu) {
-            if (!piggyback_gate) {
-                run_linear_bf16_prepared(c, lw.moe.shared_gate_inp, x, shared_gate, q8_x);
-            }
-            if (is_prefill) {
-                run_linear_bf16(c, lw.moe.shared_down, gate_buf, shared_out);
-                gate_buf = {};
-            }
-        }
     }
 
     auto launch_deferred_shared_aux = [&] {
-        if (!defer_shared_to_aux) return;
+        if (shared_aux_mode == SharedAuxMode::none) return;
         const Stream aux = st.aux_stream.get();
         st.aux_fork_event.record(c.stream);
         st.aux_fork_event.wait(aux);
-        const bool aux_needs_sum =
-            kernels::dense::q8_1_needs_sum(lw.moe.shared_gate.format) ||
-            kernels::dense::q8_1_needs_sum(lw.moe.shared_up.format);
-        kernels::dense::prepare_q8_1(x.data, tokens, x.cols, aux_needs_sum, aux);
-        kernels::dense::gemv_swiglu_bf16_prepared(
-            x.data, tokens, x.cols, lw.moe.shared_gate, lw.moe.shared_up, gate_buf.data,
-            cfg_.facts, cfg_.profile.precision.paths, aux);
-        kernels::dense::gemv_bf16(gate_buf.data, tokens, lw.moe.shared_down.cols,
-                                  lw.moe.shared_down, shared_out.data, cfg_.facts,
-                                  cfg_.profile.precision.paths, aux);
+        if (shared_aux_mode == SharedAuxMode::q8_swiglu) {
+            const bool aux_needs_sum =
+                kernels::dense::q8_1_needs_sum(lw.moe.shared_gate.format) ||
+                kernels::dense::q8_1_needs_sum(lw.moe.shared_up.format);
+            kernels::dense::prepare_q8_1(x.data, tokens, x.cols, aux_needs_sum, aux);
+            kernels::dense::gemv_swiglu_bf16_prepared(
+                x.data, tokens, x.cols, lw.moe.shared_gate, lw.moe.shared_up, gate_buf.data,
+                cfg_.facts, cfg_.profile.precision.paths, aux);
+            kernels::dense::gemv_bf16(gate_buf.data, tokens, lw.moe.shared_down.cols,
+                                      lw.moe.shared_down, shared_out.data, cfg_.facts,
+                                      cfg_.profile.precision.paths, aux);
+        } else {
+            kernels::dense::gemv_bf16(x.data, tokens, lw.moe.shared_gate.cols, lw.moe.shared_gate,
+                                      gate_buf.data, cfg_.facts, cfg_.profile.precision.paths, aux);
+            kernels::dense::gemv_bf16(x.data, tokens, lw.moe.shared_up.cols, lw.moe.shared_up,
+                                      up_buf.data, cfg_.facts, cfg_.profile.precision.paths, aux);
+            kernels_q4::swiglu_split_bf16(gate_buf.data, up_buf.data, gate_buf.data,
+                                          gate_buf.numel(), aux);
+            kernels::dense::gemv_bf16(gate_buf.data, tokens, lw.moe.shared_down.cols,
+                                      lw.moe.shared_down, shared_out.data, cfg_.facts,
+                                      cfg_.profile.precision.paths, aux);
+        }
         st.aux_join_event.record(aux);
     };
 
@@ -1935,11 +1976,11 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const StageState& st, const L
                                nullptr, moe_f32.data, nullptr, mws, cfg_.facts,
                                cfg_.profile.precision.paths, c.stream, shape, fuse_q8_act);
 
-            if (defer_shared_to_aux) {
+            if (shared_aux_mode != SharedAuxMode::none) {
                 st.aux_join_event.wait(c.stream);
             }
         }
-        if (gate_buf.rows > 0 && !defer_shared_to_aux) {
+        if (gate_buf.rows > 0 && shared_aux_mode == SharedAuxMode::none) {
             run_linear_bf16(c, lw.moe.shared_down, gate_buf, shared_out);
         }
         if (!c.is_measuring()) {
@@ -2009,10 +2050,10 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const StageState& st, const L
                               kernels::moe::wgemm_down_q8, kernels::moe::wgemm_down_int8,
                               kernels::moe::wgemm_down);
 
-        if (!c.is_measuring() && defer_shared_to_aux) {
+        if (!c.is_measuring() && shared_aux_mode != SharedAuxMode::none) {
             st.aux_join_event.wait(c.stream);
         }
-        if (gate_buf.rows > 0 && !defer_shared_to_aux) {
+        if (gate_buf.rows > 0 && shared_aux_mode == SharedAuxMode::none) {
             run_linear_bf16(c, lw.moe.shared_down, gate_buf, shared_out);
         }
         if (!c.is_measuring()) {
@@ -2190,8 +2231,12 @@ void Qwen4Runtime::run_layer(nn::Ctx& c, const StageState& st, int layer_idx,
     {
         auto sc = c.scope();
         auto inj = c.alloc<float>(tokens, hc_count);
+        const kernels::moe::Shape moe_shape =
+            kernels::moe::Shape::from(is_tp() ? local_model_ : model_);
         const bool want_mlp_q8 =
-            !is_prefill && any_dp4a_weight(tokens, {&lw.moe.shared_gate, &lw.moe.shared_up});
+            !is_prefill &&
+            (any_dp4a_weight(tokens, {&lw.moe.shared_gate, &lw.moe.shared_up}) ||
+             expert_wants_preq_x(lw.moe.experts, moe_shape, tokens));
         bool x_q8_ready = false;
         auto x = run_hc_mix(c, lw.hc_mlp, hc_state, hc_norm, inj.data, hc_q8_valid, want_mlp_q8,
                             nullptr, 0, -1, x_q8_ready, &st);
