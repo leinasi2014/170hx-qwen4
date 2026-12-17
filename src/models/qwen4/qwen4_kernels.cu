@@ -3924,12 +3924,10 @@ __device__ __forceinline__ void sharded_block_argmax(float bv, int32_t bi, float
     }
 }
 
-__global__ void __launch_bounds__(k_threads)
-reduce_topk1_shard_kernel(const float* __restrict__ stage_vals,
-                          const int32_t* __restrict__ stage_ids, int n_blocks,
-                          ValId* __restrict__ out_best) {
-    __shared__ float sm_v[k_threads >> 5];
-    __shared__ int32_t sm_i[k_threads >> 5];
+__device__ __forceinline__ void reduce_topk1_row(const float* __restrict__ stage_vals,
+                                                 const int32_t* __restrict__ stage_ids,
+                                                 int n_blocks, float* sm_v, int32_t* sm_i,
+                                                 float& out_v, int32_t& out_i) {
     const int row = static_cast<int>(blockIdx.x);
     const int tid = static_cast<int>(threadIdx.x);
     const std::size_t base = static_cast<std::size_t>(row) * static_cast<std::size_t>(n_blocks);
@@ -3943,10 +3941,31 @@ reduce_topk1_shard_kernel(const float* __restrict__ stage_vals,
             bi = id;
         }
     }
+    sharded_block_argmax(bv, bi, sm_v, sm_i, out_v, out_i);
+}
+
+__global__ void __launch_bounds__(k_threads)
+reduce_topk1_shard_kernel(const float* __restrict__ stage_vals,
+                          const int32_t* __restrict__ stage_ids, int n_blocks,
+                          ValId* __restrict__ out_best) {
+    __shared__ float sm_v[k_threads >> 5];
+    __shared__ int32_t sm_i[k_threads >> 5];
     float fv = -INFINITY;
     int32_t fi = 0x7FFFFFFF;
-    sharded_block_argmax(bv, bi, sm_v, sm_i, fv, fi);
-    if (tid == 0) out_best[row] = ValId{fv, fi};
+    reduce_topk1_row(stage_vals, stage_ids, n_blocks, sm_v, sm_i, fv, fi);
+    if (threadIdx.x == 0) out_best[blockIdx.x] = ValId{fv, fi};
+}
+
+__global__ void __launch_bounds__(k_threads)
+reduce_topk1_argmax_kernel(const float* __restrict__ stage_vals,
+                           const int32_t* __restrict__ stage_ids, int n_blocks,
+                           int32_t* __restrict__ out_argmax) {
+    __shared__ float sm_v[k_threads >> 5];
+    __shared__ int32_t sm_i[k_threads >> 5];
+    float fv = -INFINITY;
+    int32_t fi = 0x7FFFFFFF;
+    reduce_topk1_row(stage_vals, stage_ids, n_blocks, sm_v, sm_i, fv, fi);
+    if (threadIdx.x == 0) out_argmax[blockIdx.x] = (fi == 0x7FFFFFFF) ? 0 : fi;
 }
 
 __device__ __forceinline__ float sharded_penalize_val(float x, int local_v, int32_t gv, int row,
@@ -4816,6 +4835,16 @@ void reduce_topk1_shard(const float* stage_vals, const int32_t* stage_ids, int r
                  "qwen4::reduce_topk1_shard: null pointer");
     reduce_topk1_shard_kernel<<<static_cast<unsigned>(rows), k_threads, 0, stream>>>(
         stage_vals, stage_ids, n_blocks, out_best);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void reduce_topk1_argmax(const float* stage_vals, const int32_t* stage_ids, int rows, int n_blocks,
+                         int32_t* out_argmax, cudaStream_t stream) {
+    if (rows <= 0 || n_blocks <= 0) return;
+    SEPPIA_CHECK(stage_vals != nullptr && stage_ids != nullptr && out_argmax != nullptr,
+                 "qwen4::reduce_topk1_argmax: null pointer");
+    reduce_topk1_argmax_kernel<<<static_cast<unsigned>(rows), k_threads, 0, stream>>>(
+        stage_vals, stage_ids, n_blocks, out_argmax);
     CUDA_CHECK(cudaGetLastError());
 }
 

@@ -602,11 +602,17 @@ bool launch_down_q8_split_fast(const uint16_t* act_bf16, int m, const int32_t* i
                               conv_state, out_f32, conv_hist_f32));
         return true;
     }
-    SEPPIA_CHECK(!act_q8_ready || m == 1, "moe::down: act_q8_ready requires m == 1");
-    if (ws.scratch == nullptr || ws.scratch_bytes < q8_bytes) return false;
+    if (act_q8_ready) {
+        SEPPIA_CHECK(ws.scratch != nullptr && ws.scratch_bytes >= q8_bytes,
+                     "moe::down: act_q8_ready requires q8 scratch");
+    } else if (ws.scratch == nullptr || ws.scratch_bytes < q8_bytes) {
+        return false;
+    }
     auto* q_act = static_cast<Q8Block*>(ws.scratch);
-    CUDA_CHECK(pdl_launch(quantize_q8_1_global_kernel<kI, false>, dim3(nslots), dim3(64), 0,
-                          stream, enable_pdl, act_bf16, nslots, q_act));
+    if (!act_q8_ready) {
+        CUDA_CHECK(pdl_launch(quantize_q8_1_global_kernel<kI, false>, dim3(nslots), dim3(64), 0,
+                              stream, enable_pdl, act_bf16, nslots, q_act));
+    }
     dispatch_bool(use_tree, [&](auto tree_c) {
         CUDA_CHECK(pdl_launch(
             moe_down_q8_split_multi_preq_kernel<kH, kI, kExperts, 4,
@@ -642,12 +648,13 @@ void down_impl(const uint16_t* act_bf16, int m, const int32_t* idx, const float*
     SEPPIA_CHECK(kI % expert_block_qk(fmt) == 0,
                  "moe::down: inter dim is not divisible by expert w2 block size");
     if (act_q8_ready) {
-        SEPPIA_CHECK(m == 1 && kH == 2048 && (kI == 512 || kI == 256 || kI == 128) &&
-                         kExperts == 256 && fmt == weights::ExpertFormat::q8_0 &&
+        SEPPIA_CHECK(m >= 1 && m <= k_max_m && kH == 2048 &&
+                         (kI == 512 || kI == 256 || kI == 128) && kExperts == 256 &&
+                         fmt == weights::ExpertFormat::q8_0 &&
                          is_q8_0_split_aligned(expert.w2, expert.w2_scale, 4) &&
                          ws.scratch != nullptr &&
                          (reinterpret_cast<std::uintptr_t>(ws.scratch) & 15u) == 0u,
-                     "moe::down: act_q8_ready requires m == 1 aligned split q8_0 fast path and scratch");
+                     "moe::down: act_q8_ready requires aligned split q8_0 fast path and scratch");
     }
 
     constexpr bool k_narrow = (kI / 128) * 32 < k_tile * k_max_m;

@@ -7,6 +7,7 @@
 #include "core/host/math.h"
 #include "core/host/perf.h"
 #include "engine/cuda/slot_pool.h"
+#include "engine/cuda/validate.h"
 #include "engine/host/options.h"
 #include "engine/host/scheduler.h"
 #include "kernels/attn/gqa_qsa.h"
@@ -1447,6 +1448,128 @@ void test_batched_qwen4_ple_snap_penalties(const GpuContext& ctx) {
     }
 }
 
+void test_fused_argmax_penalty_kernel_parity(const GpuContext& ctx) {
+    Rng rng(0xFA170001ULL);
+    constexpr int k_hidden = 2048;
+    constexpr int k_vocab = 4096;
+    constexpr uint32_t k_prompt_bit = 0x80000000u;
+    const gpu::Paths paths{};
+    dense::ensure_q8_scratch(ctx.stream.get());
+
+    const auto w_bf16_host = to_bf16(randn_bf16(rng, static_cast<std::size_t>(k_vocab) * k_hidden, 0.25));
+    DeviceArray<uint16_t> d_w_bf16(w_bf16_host);
+    const weights::Dense w_bf16{d_w_bf16.get(), nullptr, nullptr, nullptr, k_vocab, k_hidden, 0,
+                                weights::DenseFormat::bf16};
+    const QuantDenseMat w_q8_mat =
+        make_quant_dense(ctx, rng, k_vocab, k_hidden, weights::DenseFormat::q8_0, 0.25, true);
+    const std::array<std::pair<weights::Dense, const char*>, 2> weights_cases = {{
+        {w_bf16, "bf16"},
+        {w_q8_mat.desc(), "q8_0_split"},
+    }};
+
+    const kq::head::PenaltyParams head_pen{0.35f, 0.45f, 1.5f};
+    const std::array<float, 4> pen_cfg_host = {
+        head_pen.repetition, 1.0f / head_pen.repetition, head_pen.frequency, head_pen.presence};
+    DeviceArray<float> d_pen_cfg(
+        std::span<const float>(pen_cfg_host.data(), pen_cfg_host.size()));
+
+    for (const auto& [w, label] : weights_cases) {
+        for (const int m : {1, 4, 8}) {
+            SEPPIA_TEST_CHECK(dense::supports_gemv_topk(w, m, 1));
+            const auto x_f = randn_bf16(rng, static_cast<std::size_t>(m) * k_hidden, 0.45);
+            DeviceArray<uint16_t> d_x(to_bf16(x_f));
+
+            DeviceArray<float> d_raw_logits(static_cast<std::size_t>(m) * k_vocab);
+            dense::gemv(d_x.get(), m, k_hidden, w, d_raw_logits.get(), ctx.facts, paths,
+                        ctx.stream.get());
+            ctx.sync();
+            const std::vector<float> raw_logits = d_raw_logits.download();
+
+            auto host_argmax_rows = [&](const std::vector<float>& logits_vec) {
+                std::vector<int32_t> out(static_cast<std::size_t>(m), 0);
+                for (int r = 0; r < m; ++r) {
+                    const auto base = static_cast<std::size_t>(r) * k_vocab;
+                    float bv = -std::numeric_limits<float>::infinity();
+                    int32_t bi = 0;
+                    for (int v = 0; v < k_vocab; ++v) {
+                        const float val = logits_vec[base + static_cast<std::size_t>(v)];
+                        if (val > bv) {
+                            bv = val;
+                            bi = v;
+                        }
+                    }
+                    out[static_cast<std::size_t>(r)] = bi;
+                }
+                return out;
+            };
+            const std::vector<int32_t> unpen_argmax = host_argmax_rows(raw_logits);
+
+            std::vector<uint32_t> pen_state(k_vocab, 0u);
+            pen_state[static_cast<std::size_t>(unpen_argmax[0])] = k_prompt_bit | 1u;
+            for (int r = 1; r < m; ++r) {
+                pen_state[static_cast<std::size_t>(unpen_argmax[static_cast<std::size_t>(r)])] |=
+                    k_prompt_bit;
+            }
+            for (int v = 0; v < k_vocab; v += 37) {
+                pen_state[static_cast<std::size_t>(v)] |=
+                    ((v % 74) == 0 ? k_prompt_bit : 0u) | static_cast<uint32_t>((v % 3) + 1);
+            }
+            DeviceArray<uint32_t> d_pen_state(pen_state);
+
+            const int n_blocks = dense::gemv_topk_blocks(k_vocab);
+            DeviceArray<float> d_stage_vals(static_cast<std::size_t>(m) * n_blocks);
+            DeviceArray<int32_t> d_stage_ids(static_cast<std::size_t>(m) * n_blocks);
+            DeviceArray<int32_t> d_fused_argmax(static_cast<std::size_t>(m));
+
+            auto run_pattern = [&](const std::vector<int32_t>& drafts) {
+                DeviceArray<float> d_pen_logits(raw_logits);
+                std::optional<DeviceArray<int32_t>> d_drafts;
+                const int32_t* draft_ptr = nullptr;
+                if (m > 1) {
+                    SEPPIA_TEST_EQ(drafts.size(), static_cast<std::size_t>(m - 1));
+                    d_drafts.emplace(drafts);
+                    draft_ptr = d_drafts->get();
+                }
+
+                kq::head::apply_penalties(d_pen_logits.get(), m, k_vocab, k_vocab,
+                                          d_pen_state.get(), draft_ptr, head_pen, ctx.stream.get());
+
+                dense::GemvTopkPenalty pen_arg{};
+                pen_arg.state = d_pen_state.get();
+                pen_arg.draft_tokens = draft_ptr;
+                pen_arg.params_dev = d_pen_cfg.get();
+                dense::gemv_topk(d_x.get(), m, k_hidden, w, k_vocab, 1, d_stage_vals.get(),
+                                 d_stage_ids.get(), ctx.facts, paths, ctx.stream.get(), 0,
+                                 &pen_arg);
+                q4k::reduce_topk1_argmax(d_stage_vals.get(), d_stage_ids.get(), m, n_blocks,
+                                         d_fused_argmax.get(), ctx.stream.get());
+                ctx.sync();
+
+                const std::vector<int32_t> ref_ids = host_argmax_rows(d_pen_logits.download());
+                const std::vector<int32_t> got_ids = d_fused_argmax.download();
+                SEPPIA_TEST_CHECK(got_ids == ref_ids);
+                SEPPIA_TEST_CHECK(got_ids != unpen_argmax);
+            };
+
+            if (m == 1) {
+                run_pattern({});
+            } else {
+                std::vector<int32_t> all_same(static_cast<std::size_t>(m - 1), unpen_argmax[0]);
+                run_pattern(all_same);
+                std::vector<int32_t> alternating(static_cast<std::size_t>(m - 1));
+                for (int i = 0; i < m - 1; ++i) {
+                    alternating[static_cast<std::size_t>(i)] =
+                        (i % 2 == 0) ? unpen_argmax[1] : unpen_argmax[0];
+                }
+                run_pattern(alternating);
+            }
+        }
+        std::printf("PASS [fused_argmax + reduce_topk1_argmax %s] m={1,4,8} rep/freq/pres + "
+                    "repeated drafts exact vs full_logits\n",
+                    label);
+    }
+}
+
 namespace synth {
 
 constexpr int k_hidden = 2048;
@@ -2034,6 +2157,8 @@ class ScriptedMultiSlotDrafter final : public draft::Drafter {
     int advance_slot_calls = 0;
     bool saw_skip_draft_true = false;
     bool saw_skip_draft_false = false;
+    bool saw_cap_1 = false;
+    bool saw_cap_3 = false;
 
     draft::Kind kind() const noexcept override { return draft::Kind::dflash2; }
     bool has_taps() const noexcept override { return true; }
@@ -2055,6 +2180,7 @@ class ScriptedMultiSlotDrafter final : public draft::Drafter {
         slot_pos_.assign(static_cast<std::size_t>(slots), 0);
         slot_round_.assign(static_cast<std::size_t>(slots), 0);
         slot_host_count_.assign(static_cast<std::size_t>(slots), 7);
+        slot_max_tokens_.assign(static_cast<std::size_t>(slots), 7);
     }
 
     draft::Proposal proposal_buffers_slot(int slot) const override {
@@ -2062,7 +2188,7 @@ class ScriptedMultiSlotDrafter final : public draft::Drafter {
         draft::Proposal p{};
         p.mode = draft::Mode::greedy_only;
         p.tokens_dev = dev_tokens_[su].get();
-        p.max_tokens = 7;
+        p.max_tokens = slot_max_tokens_[su];
         p.host_count = slot_host_count_[su];
         return p;
     }
@@ -2073,6 +2199,7 @@ class ScriptedMultiSlotDrafter final : public draft::Drafter {
         slot_pos_[su] = 0;
         slot_round_[su] = 0;
         slot_host_count_[su] = 7;
+        slot_max_tokens_[su] = 7;
     }
 
     void note_prompt(std::span<const int32_t> tokens, const uint16_t* taps, int start_pos,
@@ -2148,7 +2275,10 @@ class ScriptedMultiSlotDrafter final : public draft::Drafter {
                 saw_skip_draft_true = true;
             } else {
                 saw_skip_draft_false = true;
-                stage_scripted(r.slot, slot_pos_[su], stream);
+                const int cap = (r.max_draft_tokens > 0) ? std::clamp(r.max_draft_tokens, 1, 7) : 7;
+                if (r.max_draft_tokens == 1) saw_cap_1 = true;
+                if (r.max_draft_tokens == 3) saw_cap_3 = true;
+                stage_scripted(r.slot, slot_pos_[su], stream, cap);
             }
         }
     }
@@ -2161,7 +2291,7 @@ class ScriptedMultiSlotDrafter final : public draft::Drafter {
     void adopt_checkpoint(std::span<const int32_t>, Stream) override {}
 
   private:
-    void stage_scripted(int slot, int cur_pos, Stream stream) {
+    void stage_scripted(int slot, int cur_pos, Stream stream, int max_tok = 7) {
         const auto su = static_cast<std::size_t>(slot);
         const std::vector<int32_t>& ref = refs_[su];
         const int gen_idx = cur_pos - prompt_lens_[su] + 1;
@@ -2179,7 +2309,8 @@ class ScriptedMultiSlotDrafter final : public draft::Drafter {
                     static_cast<int32_t>(256 + ((base_tok + 13 + k) % (k_vocab - 1024)));
             }
         }
-        slot_host_count_[su] = 7;
+        slot_max_tokens_[su] = max_tok;
+        slot_host_count_[su] = max_tok;
         CUDA_CHECK(cudaMemcpyAsync(dev_tokens_[su].get(), host_tokens_[su].data(),
                                    7u * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
         CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -2193,11 +2324,12 @@ class ScriptedMultiSlotDrafter final : public draft::Drafter {
     std::vector<int> slot_pos_;
     std::vector<int> slot_round_;
     std::vector<int> slot_host_count_;
+    std::vector<int> slot_max_tokens_;
 };
 
 void test_e2e_spec_batch_dynamic_m_stride_and_skip_draft(const std::filesystem::path& model_path) {
     const std::array<int, 8> lens = {48, 64, 80, 96, 112, 128, 144, 160};
-    const std::array<int, 8> gens = {6, 6, 8, 8, 14, 14, 22, 34};
+    const std::array<int, 8> gens = {6, 6, 8, 8, 12, 16, 22, 34};
     std::vector<std::vector<int32_t>> prompts(8);
     std::vector<int> prompt_lens(8);
     std::vector<std::vector<int32_t>> refs(8);
@@ -2239,6 +2371,7 @@ void test_e2e_spec_batch_dynamic_m_stride_and_skip_draft(const std::filesystem::
 
     bool saw_b_gt4_skip = false;
     bool saw_b4_cap1 = false;
+    bool saw_b3_cap1 = false;
     bool saw_b2_cap3 = false;
     bool saw_b1_full = false;
     int total_accepted = 0;
@@ -2263,9 +2396,12 @@ void test_e2e_spec_batch_dynamic_m_stride_and_skip_draft(const std::filesystem::
             if (act_n >= 5) {
                 SEPPIA_TEST_EQ(r.draft_proposed, 0);
                 saw_b_gt4_skip = true;
-            } else if (act_n >= 3) {
+            } else if (act_n == 4) {
                 SEPPIA_TEST_CHECK(r.draft_proposed <= 1);
                 if (r.draft_proposed == 1) saw_b4_cap1 = true;
+            } else if (act_n == 3) {
+                SEPPIA_TEST_CHECK(r.draft_proposed <= 1);
+                if (r.draft_proposed == 1) saw_b3_cap1 = true;
             } else if (act_n == 2) {
                 SEPPIA_TEST_CHECK(r.draft_proposed <= 3);
                 if (r.draft_proposed == 3) saw_b2_cap3 = true;
@@ -2283,10 +2419,11 @@ void test_e2e_spec_batch_dynamic_m_stride_and_skip_draft(const std::filesystem::
         SEPPIA_TEST_CHECK(outs[i] == refs[i]);
     }
     rt->bind_drafter(nullptr);
-    SEPPIA_TEST_CHECK(saw_b_gt4_skip && saw_b4_cap1 && saw_b2_cap3 && saw_b1_full);
+    SEPPIA_TEST_CHECK(saw_b_gt4_skip && saw_b4_cap1 && saw_b3_cap1 && saw_b2_cap3 && saw_b1_full);
     SEPPIA_TEST_CHECK(total_accepted > 0);
     SEPPIA_TEST_CHECK(drafter.advance_batch_calls > 0 && drafter.advance_slot_calls > 0);
     SEPPIA_TEST_CHECK(drafter.saw_skip_draft_true && drafter.saw_skip_draft_false);
+    SEPPIA_TEST_CHECK(drafter.saw_cap_1 && drafter.saw_cap_3);
     SEPPIA_TEST_CHECK(perf::state().decode_graph.seen && !perf::state().decode_graph.off);
     SEPPIA_TEST_CHECK(perf::state().spec_graph.seen && !perf::state().spec_graph.off);
     {
@@ -2763,6 +2900,263 @@ void test_e2e_slot_scoped_cancellation(const std::filesystem::path& model_path) 
         "cleanly; slot0/slot2/recycled exact\n");
 }
 
+class ScriptedRepeatPenaltyDrafter final : public draft::Drafter {
+  public:
+    ScriptedRepeatPenaltyDrafter(std::vector<int32_t> truth, std::vector<int32_t> prompt)
+        : truth_(std::move(truth)), prompt_(std::move(prompt)), dev_tokens_(4) {}
+
+    draft::Kind kind() const noexcept override { return draft::Kind::dflash2; }
+    bool has_taps() const noexcept override { return false; }
+    int max_tokens() const noexcept override { return 3; }
+    uint64_t fingerprint_hash() const noexcept override { return 0xFA17D4F2ULL; }
+    draft::Proposal proposal_buffers() const noexcept override {
+        draft::Proposal p{};
+        p.mode = draft::Mode::greedy_only;
+        p.tokens_dev = dev_tokens_.get();
+        p.max_tokens = 3;
+        p.host_count = 0;
+        return p;
+    }
+
+    void reset(Stream) override { round_ = 0; }
+    void note_prompt(std::span<const int32_t>, const uint16_t*, int, Stream) override {}
+    draft::Proposal propose(int32_t, int token_pos, float, uint64_t, Stream stream) override {
+        return emit_for_idx(token_pos - static_cast<int>(prompt_.size()) + 1, stream);
+    }
+    draft::Proposal advance(std::span<const int32_t> verified_tokens, const int32_t*,
+                            const uint16_t*, int first_verified_pos, float, uint64_t,
+                            Stream stream) override {
+        const int next_idx =
+            (first_verified_pos - static_cast<int>(prompt_.size())) +
+            static_cast<int>(verified_tokens.size());
+        return emit_for_idx(next_idx, stream);
+    }
+    void finish_round(std::span<const int32_t>, const int32_t*, const uint16_t*, int,
+                      Stream) override {}
+    void save_checkpoint(Stream) override {}
+    void restore_checkpoint(Stream) override {}
+    std::vector<ConstDeviceSpan> checkpoint_read_spans() const override { return {}; }
+    std::vector<DeviceSpan> checkpoint_write_spans() override { return {}; }
+    std::span<const int32_t> context_tokens() const noexcept override { return {}; }
+    void adopt_checkpoint(std::span<const int32_t>, Stream) override {}
+
+  private:
+    draft::Proposal emit_for_idx(int idx, Stream stream) {
+        draft::Proposal p = proposal_buffers();
+        const int r = round_++;
+        auto safe_truth = [&](int off) -> int32_t {
+            const int i = std::clamp(idx + off, 0, static_cast<int>(truth_.size()) - 1);
+            return truth_[static_cast<std::size_t>(i)];
+        };
+        std::vector<int32_t> toks;
+        if (r == 0) {
+            const int32_t t = safe_truth(0);
+            toks = {t, t, t};
+        } else if (r == 1) {
+            const int32_t t0 = safe_truth(0);
+            const int32_t t1 = safe_truth(1);
+            toks = {t0, t1, t1};
+        } else if (r == 2) {
+            const int32_t pt = prompt_[5 % prompt_.size()];
+            toks = {pt, pt, pt};
+        } else if (r == 3) {
+            toks = {};
+        } else if (r == 4) {
+            toks = {safe_truth(0), safe_truth(1), safe_truth(2)};
+        } else {
+            const int32_t t = safe_truth(0);
+            toks = {t, t, (t + 17) % k_vocab};
+        }
+        p.host_count = static_cast<int>(toks.size());
+        if (!toks.empty()) {
+            std::copy(toks.begin(), toks.end(), host_tokens_.begin());
+            CUDA_CHECK(cudaMemcpyAsync(dev_tokens_.get(), host_tokens_.data(),
+                                       toks.size() * sizeof(int32_t), cudaMemcpyHostToDevice,
+                                       stream));
+            cuda::sync_download(stream);
+        }
+        return p;
+    }
+
+    std::vector<int32_t> truth_;
+    std::vector<int32_t> prompt_;
+    DeviceArray<int32_t> dev_tokens_;
+    std::array<int32_t, 4> host_tokens_{};
+    int round_ = 0;
+};
+
+void test_e2e_fused_argmax_penalty_parity(const std::filesystem::path& model_path) {
+    std::vector<int32_t> prompt = make_synth_ids(2711, 140);
+    constexpr int k_gen = 16;
+
+    Sampling pen_sampling{};
+    pen_sampling.temperature = 0.0f;
+    pen_sampling.repetition_penalty = 8.0f;
+    pen_sampling.frequency_penalty = 4.0f;
+    pen_sampling.presence_penalty = 4.0f;
+    const kq::head::PenaltyParams head_pen{
+        pen_sampling.presence_penalty, pen_sampling.frequency_penalty,
+        pen_sampling.repetition_penalty};
+
+    auto open_single_rt = [&](bool enable_spec, draft::Drafter* drafter = nullptr) {
+        Options opt = make_batch_options(model_path, 1);
+        if (enable_spec) opt.overrides.drafter = draft::Kind::dflash2;
+        const gpu::Facts facts = gpu::read(0);
+        const ResolvedOptions resolved = resolve_options(opt, facts);
+        register_builtin_models();
+        const models::RuntimeConfig cfg = make_runtime_config(resolved, facts, false, enable_spec);
+        auto rt = models::open_model(cfg, edit::Plan{});
+        if (drafter != nullptr) rt->bind_drafter(drafter);
+        rt->finalize_ctx_and_graphs(2048);
+        return rt;
+    };
+
+    std::vector<int32_t> unpen_truth;
+    {
+        auto eng = open_engine(make_batch_options(model_path, 1));
+        for (int attempt = 0; attempt < 8; ++attempt) {
+            unpen_truth = run_generate(*eng, prompt, k_gen, greedy_sampling()).tokens;
+            bool hits = false;
+            for (std::size_t i = 0; i < unpen_truth.size() && !hits; ++i) {
+                if (std::find(prompt.begin(), prompt.end(), unpen_truth[i]) != prompt.end()) {
+                    hits = true;
+                }
+                for (std::size_t j = 0; j < i && !hits; ++j) {
+                    if (unpen_truth[j] == unpen_truth[i]) hits = true;
+                }
+            }
+            if (hits) break;
+            prompt.insert(prompt.begin(), unpen_truth.begin(), unpen_truth.end());
+        }
+    }
+
+    std::vector<int32_t> full_oracle;
+    {
+        validate::LogitsSession sess(make_batch_options(model_path, 1));
+        std::vector<uint32_t> pen_state(k_vocab, 0u);
+        for (int32_t id : prompt) {
+            if (id >= 0 && id < k_vocab) pen_state[static_cast<std::size_t>(id)] |= 0x80000000u;
+        }
+        DeviceArray<uint32_t> d_pen(pen_state);
+        DeviceArray<float> d_logits(k_vocab);
+        DeviceArray<int32_t> d_tok(1);
+        cuda::OwnedStream st = cuda::OwnedStream::create();
+
+        std::vector<float> logits = sess.prefill_logits(prompt);
+        int pos = static_cast<int>(prompt.size());
+        for (int step = 0; step < k_gen; ++step) {
+            CUDA_CHECK(cudaMemcpyAsync(d_logits.get(), logits.data(), k_vocab * sizeof(float),
+                                       cudaMemcpyHostToDevice, st.get()));
+            kq::head::apply_penalties(d_logits.get(), 1, k_vocab, k_vocab, d_pen.get(), nullptr,
+                                      head_pen, st.get());
+            cuda::sync_download(st.get());
+            const std::vector<float> pen_logits = d_logits.download();
+            const int32_t best = static_cast<int32_t>(
+                std::max_element(pen_logits.begin(), pen_logits.end()) - pen_logits.begin());
+            full_oracle.push_back(best);
+            if (step + 1 < k_gen) {
+                CUDA_CHECK(cudaMemcpyAsync(d_tok.get(), &best, sizeof(int32_t),
+                                           cudaMemcpyHostToDevice, st.get()));
+                kq::head::add_generated_tokens(d_pen.get(), k_vocab, d_tok.get(), 1, st.get());
+                cuda::sync_download(st.get());
+                logits = sess.decode_logits(best, pos++);
+            }
+        }
+    }
+    SEPPIA_TEST_EQ(full_oracle.size(), static_cast<std::size_t>(k_gen));
+    SEPPIA_TEST_CHECK(full_oracle != unpen_truth);
+
+    {
+        auto rt = open_single_rt(false);
+        const models::PrefillResult pre = rt->prefill(models::PrefillRequest{prompt, {}, 0, false, {}});
+        std::vector<int32_t> plain_toks;
+        perf::state().reset();
+        (void)rt->run_plain_decode(
+            pre.last_logits_dev, static_cast<int>(prompt.size()), k_gen, pen_sampling, {},
+            [&](std::span<const int32_t> chunk) {
+                plain_toks.insert(plain_toks.end(), chunk.begin(), chunk.end());
+                return true;
+            },
+            CancelToken{}, prompt);
+        SEPPIA_TEST_CHECK(perf::state().decode_graph.seen && !perf::state().decode_graph.off);
+        SEPPIA_TEST_CHECK(plain_toks == full_oracle);
+
+        Sampling topk1_pen = pen_sampling;
+        topk1_pen.temperature = 0.7f;
+        topk1_pen.top_k = 1;
+        topk1_pen.seed = 42ULL;
+        rt->reset_state();
+        const models::PrefillResult pre2 =
+            rt->prefill(models::PrefillRequest{prompt, {}, 0, false, {}});
+        std::vector<int32_t> topk1_toks;
+        perf::state().reset();
+        (void)rt->run_plain_decode(
+            pre2.last_logits_dev, static_cast<int>(prompt.size()), k_gen, topk1_pen, {},
+            [&](std::span<const int32_t> chunk) {
+                topk1_toks.insert(topk1_toks.end(), chunk.begin(), chunk.end());
+                return true;
+            },
+            CancelToken{}, prompt);
+        SEPPIA_TEST_CHECK(perf::state().decode_graph.seen && !perf::state().decode_graph.off);
+        SEPPIA_TEST_CHECK(topk1_toks == full_oracle);
+    }
+
+    {
+        ScriptedRepeatPenaltyDrafter drafter(full_oracle, prompt);
+        auto rt = open_single_rt(true, &drafter);
+        const models::PrefillResult pre =
+            rt->prefill(models::PrefillRequest{prompt, {}, 0, false, {}}, &drafter);
+        std::vector<int32_t> spec_toks;
+        perf::state().reset();
+        const models::SpecStats st = rt->run_spec_decode(
+            pre.last_logits_dev, static_cast<int>(prompt.size()), k_gen, pen_sampling, {}, drafter,
+            [&](std::span<const int32_t> chunk) {
+                spec_toks.insert(spec_toks.end(), chunk.begin(), chunk.end());
+                return true;
+            },
+            CancelToken{}, prompt);
+        rt->bind_drafter(nullptr);
+        SEPPIA_TEST_CHECK(perf::state().spec_graph.seen && !perf::state().spec_graph.off);
+        SEPPIA_TEST_CHECK(st.accepted_tokens > 0);
+        SEPPIA_TEST_CHECK(spec_toks == full_oracle);
+    }
+
+    {
+        auto rt_full = open_single_rt(false);
+        (void)rt_full->prefill(models::PrefillRequest{prompt, {}, 0, false, {}});
+        const std::array<int32_t, 4> batch_rep = {
+            full_oracle[0], full_oracle[1], full_oracle[1], full_oracle[1]};
+        rt_full->set_inputs(batch_rep, static_cast<int>(prompt.size()));
+        const float* full_m4_dev = rt_full->run_step(4);
+
+        const Stream s = rt_full->stream();
+        DeviceArray<float> d_logits(4u * k_vocab);
+        CUDA_CHECK(cudaMemcpyAsync(d_logits.get(), full_m4_dev, 4u * k_vocab * sizeof(float),
+                                   cudaMemcpyDeviceToDevice, s));
+        std::vector<uint32_t> pen_state(k_vocab, 0u);
+        for (int32_t id : prompt) {
+            if (id >= 0 && id < k_vocab) pen_state[static_cast<std::size_t>(id)] |= 0x80000000u;
+        }
+        pen_state[static_cast<std::size_t>(full_oracle[0])] += 1u;
+        DeviceArray<uint32_t> d_pen(pen_state);
+        const std::array<int32_t, 3> drafts = {full_oracle[1], full_oracle[1], full_oracle[1]};
+        DeviceArray<int32_t> d_drafts(std::span<const int32_t>(drafts.data(), drafts.size()));
+        kq::head::apply_penalties(d_logits.get(), 4, k_vocab, k_vocab, d_pen.get(), d_drafts.get(),
+                                  head_pen, s);
+        cuda::sync_download(s);
+        const std::vector<float> got_m4 = d_logits.download();
+        const auto row_argmax = [&](int r) {
+            const auto begin = got_m4.begin() + static_cast<std::ptrdiff_t>(r * k_vocab);
+            return static_cast<int32_t>(std::max_element(begin, begin + k_vocab) - begin);
+        };
+        SEPPIA_TEST_EQ(row_argmax(0), full_oracle[1]);
+        SEPPIA_TEST_EQ(row_argmax(1), full_oracle[2]);
+    }
+
+    std::printf("PASS [e2e HeadMode::fused_argmax vs full_logits+penalties] m=1 + m=4 repeated "
+                "drafts 100%% exact (graphs=ON)\n");
+}
+
 }
 
 }
@@ -2779,12 +3173,14 @@ int main() {
         test_batched_gqa_qsa_heterogeneous(ctx);
         test_batched_gdn_conv_recurrent_replay(ctx);
         test_batched_qwen4_ple_snap_penalties(ctx);
+        test_fused_argmax_penalty_kernel_parity(ctx);
 
         const seppia::test::TempDir synth_dir("seppia_batch_parity_gguf");
         const std::filesystem::path model_path =
             synth::write_synthetic_qwen4_ple_gguf(synth_dir.path());
 
         synth::test_e2e_greedy_token_and_scheduler_parity(model_path);
+        synth::test_e2e_fused_argmax_penalty_parity(model_path);
         synth::test_e2e_spec_batch_dynamic_m_stride_and_skip_draft(model_path);
         synth::test_e2e_intra_gpu_checkpoint_fork(model_path);
         synth::test_e2e_cooperative_shared_prefix_fork_waves(model_path);

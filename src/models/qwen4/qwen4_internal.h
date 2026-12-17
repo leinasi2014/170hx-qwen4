@@ -208,6 +208,7 @@ enum class HeadMode : uint8_t {
     full_logits = 0,
     sharded_logits = 1,
     sharded_argmax = 2,
+    fused_argmax = 3,
 };
 
 struct GraphKey {
@@ -857,6 +858,10 @@ class Qwen4Runtime final : public ModelRuntime {
         return static_cast<int>(cfg_.devices.size());
     }
     bool is_sharded_head() const noexcept { return can_shard_head(model_, tp_size()); }
+    bool can_fuse_unsharded_argmax(int m) const noexcept {
+        if (is_sharded_head() || m < 1 || m > k_max_decode_m || weights_ == nullptr) return false;
+        return kernels::dense::supports_gemv_topk(weights_->lm_head, m, 1);
+    }
     int head_vocab_loc() const noexcept {
         return is_sharded_head() ? (model_.vocab_size / tp_size()) : model_.vocab_size;
     }
@@ -881,6 +886,7 @@ class Qwen4Runtime final : public ModelRuntime {
                            const kernels::head::PenaltyParams& pen,
                            const kernels::head::SamplingParams& params,
                            kernels::head::SamplerRng& rng);
+    void run_fused_argmax_step1(int32_t tok, int pos, const kernels::head::PenaltyParams& pen);
     void run_sharded_verify_temp(int m, const draft::Proposal& clipped,
                                  const kernels::head::PenaltyParams& pen, float temperature,
                                  kernels::head::SamplerRng& rng);

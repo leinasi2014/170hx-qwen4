@@ -3740,15 +3740,17 @@ moe_up_q8_split_m1_preq_kernel(const int32_t* __restrict__ x_qs, const float* __
     pdl_trigger();
 }
 
-template <int kH, int kI, int kExperts, int kPairs, bool k_split, bool k_softcap, l2::Evict E>
-__global__ void __launch_bounds__(256, 4)
+template <int kH, int kI, int kExperts, int kPairs, bool k_split, bool k_softcap, l2::Evict E,
+          bool k_emit_q8 = false>
+__global__ void __launch_bounds__(256, k_emit_q8 ? 3 : 4)
 moe_up_q8_split_multi_preq_kernel(const int32_t* __restrict__ x_qs, const float* __restrict__ x_ds,
                                   const int32_t* __restrict__ idx, const uint8_t* __restrict__ w_qs,
                                   const uint16_t* __restrict__ w_ds, int m,
-                                  uint16_t* __restrict__ out) {
+                                  uint16_t* __restrict__ out, Q8Block* __restrict__ out_q8) {
     static_assert(kH == 2048 && (kI % (8 * kPairs)) == 0);
     constexpr int k_warps = 8;
     constexpr int k_blocks = kH / 32;
+    static_assert(!k_emit_q8 || (k_warps * kPairs == 32 && k_max_m <= k_warps));
 
     __shared__ alignas(16) int32_t q_qs[k_max_m][k_blocks][8];
     __shared__ float q_d[k_max_m][k_blocks];
@@ -3761,6 +3763,14 @@ moe_up_q8_split_multi_preq_kernel(const int32_t* __restrict__ x_qs, const float*
     __shared__ uint8_t tok_km[k_max_m];
     __shared__ int ntok;
     __shared__ float s_gate[k_warps][k_max_m];
+    __shared__ uint16_t s_act[k_emit_q8 ? k_max_m : 1][k_emit_q8 ? 32 : 1];
+
+    if constexpr (k_emit_q8) {
+        (void)out;
+    } else {
+        (void)out_q8;
+        (void)s_act;
+    }
 
     const int tid = static_cast<int>(threadIdx.x);
     const int lane = tid & 31;
@@ -3824,14 +3834,19 @@ moe_up_q8_split_multi_preq_kernel(const int32_t* __restrict__ x_qs, const float*
     }
     __syncthreads();
 
-    auto store_act = [&](int ti, int col, float dg, float du) {
+    auto store_act = [&](int ti, int p, float dg, float du) {
         const uint16_t bits = f32_to_bf16_bits(swiglu_act<k_softcap>(dg, du));
-        const int mi = tok_id[ti];
-        uint32_t km = static_cast<uint32_t>(tok_km[ti]);
-        while (km != 0u) {
-            const int k = __ffs(km) - 1;
-            km &= km - 1u;
-            out[(static_cast<std::size_t>(mi) * k_topk + k) * kI + col] = bits;
+        if constexpr (k_emit_q8) {
+            s_act[ti][warp * kPairs + p] = bits;
+        } else {
+            const int col = col0 + p;
+            const int mi = tok_id[ti];
+            uint32_t km = static_cast<uint32_t>(tok_km[ti]);
+            while (km != 0u) {
+                const int k = __ffs(km) - 1;
+                km &= km - 1u;
+                out[(static_cast<std::size_t>(mi) * k_topk + k) * kI + col] = bits;
+            }
         }
     };
 
@@ -3864,8 +3879,7 @@ moe_up_q8_split_multi_preq_kernel(const int32_t* __restrict__ x_qs, const float*
             return fmaf(wd0 * x_d0[b0], static_cast<float>(dp0),
                         (wd1 * x_d0[b1]) * static_cast<float>(dp1));
         };
-#pragma unroll
-        for (int p = 0; p < kPairs; ++p) {
+        auto run_pair = [&](int p) {
             const std::size_t ur = up_row(p);
             const auto* u_qs = reinterpret_cast<const uint4*>(w_qs + ur * 2048);
             const auto* u_ds = reinterpret_cast<const uint32_t*>(w_ds + ur * 64);
@@ -3892,7 +3906,14 @@ moe_up_q8_split_multi_preq_kernel(const int32_t* __restrict__ x_qs, const float*
                 wg.q2 = l2::ld_stream_256b<E>(g_qs + 64 + lane, pol);
                 wg.q3 = l2::ld_stream_256b<E>(g_qs + 96 + lane, pol);
             }
-            if (lane == 0) store_act(0, col0 + p, dg, du);
+            if (lane == 0) store_act(0, p, dg, du);
+        };
+        if constexpr (k_emit_q8) {
+#pragma unroll 1
+            for (int p = 0; p < kPairs; ++p) run_pair(p);
+        } else {
+#pragma unroll
+            for (int p = 0; p < kPairs; ++p) run_pair(p);
         }
     } else {
 #pragma unroll 1
@@ -3909,10 +3930,30 @@ moe_up_q8_split_multi_preq_kernel(const int32_t* __restrict__ x_qs, const float*
             for (int ti = 0; ti < nt; ++ti) {
                 const float du =
                     warp_reduce_sum(dot_q8_split_2048_smem(wg, wd, lane, q_qs[ti], q_d[ti]));
-                if (lane == 0) store_act(ti, col0 + p, s_gate[warp][ti], du);
+                if (lane == 0) store_act(ti, p, s_gate[warp][ti], du);
             }
             if (p + 1 < kPairs) {
                 wg = load_q8_split_row2048<E>(w_qs, w_ds, gate_row(p + 1), lane, pol);
+            }
+        }
+    }
+    if constexpr (k_emit_q8) {
+        __syncthreads();
+        if (warp < nt) {
+            const float vf = bf16_bits_to_f32(s_act[warp][lane]);
+            int32_t q_word = 0;
+            float d_val = 0.0f;
+            quantize_q8_block_warp32(vf, lane, q_word, d_val);
+            const int mi = tok_id[warp];
+            uint32_t km = static_cast<uint32_t>(tok_km[warp]);
+            const int blk = static_cast<int>(blockIdx.x);
+            while (km != 0u) {
+                const int k = __ffs(km) - 1;
+                km &= km - 1u;
+                Q8Block* dst =
+                    out_q8 + (static_cast<std::size_t>(mi) * k_topk + k) * (kI / 32) + blk;
+                if ((lane & 3) == 0) dst->qs[lane >> 2] = q_word;
+                if (lane == 0) dst->d = d_val;
             }
         }
     }

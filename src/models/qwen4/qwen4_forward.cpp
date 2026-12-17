@@ -1957,7 +1957,8 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const StageState& st, const L
                 static_cast<std::size_t>(tokens) * shape.top_k *
                 static_cast<std::size_t>(shape.inter / 32) * 48u;
             const bool fuse_q8_act =
-                tokens == 1 && q8_x_for_moe && x_q8.qs != nullptr && x_q8.ds != nullptr &&
+                tokens >= 1 && tokens <= kernels::moe::k_max_decode_m && q8_x_for_moe &&
+                x_q8.qs != nullptr && x_q8.ds != nullptr &&
                 kernels::moe::supports_q8_fused_up_down(lw.moe.experts, shape) &&
                 st.moe_scratch != nullptr &&
                 (reinterpret_cast<std::uintptr_t>(st.moe_scratch) & 15u) == 0u &&
@@ -2368,6 +2369,30 @@ void Qwen4Runtime::emit_decode_segment(nn::Ctx& c, const StageState& st, const D
                               nullptr, hc_q8_valid, false, head_taps, num_taps_, last_slot,
                               dummy_q8, &st);
     if (!shard_head) {
+        if (head_mode == HeadMode::fused_argmax) {
+            const weights::Dense& hw = weights_->lm_head;
+            SEPPIA_CHECK(kernels::dense::supports_gemv_topk(hw, m, 1),
+                         "qwen4::emit_decode_segment: fused_argmax requires supports_gemv_topk");
+            auto hsc = c.scope();
+            const int n_blocks = kernels::dense::gemv_topk_blocks(model_.vocab_size);
+            auto stage_vals = c.alloc<float>(m, n_blocks);
+            auto stage_ids = c.alloc<int32_t>(m, n_blocks);
+            if (!c.is_measuring()) {
+                kernels::dense::GemvTopkPenalty pen_arg{};
+                if (with_penalty) {
+                    pen_arg.state = st.dev_penalty_state;
+                    pen_arg.draft_tokens = (m > 1) ? (st.dev_tokens + 1) : nullptr;
+                    pen_arg.params_dev = st.dev_pen_cfg;
+                }
+                kernels::dense::gemv_topk(final_h.data, m, hidden, hw, model_.vocab_size, 1,
+                                          stage_vals.data, stage_ids.data, cfg_.facts,
+                                          cfg_.profile.precision.paths, c.stream, 0,
+                                          with_penalty ? &pen_arg : nullptr);
+                kernels_q4::reduce_topk1_argmax(stage_vals.data, stage_ids.data, m, n_blocks,
+                                                state_->dev_argmax, c.stream);
+            }
+            return;
+        }
         make_lm_head().forward(c, final_h, {state_->dev_logits, m, model_.vocab_size});
         return;
     }
@@ -2476,7 +2501,11 @@ void Qwen4Runtime::run_decode_segment(StageState& st, int seg_index, const Decod
     if (is_sharded_head() && seg.last && eff_head == HeadMode::full_logits) {
         eff_head = HeadMode::sharded_logits;
     }
-    const bool eff_pen = (seg.last && eff_head == HeadMode::sharded_argmax) ? with_penalty : false;
+    const bool eff_pen =
+        (seg.last &&
+         (eff_head == HeadMode::sharded_argmax || eff_head == HeadMode::fused_argmax))
+            ? with_penalty
+            : false;
     if (use_graph) {
         kernels::dense::ensure_q8_scratch(st.stream.get());
         if (st.aux_stream) kernels::dense::ensure_q8_scratch(st.aux_stream.get());
@@ -2519,7 +2548,8 @@ const float* Qwen4Runtime::run_decode_batch_impl(int b_bucket, int m_stride,
                                                  bool allow_graph, bool record_snapshots,
                                                  int max_end_pos, bool& out_graph_ok,
                                                  const char*& out_graph_err) {
-    SEPPIA_CHECK((b_bucket == 1 || b_bucket == 2 || b_bucket == 4 || b_bucket == 8) &&
+    SEPPIA_CHECK((b_bucket == 1 || b_bucket == 2 || b_bucket == 3 || b_bucket == 4 ||
+                  b_bucket == 8) &&
                      m_stride >= 1 && m_stride <= k_max_decode_m,
                  "qwen4::run_decode_batch_impl: invalid batch shape");
     const int m_total = b_bucket * m_stride;
@@ -2700,8 +2730,8 @@ const float* Qwen4Runtime::run_decode_impl(int m, bool allow_graph, bool record_
             const DecodeSegment& seg = segments_[i];
             StageState& st = state_->stages[static_cast<std::size_t>(seg.stage)];
             run_decode_segment(st, static_cast<int>(i), seg, m, use_graph, record_snapshots,
-                               sparse_qsa, qsa_block_bucket, graph_ok, graph_err, 0,
-                               HeadMode::full_logits, false);
+                               sparse_qsa, qsa_block_bucket, graph_ok, graph_err, 0, head_mode,
+                               with_penalty);
             if (static_cast<int>(i) == ple_split_segment_) stage_ple_now();
             if (i + 1 < segments_.size() && segments_[i + 1].stage != segments_[i].stage) {
                 transfer_hc(segments_[i].stage, m);

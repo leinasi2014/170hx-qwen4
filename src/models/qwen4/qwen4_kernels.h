@@ -275,6 +275,9 @@ static_assert(!std::is_polymorphic_v<ShardedRejectInfo>);
 void reduce_topk1_shard(const float* stage_vals, const int32_t* stage_ids, int rows, int n_blocks,
                         ValId* out_best, cudaStream_t stream);
 
+void reduce_topk1_argmax(const float* stage_vals, const int32_t* stage_ids, int rows, int n_blocks,
+                         int32_t* out_argmax, cudaStream_t stream);
+
 void argmax_shard_with_val(const float* logits_shard, int rows, int vocab_loc, int32_t row_offset,
                            const uint32_t* pen_state, const int32_t* draft_tokens,
                            const float* pen_cfg_dev, ValId* out_best, cudaStream_t stream);

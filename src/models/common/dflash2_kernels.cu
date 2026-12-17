@@ -116,25 +116,16 @@ set_advance_params_kernel(DeviceParams* __restrict__ params, int32_t anchor_toke
     }
 }
 
-template <typename T, int N>
-__device__ __forceinline__ T pick_lane(const T (&arr)[N], int idx) {
-    T v = arr[0];
-#pragma unroll
-    for (int i = 1; i < N; ++i) {
-        if (idx == i) v = arr[i];
-    }
-    return v;
-}
-
 __global__ void __launch_bounds__(32)
-set_batch_draft_params_kernel(BatchDraftSetupDesc desc, int32_t mask_token_id, int block_size,
-                              int32_t* __restrict__ block_ids_out) {
+set_batch_draft_params_dev_kernel(const BatchDraftWaveDesc* __restrict__ desc,
+                                  int32_t mask_token_id, int block_size, int pred_k,
+                                  int32_t* __restrict__ block_ids_out) {
     const int bi = static_cast<int>(blockIdx.x);
     const int tid = static_cast<int>(threadIdx.x);
-    DeviceParams* params = pick_lane(desc.params, bi);
+    DeviceParams* params = desc->params[bi];
     if (tid < block_size) {
-        const int32_t* anchor_ptr = pick_lane(desc.anchor_dev, bi);
-        const int32_t a = anchor_ptr != nullptr ? *anchor_ptr : pick_lane(desc.anchor_token, bi);
+        const int32_t* anchor_ptr = desc->anchor_dev[bi];
+        const int32_t a = anchor_ptr != nullptr ? *anchor_ptr : desc->anchor_token[bi];
         const int32_t tok = (tid == 0) ? a : mask_token_id;
         params->block_ids[tid] = tok;
         if (block_ids_out != nullptr) {
@@ -142,61 +133,101 @@ set_batch_draft_params_kernel(BatchDraftSetupDesc desc, int32_t mask_token_id, i
         }
     }
     if (tid == 0) {
-        params->prefix_len = pick_lane(desc.prefix_len, bi);
-        params->temperature = pick_lane(desc.temperature, bi);
-        params->seed = pick_lane(desc.seed, bi);
-        params->draft_count = block_size - 1;
+        params->prefix_len = desc->prefix_len[bi];
+        params->temperature = desc->temperature[bi];
+        params->seed = desc->seed[bi];
+        const int cap = desc->slot_cap[bi];
+        params->draft_count = (cap > 0 && cap < pred_k) ? cap : pred_k;
     }
 }
 
 __global__ void __launch_bounds__(256)
-pack_commit_taps_batched_vec8_kernel(BatchTapPackDesc desc, __nv_bfloat16* __restrict__ dst_taps,
-                                     int vec8_cols) {
+pack_commit_taps_batched_dev_vec8_kernel(const BatchCommitDevDesc* __restrict__ desc,
+                                         __nv_bfloat16* __restrict__ dst_taps, int vec8_cols) {
     const int row = static_cast<int>(blockIdx.x);
     const int col8 = static_cast<int>(blockIdx.y) * 256 + static_cast<int>(threadIdx.x);
     if (col8 >= vec8_cols) return;
-    const __nv_bfloat16* src = nullptr;
-    int local_row = 0;
-    for (int s = 0; s < desc.num_slots; ++s) {
-        const int r0 = desc.row_offset[s];
-        const int rc = desc.row_count[s];
-        if (row >= r0 && row < r0 + rc) {
-            src = desc.src_taps[s];
-            local_row = row - r0;
-            break;
-        }
-    }
+    const int bi = static_cast<int>(desc->row_slot[row]);
+    const int local_row = static_cast<int>(desc->row_local[row]);
+    const __nv_bfloat16* src = desc->src_taps[bi];
     if (src == nullptr) return;
-    const std::size_t src_off =
-        static_cast<std::size_t>(local_row) * static_cast<std::size_t>(vec8_cols) +
-        static_cast<std::size_t>(col8);
     const std::size_t dst_off =
         static_cast<std::size_t>(row) * static_cast<std::size_t>(vec8_cols) +
         static_cast<std::size_t>(col8);
-    reinterpret_cast<uint4*>(dst_taps)[dst_off] = reinterpret_cast<const uint4*>(src)[src_off];
+    if ((reinterpret_cast<std::uintptr_t>(src) & 15u) == 0u) {
+        const std::size_t src_off =
+            static_cast<std::size_t>(local_row) * static_cast<std::size_t>(vec8_cols) +
+            static_cast<std::size_t>(col8);
+        reinterpret_cast<uint4*>(dst_taps)[dst_off] = reinterpret_cast<const uint4*>(src)[src_off];
+    } else {
+        const std::size_t tap_cols = static_cast<std::size_t>(vec8_cols) * 8u;
+        const __nv_bfloat16* s = src + static_cast<std::size_t>(local_row) * tap_cols +
+                                 static_cast<std::size_t>(col8) * 8u;
+        __nv_bfloat16* d = dst_taps + dst_off * 8u;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) d[k] = s[k];
+    }
 }
 
 __global__ void __launch_bounds__(256)
-pack_commit_taps_batched_scalar_kernel(BatchTapPackDesc desc, __nv_bfloat16* __restrict__ dst_taps,
-                                       int tap_cols) {
+pack_commit_taps_batched_dev_scalar_kernel(const BatchCommitDevDesc* __restrict__ desc,
+                                           __nv_bfloat16* __restrict__ dst_taps, int tap_cols) {
     const int row = static_cast<int>(blockIdx.x);
     const int col = static_cast<int>(blockIdx.y) * 256 + static_cast<int>(threadIdx.x);
     if (col >= tap_cols) return;
-    const __nv_bfloat16* src = nullptr;
-    int local_row = 0;
-    for (int s = 0; s < desc.num_slots; ++s) {
-        const int r0 = desc.row_offset[s];
-        const int rc = desc.row_count[s];
-        if (row >= r0 && row < r0 + rc) {
-            src = desc.src_taps[s];
-            local_row = row - r0;
-            break;
-        }
-    }
+    const int bi = static_cast<int>(desc->row_slot[row]);
+    const int local_row = static_cast<int>(desc->row_local[row]);
+    const __nv_bfloat16* src = desc->src_taps[bi];
     if (src == nullptr) return;
     dst_taps[static_cast<std::size_t>(row) * static_cast<std::size_t>(tap_cols) +
              static_cast<std::size_t>(col)] =
         src[static_cast<std::size_t>(local_row) * static_cast<std::size_t>(tap_cols) +
+            static_cast<std::size_t>(col)];
+}
+
+__global__ void __launch_bounds__(256)
+gather_embed_stage_batched_dev_vec8_kernel(const BatchDraftWaveDesc* __restrict__ desc,
+                                           __nv_bfloat16* __restrict__ residual, int block_size,
+                                           int vec8_hidden) {
+    const int out_row = static_cast<int>(blockIdx.x);
+    const int col8 = static_cast<int>(blockIdx.y) * 256 + static_cast<int>(threadIdx.x);
+    if (col8 >= vec8_hidden) return;
+    const int bi = out_row / block_size;
+    const int local_row = out_row - bi * block_size;
+    const __nv_bfloat16* src = desc->embed_stage[bi];
+    if (src == nullptr) return;
+    const std::size_t dst_off =
+        static_cast<std::size_t>(out_row) * static_cast<std::size_t>(vec8_hidden) +
+        static_cast<std::size_t>(col8);
+    if ((reinterpret_cast<std::uintptr_t>(src) & 15u) == 0u) {
+        const std::size_t src_off =
+            static_cast<std::size_t>(local_row) * static_cast<std::size_t>(vec8_hidden) +
+            static_cast<std::size_t>(col8);
+        reinterpret_cast<uint4*>(residual)[dst_off] = reinterpret_cast<const uint4*>(src)[src_off];
+    } else {
+        const std::size_t hidden = static_cast<std::size_t>(vec8_hidden) * 8u;
+        const __nv_bfloat16* s = src + static_cast<std::size_t>(local_row) * hidden +
+                                 static_cast<std::size_t>(col8) * 8u;
+        __nv_bfloat16* d = residual + dst_off * 8u;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) d[k] = s[k];
+    }
+}
+
+__global__ void __launch_bounds__(256)
+gather_embed_stage_batched_dev_scalar_kernel(const BatchDraftWaveDesc* __restrict__ desc,
+                                             __nv_bfloat16* __restrict__ residual, int block_size,
+                                             int hidden) {
+    const int out_row = static_cast<int>(blockIdx.x);
+    const int col = static_cast<int>(blockIdx.y) * 256 + static_cast<int>(threadIdx.x);
+    if (col >= hidden) return;
+    const int bi = out_row / block_size;
+    const int local_row = out_row - bi * block_size;
+    const __nv_bfloat16* src = desc->embed_stage[bi];
+    if (src == nullptr) return;
+    residual[static_cast<std::size_t>(out_row) * static_cast<std::size_t>(hidden) +
+             static_cast<std::size_t>(col)] =
+        src[static_cast<std::size_t>(local_row) * static_cast<std::size_t>(hidden) +
             static_cast<std::size_t>(col)];
 }
 
@@ -1074,19 +1105,21 @@ fused_qkv_norm_rope_kernel(const __nv_bfloat16* __restrict__ qkv,
 
 template <int HeadDim>
 __global__ void __launch_bounds__(32)
-fused_qkv_norm_rope_batched_kernel(const __nv_bfloat16* __restrict__ qkv,
-                                   const __nv_bfloat16* __restrict__ q_norm_w,
-                                   const __nv_bfloat16* __restrict__ k_norm_w,
-                                   __nv_bfloat16* __restrict__ q, __nv_bfloat16* __restrict__ k,
-                                   __nv_bfloat16* __restrict__ v, int block_size, int q_heads,
-                                   int kv_heads, float rms_norm_eps, float neg_2_log_theta_over_d,
-                                   BatchDraftPosDesc pos_desc) {
+fused_qkv_norm_rope_batched_dev_kernel(const __nv_bfloat16* __restrict__ qkv,
+                                       const __nv_bfloat16* __restrict__ q_norm_w,
+                                       const __nv_bfloat16* __restrict__ k_norm_w,
+                                       __nv_bfloat16* __restrict__ q,
+                                       __nv_bfloat16* __restrict__ k,
+                                       __nv_bfloat16* __restrict__ v, int block_size, int q_heads,
+                                       int kv_heads, float rms_norm_eps,
+                                       float neg_2_log_theta_over_d,
+                                       const BatchDraftWaveDesc* __restrict__ desc) {
     const int token = static_cast<int>(blockIdx.x);
     const int h_idx = static_cast<int>(blockIdx.y);
     const int lane = static_cast<int>(threadIdx.x);
     const int bi = token / block_size;
     const int local_tok = token - bi * block_size;
-    const int64_t pos = pick_lane(pos_desc.prefix_len, bi) + static_cast<int64_t>(local_tok);
+    const int64_t pos = desc->prefix_len[bi] + static_cast<int64_t>(local_tok);
     fused_qkv_norm_rope_impl<HeadDim>(qkv, q_norm_w, k_norm_w, q, k, v, token, h_idx, lane,
                                       q_heads, kv_heads, rms_norm_eps, neg_2_log_theta_over_d, pos);
 }
@@ -1167,20 +1200,21 @@ fused_kv_norm_rope_store_kernel(const __nv_bfloat16* __restrict__ kv,
 
 template <int HeadDim>
 __global__ void __launch_bounds__(32)
-fused_kv_norm_rope_store_batched_kernel(const __nv_bfloat16* __restrict__ kv,
-                                        const __nv_bfloat16* __restrict__ k_norm_w,
-                                        BatchCommitDesc desc, int kv_heads, float rms_norm_eps,
-                                        float neg_2_log_theta_over_d, int ring_slots) {
+fused_kv_norm_rope_store_batched_dev_kernel(
+    const __nv_bfloat16* __restrict__ kv, const __nv_bfloat16* __restrict__ k_norm_w,
+    const BatchCommitDevDesc* __restrict__ desc, std::size_t layer_k_off_elems,
+    std::size_t layer_v_off_elems, int kv_heads, float rms_norm_eps, float neg_2_log_theta_over_d,
+    int ring_slots) {
     const int token = static_cast<int>(blockIdx.x);
     const int h_idx = static_cast<int>(blockIdx.y);
     const int lane = static_cast<int>(threadIdx.x);
-    const int bi = static_cast<int>(desc.row_slot[token]);
-    const int local_row = static_cast<int>(desc.row_local[token]);
-    const int64_t pos = pick_lane(desc.start_pos, bi) + static_cast<int64_t>(local_row);
-    fused_kv_norm_rope_store_impl<HeadDim>(kv, k_norm_w, pick_lane(desc.k_ring, bi),
-                                           pick_lane(desc.v_ring, bi), token,
-                                           h_idx, lane, kv_heads, rms_norm_eps,
-                                           neg_2_log_theta_over_d, pos, ring_slots);
+    const int bi = static_cast<int>(desc->row_slot[token]);
+    const int local_row = static_cast<int>(desc->row_local[token]);
+    const int64_t pos = desc->start_pos[bi] + static_cast<int64_t>(local_row);
+    __nv_bfloat16* base = desc->kv_ring_base[bi];
+    fused_kv_norm_rope_store_impl<HeadDim>(kv, k_norm_w, base + layer_k_off_elems,
+                                           base + layer_v_off_elems, token, h_idx, lane, kv_heads,
+                                           rms_norm_eps, neg_2_log_theta_over_d, pos, ring_slots);
 }
 
 __global__ void __launch_bounds__(256)
@@ -1710,14 +1744,14 @@ block_attention_mma_kernel(const __nv_bfloat16* __restrict__ q,
 }
 
 template <int HeadDim, int Warps, bool DirectOut>
-__global__ void __launch_bounds__(Warps * 32)
-block_attention_mma_batched_kernel(const __nv_bfloat16* __restrict__ q,
-                                   const __nv_bfloat16* __restrict__ k_blk,
-                                   const __nv_bfloat16* __restrict__ v_blk, BatchAttnDesc desc,
-                                   __nv_bfloat16* __restrict__ out, float* __restrict__ ws_o,
-                                   float* __restrict__ ws_ml, int block_size, int q_heads,
-                                   int kv_heads, int ring_slots, int sliding_window,
-                                   bool is_causal) {
+__global__ void
+__launch_bounds__(Warps * 32, HeadDim <= 64 ? (Warps == 8 ? 3 : 4) : 2)
+block_attention_mma_batched_dev_kernel(
+    const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ k_blk,
+    const __nv_bfloat16* __restrict__ v_blk, const BatchDraftWaveDesc* __restrict__ desc,
+    std::size_t layer_k_off_elems, std::size_t layer_v_off_elems, __nv_bfloat16* __restrict__ out,
+    float* __restrict__ ws_o, float* __restrict__ ws_ml, int block_size, int q_heads, int kv_heads,
+    int ring_slots, int sliding_window, bool is_causal) {
     __shared__ __align__(16) AttnSmem<HeadDim, Warps> sm;
     const int bi = static_cast<int>(blockIdx.z);
     const std::size_t q_slot_stride =
@@ -1727,14 +1761,15 @@ block_attention_mma_batched_kernel(const __nv_bfloat16* __restrict__ q,
     const std::size_t partial_off =
         static_cast<std::size_t>(bi) * static_cast<std::size_t>(gridDim.x) *
         static_cast<std::size_t>(q_heads * block_size);
+    const __nv_bfloat16* base = desc->kv_ring_base[bi];
     block_attention_mma_impl<HeadDim, Warps, DirectOut>(
         sm, q + static_cast<std::size_t>(bi) * q_slot_stride,
         k_blk + static_cast<std::size_t>(bi) * kv_slot_stride,
-        v_blk + static_cast<std::size_t>(bi) * kv_slot_stride, pick_lane(desc.k_ring, bi),
-        pick_lane(desc.v_ring, bi), out + static_cast<std::size_t>(bi) * q_slot_stride,
+        v_blk + static_cast<std::size_t>(bi) * kv_slot_stride, base + layer_k_off_elems,
+        base + layer_v_off_elems, out + static_cast<std::size_t>(bi) * q_slot_stride,
         ws_o != nullptr ? (ws_o + partial_off * HeadDim) : nullptr,
         ws_ml != nullptr ? (ws_ml + partial_off * 2u) : nullptr, block_size, q_heads, kv_heads,
-        pick_lane(desc.prefix_len, bi), ring_slots, sliding_window, is_causal);
+        desc->prefix_len[bi], ring_slots, sliding_window, is_causal);
 }
 
 struct CombineSmem {
@@ -1892,11 +1927,14 @@ void launch_block_attention_mma(const __nv_bfloat16* q, const __nv_bfloat16* k_b
 }
 
 template <int HeadDim>
-void launch_block_attention_mma_batched(const __nv_bfloat16* q, const __nv_bfloat16* k_blk,
-                                        const __nv_bfloat16* v_blk, const BatchAttnDesc& desc,
-                                        __nv_bfloat16* out, int batch_size, int block_size,
-                                        int q_heads, int kv_heads, int ring_slots,
-                                        int sliding_window, bool is_causal, Stream stream) {
+void launch_block_attention_mma_batched_dev(const __nv_bfloat16* q, const __nv_bfloat16* k_blk,
+                                            const __nv_bfloat16* v_blk,
+                                            const BatchDraftWaveDesc* desc_dev,
+                                            std::size_t layer_k_off_elems,
+                                            std::size_t layer_v_off_elems, __nv_bfloat16* out,
+                                            int batch_size, int block_size, int q_heads,
+                                            int kv_heads, int ring_slots, int sliding_window,
+                                            bool is_causal, Stream stream) {
     const int gqa = q_heads / kv_heads;
     const int queries_per_kv = gqa * block_size;
     const bool use_8_warps = queries_per_kv > 32;
@@ -1905,12 +1943,8 @@ void launch_block_attention_mma_batched(const __nv_bfloat16* q, const __nv_bfloa
     const int base_ctas = kv_heads * q_tiles;
     const int total_queries = q_heads * block_size;
 
-    int64_t max_prefix = 0;
-    for (int bi = 0; bi < batch_size; ++bi) {
-        if (desc.prefix_len[bi] > max_prefix) max_prefix = desc.prefix_len[bi];
-    }
-    int max_ctx = (sliding_window > 0 && sliding_window < ring_slots) ? sliding_window : ring_slots;
-    if (max_prefix < max_ctx) max_ctx = static_cast<int>(max_prefix);
+    const int max_ctx =
+        (sliding_window > 0 && sliding_window < ring_slots) ? sliding_window : ring_slots;
     const int max_k = max_ctx + block_size;
     const int sms = current_device_sms();
     const int target_ctas = sms > 0 ? sms : 74;
@@ -1927,26 +1961,26 @@ void launch_block_attention_mma_batched(const __nv_bfloat16* q, const __nv_bfloa
                     static_cast<unsigned>(batch_size));
     if (num_splits == 1) {
         if (use_8_warps) {
-            block_attention_mma_batched_kernel<HeadDim, 8, true><<<grid, 256, 0, stream>>>(
-                q, k_blk, v_blk, desc, out, nullptr, nullptr, block_size, q_heads, kv_heads,
-                ring_slots, sliding_window, is_causal);
+            block_attention_mma_batched_dev_kernel<HeadDim, 8, true><<<grid, 256, 0, stream>>>(
+                q, k_blk, v_blk, desc_dev, layer_k_off_elems, layer_v_off_elems, out, nullptr,
+                nullptr, block_size, q_heads, kv_heads, ring_slots, sliding_window, is_causal);
         } else {
-            block_attention_mma_batched_kernel<HeadDim, 4, true><<<grid, 128, 0, stream>>>(
-                q, k_blk, v_blk, desc, out, nullptr, nullptr, block_size, q_heads, kv_heads,
-                ring_slots, sliding_window, is_causal);
+            block_attention_mma_batched_dev_kernel<HeadDim, 4, true><<<grid, 128, 0, stream>>>(
+                q, k_blk, v_blk, desc_dev, layer_k_off_elems, layer_v_off_elems, out, nullptr,
+                nullptr, block_size, q_heads, kv_heads, ring_slots, sliding_window, is_causal);
         }
         return;
     }
 
     const AttnScratchDev ws = attn_scratch_for_current_device();
     if (use_8_warps) {
-        block_attention_mma_batched_kernel<HeadDim, 8, false><<<grid, 256, 0, stream>>>(
-            q, k_blk, v_blk, desc, out, ws.ws_o, ws.ws_ml, block_size, q_heads, kv_heads,
-            ring_slots, sliding_window, is_causal);
+        block_attention_mma_batched_dev_kernel<HeadDim, 8, false><<<grid, 256, 0, stream>>>(
+            q, k_blk, v_blk, desc_dev, layer_k_off_elems, layer_v_off_elems, out, ws.ws_o, ws.ws_ml,
+            block_size, q_heads, kv_heads, ring_slots, sliding_window, is_causal);
     } else {
-        block_attention_mma_batched_kernel<HeadDim, 4, false><<<grid, 128, 0, stream>>>(
-            q, k_blk, v_blk, desc, out, ws.ws_o, ws.ws_ml, block_size, q_heads, kv_heads,
-            ring_slots, sliding_window, is_causal);
+        block_attention_mma_batched_dev_kernel<HeadDim, 4, false><<<grid, 128, 0, stream>>>(
+            q, k_blk, v_blk, desc_dev, layer_k_off_elems, layer_v_off_elems, out, ws.ws_o, ws.ws_ml,
+            block_size, q_heads, kv_heads, ring_slots, sliding_window, is_causal);
     }
     CUDA_CHECK(cudaGetLastError());
     const dim3 cgrid(static_cast<unsigned>(total_queries), static_cast<unsigned>(batch_size));
@@ -2386,26 +2420,25 @@ selector_walk_kernel(const int32_t* __restrict__ cand_ids, const float* __restri
 
 template <CodebookFmt Fmt>
 __global__ void __launch_bounds__(256, 1)
-selector_walk_batched_kernel(const int32_t* __restrict__ cand_ids,
-                             const float* __restrict__ unary_logits,
-                             const __nv_bfloat16* __restrict__ h_sel,
-                             const void* __restrict__ pred_data,
-                             const void* __restrict__ pred_scales,
-                             const void* __restrict__ succ_data,
-                             const void* __restrict__ succ_scales, BatchSelectorDesc desc,
-                             int slots, int top_k, int rank, float post_softcap,
-                             bool write_confidences, float conf_threshold) {
+selector_walk_batched_dev_kernel(
+    const int32_t* __restrict__ cand_ids, const float* __restrict__ unary_logits,
+    const __nv_bfloat16* __restrict__ h_sel, const void* __restrict__ pred_data,
+    const void* __restrict__ pred_scales, const void* __restrict__ succ_data,
+    const void* __restrict__ succ_scales, const BatchDraftWaveDesc* __restrict__ desc, int slots,
+    int top_k, int rank, float post_softcap, bool write_confidences, float conf_threshold) {
     __shared__ SelectorSmem sm;
     const int bi = static_cast<int>(blockIdx.x);
-    DeviceParams* p = pick_lane(desc.params, bi);
+    DeviceParams* p = desc->params[bi];
+    const int cap = desc->slot_cap[bi];
+    const int eff_slots = (cap > 0 && cap < slots) ? cap : slots;
     const std::size_t row_base = static_cast<std::size_t>(bi) * static_cast<std::size_t>(slots);
     selector_walk_impl<Fmt>(
         sm, cand_ids + row_base * static_cast<std::size_t>(top_k),
         unary_logits + row_base * static_cast<std::size_t>(top_k),
         h_sel + row_base * static_cast<std::size_t>(rank), pred_data, pred_scales, succ_data,
-        succ_scales, &p->block_ids[0], 0, &p->temperature, 0.0f, slots, top_k, rank, post_softcap,
-        p->draft_tokens, &p->draft_count, write_confidences ? p->draft_confidences : nullptr,
-        conf_threshold);
+        succ_scales, &p->block_ids[0], 0, &p->temperature, 0.0f, eff_slots, top_k, rank,
+        post_softcap, p->draft_tokens, &p->draft_count,
+        write_confidences ? p->draft_confidences : nullptr, conf_threshold);
 }
 
 }
@@ -2798,147 +2831,6 @@ void selector_walk(const int32_t* cand_ids, const float* unary_logits, const __n
     CUDA_CHECK(cudaGetLastError());
 }
 
-void pack_commit_taps_batched(const BatchTapPackDesc& desc, __nv_bfloat16* dst_taps,
-                              int total_rows, int tap_cols, Stream stream) {
-    if (total_rows <= 0) return;
-    SEPPIA_CHECK(dst_taps != nullptr && tap_cols > 0 && desc.num_slots >= 1 &&
-                     desc.num_slots <= k_max_slots && total_rows <= k_max_batch_commit_rows,
-                 "dflash2::pack_commit_taps_batched: invalid arguments");
-    bool aligned16 = ((tap_cols & 7) == 0) && ((reinterpret_cast<std::uintptr_t>(dst_taps) & 15u) == 0u);
-    for (int s = 0; s < desc.num_slots; ++s) {
-        if (desc.row_count[s] > 0) {
-            SEPPIA_CHECK(desc.src_taps[s] != nullptr,
-                         "dflash2::pack_commit_taps_batched: null source taps");
-            if ((reinterpret_cast<std::uintptr_t>(desc.src_taps[s]) & 15u) != 0u) {
-                aligned16 = false;
-            }
-        }
-    }
-    if (aligned16) {
-        const int vec8 = tap_cols >> 3;
-        const dim3 grid(static_cast<unsigned>(total_rows), static_cast<unsigned>((vec8 + 255) / 256));
-        pack_commit_taps_batched_vec8_kernel<<<grid, 256, 0, stream>>>(desc, dst_taps, vec8);
-    } else {
-        const dim3 grid(static_cast<unsigned>(total_rows),
-                        static_cast<unsigned>((tap_cols + 255) / 256));
-        pack_commit_taps_batched_scalar_kernel<<<grid, 256, 0, stream>>>(desc, dst_taps, tap_cols);
-    }
-    CUDA_CHECK(cudaGetLastError());
-}
-
-void fused_kv_norm_rope_store_batched(const __nv_bfloat16* kv, const __nv_bfloat16* k_norm_w,
-                                      const BatchCommitDesc& desc, int total_rows, int kv_heads,
-                                      int head_dim, float rms_norm_eps, float rope_theta,
-                                      int ring_slots, Stream stream) {
-    if (total_rows <= 0) return;
-    SEPPIA_CHECK(kv != nullptr && k_norm_w != nullptr,
-                 "dflash2::fused_kv_norm_rope_store_batched: null pointer");
-    SEPPIA_CHECK(desc.num_slots >= 1 && desc.num_slots <= k_max_slots &&
-                     total_rows <= k_max_batch_commit_rows && kv_heads > 0 && ring_slots > 0 &&
-                     rope_theta > 1.0f,
-                 "dflash2::fused_kv_norm_rope_store_batched: invalid arguments");
-    for (int s = 0; s < desc.num_slots; ++s) {
-        SEPPIA_CHECK(desc.k_ring[s] != nullptr && desc.v_ring[s] != nullptr &&
-                         desc.start_pos[s] >= 0,
-                     "dflash2::fused_kv_norm_rope_store_batched: invalid slot descriptor");
-    }
-    const float neg_2_log_theta_over_d =
-        static_cast<float>(-2.0 * std::log(static_cast<double>(rope_theta)) /
-                           static_cast<double>(head_dim));
-    const dim3 grid(static_cast<unsigned>(total_rows), static_cast<unsigned>(2 * kv_heads));
-    if (head_dim == 128) {
-        fused_kv_norm_rope_store_batched_kernel<128><<<grid, 32, 0, stream>>>(
-            kv, k_norm_w, desc, kv_heads, rms_norm_eps, neg_2_log_theta_over_d, ring_slots);
-    } else if (head_dim == 64) {
-        fused_kv_norm_rope_store_batched_kernel<64><<<grid, 32, 0, stream>>>(
-            kv, k_norm_w, desc, kv_heads, rms_norm_eps, neg_2_log_theta_over_d, ring_slots);
-    } else {
-        throw std::invalid_argument(
-            "dflash2::fused_kv_norm_rope_store_batched: unsupported head_dim");
-    }
-    CUDA_CHECK(cudaGetLastError());
-}
-
-void set_batch_draft_params(const BatchDraftSetupDesc& desc, int32_t mask_token_id, int block_size,
-                            int32_t* block_ids_out, Stream stream) {
-    SEPPIA_CHECK(desc.num_slots >= 1 && desc.num_slots <= k_max_draft_wave_slots &&
-                     block_size >= 2 && block_size <= k_max_block_size,
-                 "dflash2::set_batch_draft_params: invalid arguments");
-    for (int bi = 0; bi < desc.num_slots; ++bi) {
-        SEPPIA_CHECK(desc.params[bi] != nullptr && desc.prefix_len[bi] >= 0,
-                     "dflash2::set_batch_draft_params: invalid slot params");
-    }
-    set_batch_draft_params_kernel<<<static_cast<unsigned>(desc.num_slots), 32, 0, stream>>>(
-        desc, mask_token_id, block_size, block_ids_out);
-    CUDA_CHECK(cudaGetLastError());
-}
-
-void fused_qkv_norm_rope_batched(const __nv_bfloat16* qkv, const __nv_bfloat16* q_norm_w,
-                                 const __nv_bfloat16* k_norm_w, __nv_bfloat16* q, __nv_bfloat16* k,
-                                 __nv_bfloat16* v, int batch_size, int block_size, int q_heads,
-                                 int kv_heads, int head_dim, float rms_norm_eps, float rope_theta,
-                                 const BatchDraftPosDesc& pos_desc, Stream stream) {
-    if (batch_size <= 0 || block_size <= 0) return;
-    SEPPIA_CHECK(qkv != nullptr && q_norm_w != nullptr && k_norm_w != nullptr && q != nullptr &&
-                     k != nullptr && v != nullptr,
-                 "dflash2::fused_qkv_norm_rope_batched: null pointer");
-    SEPPIA_CHECK(batch_size <= k_max_draft_wave_slots && q_heads > 0 && kv_heads > 0 &&
-                     rope_theta > 1.0f,
-                 "dflash2::fused_qkv_norm_rope_batched: invalid shape");
-    const float neg_2_log_theta_over_d =
-        static_cast<float>(-2.0 * std::log(static_cast<double>(rope_theta)) /
-                           static_cast<double>(head_dim));
-    const dim3 grid(static_cast<unsigned>(batch_size * block_size),
-                    static_cast<unsigned>(q_heads + 2 * kv_heads));
-    if (head_dim == 128) {
-        fused_qkv_norm_rope_batched_kernel<128><<<grid, 32, 0, stream>>>(
-            qkv, q_norm_w, k_norm_w, q, k, v, block_size, q_heads, kv_heads, rms_norm_eps,
-            neg_2_log_theta_over_d, pos_desc);
-    } else if (head_dim == 64) {
-        fused_qkv_norm_rope_batched_kernel<64><<<grid, 32, 0, stream>>>(
-            qkv, q_norm_w, k_norm_w, q, k, v, block_size, q_heads, kv_heads, rms_norm_eps,
-            neg_2_log_theta_over_d, pos_desc);
-    } else {
-        throw std::invalid_argument("dflash2::fused_qkv_norm_rope_batched: unsupported head_dim");
-    }
-    CUDA_CHECK(cudaGetLastError());
-}
-
-void block_attention_batched(const __nv_bfloat16* q, const __nv_bfloat16* k_blk,
-                             const __nv_bfloat16* v_blk, const BatchAttnDesc& desc,
-                             __nv_bfloat16* out, int batch_size, int block_size, int q_heads,
-                             int kv_heads, int head_dim, int ring_slots, int sliding_window,
-                             bool is_causal, Stream stream) {
-    SEPPIA_CHECK(q != nullptr && k_blk != nullptr && v_blk != nullptr && out != nullptr,
-                 "dflash2::block_attention_batched: null pointer");
-    SEPPIA_CHECK(batch_size >= 1 && batch_size <= k_max_draft_wave_slots && block_size > 0 &&
-                     q_heads > 0 && kv_heads > 0 && (q_heads % kv_heads) == 0 && ring_slots > 0,
-                 "dflash2::block_attention_batched: invalid shape");
-    SEPPIA_CHECK(((reinterpret_cast<std::uintptr_t>(q) & 15u) == 0u) &&
-                     ((reinterpret_cast<std::uintptr_t>(k_blk) & 15u) == 0u) &&
-                     ((reinterpret_cast<std::uintptr_t>(v_blk) & 15u) == 0u),
-                 "dflash2::block_attention_batched: Q/K/V pointers must be 16B-aligned");
-    for (int bi = 0; bi < batch_size; ++bi) {
-        SEPPIA_CHECK(desc.k_ring[bi] != nullptr && desc.v_ring[bi] != nullptr &&
-                         desc.prefix_len[bi] >= 0 &&
-                         ((reinterpret_cast<std::uintptr_t>(desc.k_ring[bi]) & 15u) == 0u) &&
-                         ((reinterpret_cast<std::uintptr_t>(desc.v_ring[bi]) & 15u) == 0u),
-                     "dflash2::block_attention_batched: ring pointers must be 16B-aligned");
-    }
-    if (head_dim == 128) {
-        launch_block_attention_mma_batched<128>(q, k_blk, v_blk, desc, out, batch_size, block_size,
-                                                q_heads, kv_heads, ring_slots, sliding_window,
-                                                is_causal, stream);
-    } else if (head_dim == 64) {
-        launch_block_attention_mma_batched<64>(q, k_blk, v_blk, desc, out, batch_size, block_size,
-                                               q_heads, kv_heads, ring_slots, sliding_window,
-                                               is_causal, stream);
-    } else {
-        throw std::invalid_argument("dflash2::block_attention_batched: unsupported head_dim");
-    }
-    CUDA_CHECK(cudaGetLastError());
-}
-
 void gather_pred_hidden_batched(const __nv_bfloat16* h_in, __nv_bfloat16* pred_out, int batch_size,
                                 int block_size, int pred_offset, int num_pred, int hidden,
                                 Stream stream) {
@@ -2964,46 +2856,198 @@ void gather_pred_hidden_batched(const __nv_bfloat16* h_in, __nv_bfloat16* pred_o
     CUDA_CHECK(cudaGetLastError());
 }
 
-void selector_walk_batched(const int32_t* cand_ids, const float* unary_logits,
-                           const __nv_bfloat16* h_sel, const weights::Dense& pred_codebook,
-                           const weights::Dense& succ_codebook, const BatchSelectorDesc& desc,
-                           int batch_size, int slots, int top_k, int rank, float post_softcap,
-                           bool write_confidences, float conf_threshold, Stream stream) {
+void pack_commit_taps_batched_dev(const BatchCommitDevDesc* desc_dev, __nv_bfloat16* dst_taps,
+                                  int total_rows, int tap_cols, Stream stream) {
+    if (total_rows <= 0) return;
+    SEPPIA_CHECK(desc_dev != nullptr && dst_taps != nullptr && tap_cols > 0 &&
+                     total_rows <= k_max_batch_commit_rows,
+                 "dflash2::pack_commit_taps_batched_dev: invalid arguments");
+    const bool aligned16 =
+        ((tap_cols & 7) == 0) && ((reinterpret_cast<std::uintptr_t>(dst_taps) & 15u) == 0u);
+    if (aligned16) {
+        const int vec8 = tap_cols >> 3;
+        const dim3 grid(static_cast<unsigned>(total_rows), static_cast<unsigned>((vec8 + 255) / 256));
+        pack_commit_taps_batched_dev_vec8_kernel<<<grid, 256, 0, stream>>>(desc_dev, dst_taps, vec8);
+    } else {
+        const dim3 grid(static_cast<unsigned>(total_rows),
+                        static_cast<unsigned>((tap_cols + 255) / 256));
+        pack_commit_taps_batched_dev_scalar_kernel<<<grid, 256, 0, stream>>>(desc_dev, dst_taps,
+                                                                             tap_cols);
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void fused_kv_norm_rope_store_batched_dev(const __nv_bfloat16* kv, const __nv_bfloat16* k_norm_w,
+                                          const BatchCommitDevDesc* desc_dev,
+                                          std::size_t layer_k_off_elems,
+                                          std::size_t layer_v_off_elems, int total_rows,
+                                          int kv_heads, int head_dim, float rms_norm_eps,
+                                          float rope_theta, int ring_slots, Stream stream) {
+    if (total_rows <= 0) return;
+    SEPPIA_CHECK(kv != nullptr && k_norm_w != nullptr && desc_dev != nullptr,
+                 "dflash2::fused_kv_norm_rope_store_batched_dev: null pointer");
+    SEPPIA_CHECK(total_rows <= k_max_batch_commit_rows && kv_heads > 0 && ring_slots > 0 &&
+                     rope_theta > 1.0f,
+                 "dflash2::fused_kv_norm_rope_store_batched_dev: invalid arguments");
+    const float neg_2_log_theta_over_d =
+        static_cast<float>(-2.0 * std::log(static_cast<double>(rope_theta)) /
+                           static_cast<double>(head_dim));
+    const dim3 grid(static_cast<unsigned>(total_rows), static_cast<unsigned>(2 * kv_heads));
+    if (head_dim == 128) {
+        fused_kv_norm_rope_store_batched_dev_kernel<128><<<grid, 32, 0, stream>>>(
+            kv, k_norm_w, desc_dev, layer_k_off_elems, layer_v_off_elems, kv_heads, rms_norm_eps,
+            neg_2_log_theta_over_d, ring_slots);
+    } else if (head_dim == 64) {
+        fused_kv_norm_rope_store_batched_dev_kernel<64><<<grid, 32, 0, stream>>>(
+            kv, k_norm_w, desc_dev, layer_k_off_elems, layer_v_off_elems, kv_heads, rms_norm_eps,
+            neg_2_log_theta_over_d, ring_slots);
+    } else {
+        throw std::invalid_argument(
+            "dflash2::fused_kv_norm_rope_store_batched_dev: unsupported head_dim");
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void set_batch_draft_params_dev(const BatchDraftWaveDesc* desc_dev, int batch_size,
+                                int32_t mask_token_id, int block_size, int pred_k,
+                                int32_t* block_ids_out, Stream stream) {
+    SEPPIA_CHECK(desc_dev != nullptr && batch_size >= 1 && batch_size <= k_max_draft_wave_slots &&
+                     block_size >= 1 && block_size <= k_max_block_size && pred_k >= 1 &&
+                     pred_k <= k_max_block_size,
+                 "dflash2::set_batch_draft_params_dev: invalid arguments");
+    set_batch_draft_params_dev_kernel<<<static_cast<unsigned>(batch_size), 32, 0, stream>>>(
+        desc_dev, mask_token_id, block_size, pred_k, block_ids_out);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void gather_embed_stage_batched_dev(const BatchDraftWaveDesc* desc_dev, __nv_bfloat16* residual,
+                                    int batch_size, int block_size, int hidden, Stream stream) {
+    if (batch_size <= 0 || block_size <= 0) return;
+    SEPPIA_CHECK(desc_dev != nullptr && residual != nullptr &&
+                     batch_size <= k_max_draft_wave_slots && block_size <= k_max_block_size &&
+                     hidden > 0,
+                 "dflash2::gather_embed_stage_batched_dev: invalid arguments");
+    const int total_rows = batch_size * block_size;
+    const bool aligned16 =
+        ((hidden & 7) == 0) && ((reinterpret_cast<std::uintptr_t>(residual) & 15u) == 0u);
+    if (aligned16) {
+        const int vec8 = hidden >> 3;
+        const dim3 grid(static_cast<unsigned>(total_rows), static_cast<unsigned>((vec8 + 255) / 256));
+        gather_embed_stage_batched_dev_vec8_kernel<<<grid, 256, 0, stream>>>(desc_dev, residual,
+                                                                             block_size, vec8);
+    } else {
+        const dim3 grid(static_cast<unsigned>(total_rows),
+                        static_cast<unsigned>((hidden + 255) / 256));
+        gather_embed_stage_batched_dev_scalar_kernel<<<grid, 256, 0, stream>>>(desc_dev, residual,
+                                                                               block_size, hidden);
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void fused_qkv_norm_rope_batched_dev(const __nv_bfloat16* qkv, const __nv_bfloat16* q_norm_w,
+                                     const __nv_bfloat16* k_norm_w, __nv_bfloat16* q,
+                                     __nv_bfloat16* k, __nv_bfloat16* v, int batch_size,
+                                     int block_size, int q_heads, int kv_heads, int head_dim,
+                                     float rms_norm_eps, float rope_theta,
+                                     const BatchDraftWaveDesc* desc_dev, Stream stream) {
+    if (batch_size <= 0 || block_size <= 0) return;
+    SEPPIA_CHECK(qkv != nullptr && q_norm_w != nullptr && k_norm_w != nullptr && q != nullptr &&
+                     k != nullptr && v != nullptr && desc_dev != nullptr,
+                 "dflash2::fused_qkv_norm_rope_batched_dev: null pointer");
+    SEPPIA_CHECK(batch_size <= k_max_draft_wave_slots && q_heads > 0 && kv_heads > 0 &&
+                     rope_theta > 1.0f,
+                 "dflash2::fused_qkv_norm_rope_batched_dev: invalid shape");
+    const float neg_2_log_theta_over_d =
+        static_cast<float>(-2.0 * std::log(static_cast<double>(rope_theta)) /
+                           static_cast<double>(head_dim));
+    const dim3 grid(static_cast<unsigned>(batch_size * block_size),
+                    static_cast<unsigned>(q_heads + 2 * kv_heads));
+    if (head_dim == 128) {
+        fused_qkv_norm_rope_batched_dev_kernel<128><<<grid, 32, 0, stream>>>(
+            qkv, q_norm_w, k_norm_w, q, k, v, block_size, q_heads, kv_heads, rms_norm_eps,
+            neg_2_log_theta_over_d, desc_dev);
+    } else if (head_dim == 64) {
+        fused_qkv_norm_rope_batched_dev_kernel<64><<<grid, 32, 0, stream>>>(
+            qkv, q_norm_w, k_norm_w, q, k, v, block_size, q_heads, kv_heads, rms_norm_eps,
+            neg_2_log_theta_over_d, desc_dev);
+    } else {
+        throw std::invalid_argument(
+            "dflash2::fused_qkv_norm_rope_batched_dev: unsupported head_dim");
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void block_attention_batched_dev(const __nv_bfloat16* q, const __nv_bfloat16* k_blk,
+                                 const __nv_bfloat16* v_blk, const BatchDraftWaveDesc* desc_dev,
+                                 std::size_t layer_k_off_elems, std::size_t layer_v_off_elems,
+                                 __nv_bfloat16* out, int batch_size, int block_size, int q_heads,
+                                 int kv_heads, int head_dim, int ring_slots, int sliding_window,
+                                 bool is_causal, Stream stream) {
+    SEPPIA_CHECK(q != nullptr && k_blk != nullptr && v_blk != nullptr && desc_dev != nullptr &&
+                     out != nullptr,
+                 "dflash2::block_attention_batched_dev: null pointer");
+    SEPPIA_CHECK(batch_size >= 1 && batch_size <= k_max_draft_wave_slots && block_size > 0 &&
+                     q_heads > 0 && kv_heads > 0 && (q_heads % kv_heads) == 0 && ring_slots > 0,
+                 "dflash2::block_attention_batched_dev: invalid shape");
+    SEPPIA_CHECK(((reinterpret_cast<std::uintptr_t>(q) & 15u) == 0u) &&
+                     ((reinterpret_cast<std::uintptr_t>(k_blk) & 15u) == 0u) &&
+                     ((reinterpret_cast<std::uintptr_t>(v_blk) & 15u) == 0u) &&
+                     ((layer_k_off_elems & 7u) == 0u) && ((layer_v_off_elems & 7u) == 0u),
+                 "dflash2::block_attention_batched_dev: pointers and layer offsets must be 16B-aligned");
+    if (head_dim == 128) {
+        launch_block_attention_mma_batched_dev<128>(
+            q, k_blk, v_blk, desc_dev, layer_k_off_elems, layer_v_off_elems, out, batch_size,
+            block_size, q_heads, kv_heads, ring_slots, sliding_window, is_causal, stream);
+    } else if (head_dim == 64) {
+        launch_block_attention_mma_batched_dev<64>(
+            q, k_blk, v_blk, desc_dev, layer_k_off_elems, layer_v_off_elems, out, batch_size,
+            block_size, q_heads, kv_heads, ring_slots, sliding_window, is_causal, stream);
+    } else {
+        throw std::invalid_argument("dflash2::block_attention_batched_dev: unsupported head_dim");
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void selector_walk_batched_dev(const int32_t* cand_ids, const float* unary_logits,
+                               const __nv_bfloat16* h_sel, const weights::Dense& pred_codebook,
+                               const weights::Dense& succ_codebook,
+                               const BatchDraftWaveDesc* desc_dev, int batch_size, int slots,
+                               int top_k, int rank, float post_softcap, bool write_confidences,
+                               float conf_threshold, Stream stream) {
     if (batch_size <= 0) return;
     SEPPIA_CHECK(cand_ids != nullptr && unary_logits != nullptr && h_sel != nullptr &&
-                     pred_codebook.data != nullptr && succ_codebook.data != nullptr,
-                 "dflash2::selector_walk_batched: null pointer");
+                     pred_codebook.data != nullptr && succ_codebook.data != nullptr &&
+                     desc_dev != nullptr,
+                 "dflash2::selector_walk_batched_dev: null pointer");
     SEPPIA_CHECK(batch_size <= k_max_draft_wave_slots && slots >= 1 && top_k >= 1 &&
                      top_k <= k_max_top_k && rank >= 1 && rank <= k_max_selector_rank,
-                 "dflash2::selector_walk_batched: invalid shape");
-    for (int bi = 0; bi < batch_size; ++bi) {
-        SEPPIA_CHECK(desc.params[bi] != nullptr, "dflash2::selector_walk_batched: null slot params");
-    }
+                 "dflash2::selector_walk_batched_dev: invalid shape");
     SEPPIA_CHECK(pred_codebook.format == succ_codebook.format,
-                 "dflash2::selector_walk_batched: codebook formats must match");
+                 "dflash2::selector_walk_batched_dev: codebook formats must match");
     const auto grid = static_cast<unsigned>(batch_size);
     if (pred_codebook.format == weights::DenseFormat::int4) {
         SEPPIA_CHECK(pred_codebook.scales != nullptr && succ_codebook.scales != nullptr &&
                          pred_codebook.group_elems == 128 && succ_codebook.group_elems == 128 &&
                          (rank % 128) == 0,
-                     "dflash2::selector_walk_batched: int4 codebooks require group-128 scales");
-        selector_walk_batched_kernel<CodebookFmt::int4><<<grid, 256, 0, stream>>>(
+                     "dflash2::selector_walk_batched_dev: int4 codebooks require group-128 scales");
+        selector_walk_batched_dev_kernel<CodebookFmt::int4><<<grid, 256, 0, stream>>>(
             cand_ids, unary_logits, h_sel, pred_codebook.data, pred_codebook.scales,
-            succ_codebook.data, succ_codebook.scales, desc, slots, top_k, rank, post_softcap,
+            succ_codebook.data, succ_codebook.scales, desc_dev, slots, top_k, rank, post_softcap,
             write_confidences, conf_threshold);
     } else if (pred_codebook.format == weights::DenseFormat::int8) {
         SEPPIA_CHECK(pred_codebook.scales != nullptr && succ_codebook.scales != nullptr,
-                     "dflash2::selector_walk_batched: int8 codebooks require scales");
-        selector_walk_batched_kernel<CodebookFmt::int8><<<grid, 256, 0, stream>>>(
+                     "dflash2::selector_walk_batched_dev: int8 codebooks require scales");
+        selector_walk_batched_dev_kernel<CodebookFmt::int8><<<grid, 256, 0, stream>>>(
             cand_ids, unary_logits, h_sel, pred_codebook.data, pred_codebook.scales,
-            succ_codebook.data, succ_codebook.scales, desc, slots, top_k, rank, post_softcap,
+            succ_codebook.data, succ_codebook.scales, desc_dev, slots, top_k, rank, post_softcap,
             write_confidences, conf_threshold);
     } else if (pred_codebook.format == weights::DenseFormat::bf16) {
-        selector_walk_batched_kernel<CodebookFmt::bf16><<<grid, 256, 0, stream>>>(
+        selector_walk_batched_dev_kernel<CodebookFmt::bf16><<<grid, 256, 0, stream>>>(
             cand_ids, unary_logits, h_sel, pred_codebook.data, nullptr, succ_codebook.data,
-            nullptr, desc, slots, top_k, rank, post_softcap, write_confidences, conf_threshold);
+            nullptr, desc_dev, slots, top_k, rank, post_softcap, write_confidences, conf_threshold);
     } else {
-        throw std::invalid_argument("dflash2::selector_walk_batched: unsupported codebook format");
+        throw std::invalid_argument(
+            "dflash2::selector_walk_batched_dev: unsupported codebook format");
     }
     CUDA_CHECK(cudaGetLastError());
 }

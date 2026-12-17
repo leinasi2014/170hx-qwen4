@@ -98,6 +98,7 @@ struct BatchAdvanceReq {
     float temperature = 0.0f;
     uint64_t seed = 0;
     bool skip_draft = false;
+    int max_draft_tokens = 0;
 };
 
 class Drafter {

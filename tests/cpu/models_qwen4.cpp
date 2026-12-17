@@ -579,13 +579,14 @@ void test_batch_stride_and_draft_cap() {
     static_assert(q4::k_qwen4_batch_m_budget == 8);
     static_assert(q4::bucket_batch_size(1) == 1);
     static_assert(q4::bucket_batch_size(2) == 2);
-    static_assert(q4::bucket_batch_size(3) == 4);
+    static_assert(q4::bucket_batch_size(3) == 3);
     static_assert(q4::bucket_batch_size(4) == 4);
     static_assert(q4::bucket_batch_size(5) == 8);
     static_assert(q4::bucket_batch_size(8) == 8);
 
     static_assert(q4::batch_draft_cap(1) == 7);
     static_assert(q4::batch_draft_cap(2) == 3);
+    static_assert(q4::batch_draft_cap(3) == 1);
     static_assert(q4::batch_draft_cap(4) == 1);
     static_assert(q4::batch_draft_cap(8) == 0);
 

@@ -197,9 +197,9 @@ flowchart LR
 
 ## 6. 单卡 `B=1..8` 动态连续批处理、协作前缀分叉 (`H4 + H6`) 与 `DFlash2` 投机解码
 
-### 6.1 `{1, 2, 4, 8}` 分桶 CUDA Graph 与批处理 `DFlash2`
+### 6.1 `{1, 2, 3, 4, 8}` 分桶 CUDA Graph 与批处理 `DFlash2`
 
-- **分桶图执行（[src/models/qwen4/arch.h](../src/models/qwen4/arch.h)）**：`bucket_batch_size` 将活跃槽数映射至 `{1, 2, 4, 8}` 四个静态图桶，`batch_draft_cap` 按 `k_qwen4_batch_m_budget = 8` 动态分配每槽投机窗口（`B=1` 时 `draft=7` 满窗；`B=2` 时每槽 `draft=3`；`B=4` 时每槽 `draft=1`；`B=8` 时每槽 `M=1`），由设备端描述表 `Qwen4BatchLaneDesc` 驱动各槽独立位置、KV 指针与惩罚状态。
+- **分桶图执行（[src/models/qwen4/arch.h](../src/models/qwen4/arch.h)）**：`bucket_batch_size` 将活跃槽数映射至 `{1, 2, 3, 4, 8}` 五个静态图桶，`batch_draft_cap` 按 `k_qwen4_batch_m_budget = 8` 动态分配每槽投机窗口（`B=1` 时 `draft=7` 满窗；`B=2` 时每槽 `draft=3`；`B=3` 时每槽 `draft=2`；`B=4` 时每槽 `draft=1`；`B=8` 时每槽 `M=1`），由设备端描述表 `Qwen4BatchLaneDesc` 驱动各槽独立位置、KV 指针与惩罚状态。
 - **`DFlash2` 5 层块扩散草稿器（[src/models/common/dflash2.h](../src/models/common/dflash2.h)）**：`BF16` 加载，默认置信度截断阈值 `k_default_min_confidence = 0.40f`（在保证分布严格等价的前提下提高有效提议覆盖率），支持多槽独立 `SlotState`、批提交 `run_batched_commit` 与批草稿波次 `run_batched_draft_wave`。
 
 ### 6.2 SRPF 切片抢占与协作共享前缀分叉 (`H4 + H6`)

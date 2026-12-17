@@ -100,22 +100,23 @@ void Qwen4Runtime::init_penalties_all(const kernels::head::PenaltyParams& pen,
         CUDA_CHECK(cudaMemsetAsync(state_->dev_penalty_state, 0,
                                    static_cast<std::size_t>(vocab) * sizeof(uint32_t), hs));
     }
+    wait_penalty_h2d_all();
+    const float rep = pen.repetition;
+    const float inv_rep = (rep != 1.0f) ? (1.0f / rep) : 1.0f;
+    state_->host_pen_cfg_pinned[0] = rep;
+    state_->host_pen_cfg_pinned[1] = inv_rep;
+    state_->host_pen_cfg_pinned[2] = pen.frequency;
+    state_->host_pen_cfg_pinned[3] = pen.presence;
+    for (StageState& st : state_->stages) {
+        if (!shard && !st.head) continue;
+        const cuda::ScopedDevice g(st.spec.device);
+        const Stream s = st.stream.get();
+        CUDA_CHECK(cudaMemcpyAsync(st.dev_pen_cfg, state_->host_pen_cfg_pinned,
+                                   4u * sizeof(float), cudaMemcpyHostToDevice, s));
+        st.penalty_h2d_done.record(s);
+        st.penalty_h2d_in_flight = true;
+    }
     if (shard) {
-        wait_penalty_h2d_all();
-        const float rep = pen.repetition;
-        const float inv_rep = (rep != 1.0f) ? (1.0f / rep) : 1.0f;
-        state_->host_pen_cfg_pinned[0] = rep;
-        state_->host_pen_cfg_pinned[1] = inv_rep;
-        state_->host_pen_cfg_pinned[2] = pen.frequency;
-        state_->host_pen_cfg_pinned[3] = pen.presence;
-        for (StageState& st : state_->stages) {
-            const cuda::ScopedDevice g(st.spec.device);
-            const Stream s = st.stream.get();
-            CUDA_CHECK(cudaMemcpyAsync(st.dev_pen_cfg, state_->host_pen_cfg_pinned,
-                                       4u * sizeof(float), cudaMemcpyHostToDevice, s));
-            st.penalty_h2d_done.record(s);
-            st.penalty_h2d_in_flight = true;
-        }
         for (std::size_t r = 1; r < state_->stages.size(); ++r) {
             const StageState& st = state_->stages[r];
             const cuda::ScopedDevice gr(st.spec.device);
@@ -220,6 +221,18 @@ void Qwen4Runtime::run_sharded_step1(int32_t tok, int pos, bool greedy, bool tem
         (void)run_decode_impl(1, true, false, HeadMode::sharded_logits, false);
         run_sharded_topk_sample_step1(pen, params, rng);
     }
+    state_->token_history.push_back(tok);
+    state_->cur_pos = pos + 1;
+}
+
+void Qwen4Runtime::run_fused_argmax_step1(int32_t tok, int pos,
+                                          const kernels::head::PenaltyParams& pen) {
+    if (pos < static_cast<int>(state_->token_history.size())) {
+        state_->token_history.resize(static_cast<std::size_t>(pos));
+    }
+    const std::array<int32_t, 1> tok_arr{tok};
+    set_inputs(tok_arr, pos);
+    (void)run_decode_impl(1, true, false, HeadMode::fused_argmax, pen.active());
     state_->token_history.push_back(tok);
     state_->cur_pos = pos + 1;
 }
@@ -407,7 +420,7 @@ void Qwen4Runtime::set_inputs(std::span<const int32_t> tokens, int position) {
     for (StageState& st : state_->stages) {
         const cuda::ScopedDevice guard(st.spec.device);
         const Stream s = st.stream.get();
-        if (st.front) {
+        if (st.front || st.head) {
             CUDA_CHECK(cudaMemcpyAsync(st.dev_tokens, slot.tokens,
                                        static_cast<std::size_t>(m) * sizeof(int32_t),
                                        cudaMemcpyHostToDevice, s));
@@ -426,6 +439,10 @@ const float* Qwen4Runtime::run_step_eager(int m) { return run_decode_impl(m, fal
 void Qwen4Runtime::run_greedy_step1() {
     if (is_sharded_head()) {
         (void)run_decode_impl(1, true, false, HeadMode::sharded_argmax, false);
+        return;
+    }
+    if (can_fuse_unsharded_argmax(1)) {
+        (void)run_decode_impl(1, true, false, HeadMode::fused_argmax, false);
         return;
     }
     const float* logits = run_decode_impl(1, true, false);
@@ -492,6 +509,8 @@ SpecStats Qwen4Runtime::run_plain_decode(
     init_penalties_all(pen, prompt_ids);
     const bool sharded_greedy = is_sharded_head() && sampling.forced.empty() &&
                                 (sampler.params.temperature <= 0.0f || sampler.params.top_k == 1);
+    const bool fused_greedy = can_fuse_unsharded_argmax(1) && sampling.forced.empty() &&
+                              (sampler.params.temperature <= 0.0f || sampler.params.top_k == 1);
     const bool sharded_temp = is_sharded_head() && sampling.forced.empty() &&
                               supports_sharded_temp_sampling(sampler.params);
     const bool sharded_topk = is_sharded_head() && sampling.forced.empty() &&
@@ -559,6 +578,9 @@ SpecStats Qwen4Runtime::run_plain_decode(
         if (sharded_greedy || sharded_temp || sharded_topk) {
             run_sharded_step1(tok, pos, sharded_greedy, sharded_temp, pen, sampler.params, rng);
             dev_argmax_ready = true;
+        } else if (fused_greedy) {
+            run_fused_argmax_step1(tok, pos, pen);
+            dev_argmax_ready = true;
         } else {
             logits = decode_logits(tok, pos);
         }
@@ -605,6 +627,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
                                            nullptr};
     init_penalties_all(pen, prompt_ids);
     const bool sharded_greedy = is_sharded_head() && sampler.params.temperature <= 0.0f;
+    const bool fused_greedy = !is_sharded_head() && sampler.params.temperature <= 0.0f;
     const bool sharded_temp_base =
         is_sharded_head() && supports_sharded_temp_sampling(sampler.params);
     const bool sharded_topk_base =
@@ -719,6 +742,14 @@ SpecStats Qwen4Runtime::run_spec_decode(
                 cuda::sync_download(hs);
                 check_allreduce();
                 next_tok = *state_->host_out_token_pinned;
+            } else if (fused_greedy && can_fuse_unsharded_argmax(1)) {
+                run_fused_argmax_step1(anchor, round_pos, pen);
+                pos = round_pos + 1;
+                CUDA_CHECK(cudaMemcpyAsync(state_->host_out_token_pinned, state_->dev_argmax,
+                                           sizeof(int32_t), cudaMemcpyDeviceToHost, hs));
+                cuda::sync_download(hs);
+                check_allreduce();
+                next_tok = *state_->host_out_token_pinned;
             } else {
                 const float* logits = decode_logits(anchor, round_pos);
                 pos = round_pos + 1;
@@ -762,6 +793,10 @@ SpecStats Qwen4Runtime::run_spec_decode(
         clipped.host_count = k_draft;
         if (sharded_greedy) {
             (void)run_decode_impl(m, true, true, HeadMode::sharded_argmax, pen.active());
+            kernels::head::verify_accept_greedy(state_->dev_argmax, m, clipped, state_->dev_accept,
+                                                hs);
+        } else if (fused_greedy && can_fuse_unsharded_argmax(m)) {
+            (void)run_decode_impl(m, true, true, HeadMode::fused_argmax, pen.active());
             kernels::head::verify_accept_greedy(state_->dev_argmax, m, clipped, state_->dev_accept,
                                                 hs);
         } else if (sharded_temp_base && clipped.mode == draft::Mode::greedy_only) {

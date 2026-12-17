@@ -47,7 +47,7 @@ int full_interval(const ModelConfig& m) noexcept {
 }
 
 constexpr int max_batch_bucket(int slots) noexcept {
-    return slots <= 1 ? 1 : (slots <= 2 ? 2 : (slots <= 4 ? 4 : 8));
+    return slots <= 1 ? 1 : (slots <= 2 ? 2 : (slots <= 3 ? 3 : (slots <= 4 ? 4 : 8)));
 }
 
 }
@@ -572,7 +572,7 @@ std::size_t Qwen4Runtime::multi_slot_overhead_bytes(int slots) const noexcept {
                     run_m(1, 0, false, sparse);
                     run_m(k_max_decode_m, 0, false, sparse);
                     if (spec_enabled) run_m(k_max_decode_m, 0, true, sparse);
-                    for (const int b : {1, 2, 4, 8}) {
+                    for (const int b : {1, 2, 3, 4, 8}) {
                         if (b > bucket_cap) break;
                         for (const int ms : {1, 2, 4, 8}) {
                             if (ms > k_max_decode_m) break;
@@ -1672,7 +1672,9 @@ void Qwen4Runtime::allocate_stage_state(StageState& st, int ctx_tokens) {
         const std::size_t o_bin = b.add("batch_in", sizeof(BatchInputStageSlot), k_align);
         const std::size_t o_bcm = b.add("batch_cm", sizeof(BatchCommitStageSlot), k_align);
         const std::size_t o_tok =
-            st.front ? b.add("tok", static_cast<std::size_t>(m_max) * sizeof(int32_t), k_align) : 0;
+            (st.front || st.head)
+                ? b.add("tok", static_cast<std::size_t>(m_max) * sizeof(int32_t), k_align)
+                : 0;
         const std::size_t o_pos = b.add("pos", 2 * sizeof(int64_t), k_align);
         const std::size_t o_emb =
             st.front ? b.add("emb_stage",
@@ -1790,7 +1792,7 @@ void Qwen4Runtime::allocate_stage_state(StageState& st, int ctx_tokens) {
         const std::size_t o_rinfo =
             shard_head ? b.add("rinfo", sizeof(kernels_q4::ShardedRejectInfo), k_align) : 0;
         const std::size_t o_pcfg =
-            shard_head ? b.add("pen_cfg", 4u * sizeof(float), k_align) : 0;
+            (shard_head || st.head) ? b.add("pen_cfg", 4u * sizeof(float), k_align) : 0;
         const std::size_t shard_pstate_b =
             (shard_head && !st.head) ? static_cast<std::size_t>(v_loc) * sizeof(uint32_t) : 0;
         const std::size_t o_spstate =
@@ -1809,8 +1811,10 @@ void Qwen4Runtime::allocate_stage_state(StageState& st, int ctx_tokens) {
         if (spec_enabled && ng > 0) {
             st.gdn_batch_replay_params.lanes_dev = st.dev_batch_commit->gdn_lanes;
         }
-        if (st.front) {
+        if (st.front || st.head) {
             st.dev_tokens = reinterpret_cast<int32_t*>(st.fixed_io_arena.at(o_tok));
+        }
+        if (st.front) {
             st.dev_embed_stage = reinterpret_cast<__nv_bfloat16*>(st.fixed_io_arena.at(o_emb));
         }
         st.dev_pos = reinterpret_cast<int64_t*>(st.fixed_io_arena.at(o_pos));
@@ -1870,8 +1874,14 @@ void Qwen4Runtime::allocate_stage_state(StageState& st, int ctx_tokens) {
             }
             state_->dev_penalty_tokens =
                 reinterpret_cast<int32_t*>(st.fixed_io_arena.at(o_ptok_buf));
+            st.dev_penalty_state = state_->dev_penalty_state;
+            st.dev_penalty_tokens = state_->dev_penalty_tokens;
             state_->dev_taps =
                 taps_b > 0 ? reinterpret_cast<uint16_t*>(st.fixed_io_arena.at(o_taps)) : nullptr;
+        }
+        if (shard_head || st.head) {
+            st.dev_pen_cfg = reinterpret_cast<float*>(st.fixed_io_arena.at(o_pcfg));
+            CUDA_CHECK(cudaMemsetAsync(st.dev_pen_cfg, 0, 4u * sizeof(float), s));
         }
         if (shard_head) {
             st.dev_logits_shard = reinterpret_cast<float*>(st.fixed_io_arena.at(o_log_shard));
@@ -1883,8 +1893,6 @@ void Qwen4Runtime::allocate_stage_state(StageState& st, int ctx_tokens) {
                 reinterpret_cast<kernels_q4::ShardedVerifyStats*>(st.fixed_io_arena.at(o_vstats));
             st.dev_reject_info =
                 reinterpret_cast<kernels_q4::ShardedRejectInfo*>(st.fixed_io_arena.at(o_rinfo));
-            st.dev_pen_cfg = reinterpret_cast<float*>(st.fixed_io_arena.at(o_pcfg));
-            CUDA_CHECK(cudaMemsetAsync(st.dev_pen_cfg, 0, 4u * sizeof(float), s));
             if (st.head) {
                 state_->dev_logits_peer =
                     reinterpret_cast<float*>(st.fixed_io_arena.at(o_log_peer));
@@ -1894,8 +1902,6 @@ void Qwen4Runtime::allocate_stage_state(StageState& st, int ctx_tokens) {
                     reinterpret_cast<kernels_q4::ValId*>(st.fixed_io_arena.at(o_topk_peers));
                 st.dev_peer_verify_stats = reinterpret_cast<kernels_q4::ShardedVerifyStats*>(
                     st.fixed_io_arena.at(o_pvstats));
-                st.dev_penalty_state = state_->dev_penalty_state;
-                st.dev_penalty_tokens = state_->dev_penalty_tokens;
             } else {
                 st.dev_penalty_state =
                     reinterpret_cast<uint32_t*>(st.fixed_io_arena.at(o_spstate));
@@ -2112,6 +2118,21 @@ void Qwen4Runtime::allocate_stage_scratch(StageState& st) {
                 }
                 return;
             }
+            if (!is_sharded_head() && b_bucket == 0) {
+                nn::Ctx m_full = nn::Ctx::measure();
+                emit_decode_segment(m_full, st, segments_[i], m_tokens, record_snaps, sparse_qsa,
+                                    sparse_qsa ? state_->max_qsa_blocks : 0, b_bucket,
+                                    HeadMode::full_logits, false);
+                decode_bytes = std::max(decode_bytes, m_full.total_bytes());
+                if (can_fuse_unsharded_argmax(m_tokens)) {
+                    nn::Ctx m_fused = nn::Ctx::measure();
+                    emit_decode_segment(m_fused, st, segments_[i], m_tokens, record_snaps,
+                                        sparse_qsa, sparse_qsa ? state_->max_qsa_blocks : 0,
+                                        b_bucket, HeadMode::fused_argmax, false);
+                    decode_bytes = std::max(decode_bytes, m_fused.total_bytes());
+                }
+                return;
+            }
             nn::Ctx m = nn::Ctx::measure();
             emit_decode_segment(m, st, segments_[i], m_tokens, record_snaps, sparse_qsa,
                                 sparse_qsa ? state_->max_qsa_blocks : 0, b_bucket);
@@ -2123,7 +2144,7 @@ void Qwen4Runtime::allocate_stage_scratch(StageState& st) {
             if (spec_enabled) {
                 measure_case(k_max_decode_m, 0, true, sparse_qsa);
             }
-            for (const int b : {1, 2, 4, 8}) {
+            for (const int b : {1, 2, 3, 4, 8}) {
                 if (b > b_bucket_max) break;
                 for (const int ms : {1, 2, 4, 8}) {
                     if (ms > k_max_decode_m) break;

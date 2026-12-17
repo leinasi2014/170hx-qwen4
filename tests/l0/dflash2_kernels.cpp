@@ -1,4 +1,5 @@
 #include "core/host/convert.h"
+#include "core/host/perf.h"
 #include "kernels/common/quant_blocks.cuh"
 #include "kernels/dense/dense.h"
 #include "kernels/norm/norm.h"
@@ -16,8 +17,12 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <limits>
+#include <mutex>
 #include <numeric>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -1349,24 +1354,27 @@ void test_batched_dflash2_kernels(GpuContext& ctx) {
         const std::array<int, k_slots> counts = {1, 3, 2, 5, 1, 4};
         std::vector<DeviceArray<uint16_t>> srcs;
         std::vector<uint16_t> ref_packed;
-        dflash2::kernels::BatchTapPackDesc pdesc{};
-        pdesc.num_slots = k_slots;
+        dflash2::kernels::BatchCommitDevDesc pdesc{};
         int total_rows = 0;
         for (int s = 0; s < k_slots; ++s) {
+            const int cnt = counts[static_cast<std::size_t>(s)];
             const auto vals = to_bf16(
-                randn_bf16(rng, static_cast<std::size_t>(counts[static_cast<std::size_t>(s)]) * k_tap_cols,
-                           0.5));
+                randn_bf16(rng, static_cast<std::size_t>(cnt) * k_tap_cols, 0.5));
             srcs.emplace_back(vals);
             ref_packed.insert(ref_packed.end(), vals.begin(), vals.end());
             pdesc.src_taps[s] = reinterpret_cast<const __nv_bfloat16*>(srcs.back().get());
-            pdesc.row_offset[s] = total_rows;
-            pdesc.row_count[s] = counts[static_cast<std::size_t>(s)];
-            total_rows += counts[static_cast<std::size_t>(s)];
+            for (int j = 0; j < cnt; ++j) {
+                pdesc.row_slot[total_rows + j] = static_cast<uint8_t>(s);
+                pdesc.row_local[total_rows + j] = static_cast<uint8_t>(j);
+            }
+            total_rows += cnt;
         }
+        DeviceArray<dflash2::kernels::BatchCommitDevDesc> d_pdesc(
+            std::vector<dflash2::kernels::BatchCommitDevDesc>{pdesc});
         DeviceArray<uint16_t> dst_packed(static_cast<std::size_t>(total_rows) * k_tap_cols);
-        dflash2::kernels::pack_commit_taps_batched(
-            pdesc, reinterpret_cast<__nv_bfloat16*>(dst_packed.get()), total_rows, k_tap_cols,
-            ctx.stream.get());
+        dflash2::kernels::pack_commit_taps_batched_dev(
+            d_pdesc.get(), reinterpret_cast<__nv_bfloat16*>(dst_packed.get()), total_rows,
+            k_tap_cols, ctx.stream.get());
         ctx.sync();
         SEPPIA_TEST_CHECK(dst_packed.download() == ref_packed);
     }
@@ -1376,6 +1384,7 @@ void test_batched_dflash2_kernels(GpuContext& ctx) {
         const int kv_heads = 2;
         const int kv_dim = kv_heads * head_dim;
         const int ring_slots = 2048;
+        const std::size_t layer_kv_elems = static_cast<std::size_t>(ring_slots) * kv_dim;
         const std::array<int, k_b> counts = {1, 4, 2, 3};
         const std::array<int64_t, k_b> starts = {0, 2045, 73, 4094};
         int total_rows = 0;
@@ -1387,21 +1396,17 @@ void test_batched_dflash2_kernels(GpuContext& ctx) {
         DeviceArray<uint16_t> kv_dev(to_bf16(kv_f));
         DeviceArray<uint16_t> kw_dev(to_bf16(kw_f));
 
-        std::vector<DeviceArray<uint16_t>> kr_bat, vr_bat, kr_ref, vr_ref;
-        dflash2::kernels::BatchCommitDesc cdesc{};
-        cdesc.num_slots = k_b;
+        std::vector<DeviceArray<uint16_t>> kv_bat, kr_ref, vr_ref;
+        dflash2::kernels::BatchCommitDevDesc cdesc{};
         int row_cur = 0;
         for (int bi = 0; bi < k_b; ++bi) {
-            kr_bat.emplace_back(static_cast<std::size_t>(ring_slots) * kv_dim);
-            vr_bat.emplace_back(static_cast<std::size_t>(ring_slots) * kv_dim);
-            kr_ref.emplace_back(static_cast<std::size_t>(ring_slots) * kv_dim);
-            vr_ref.emplace_back(static_cast<std::size_t>(ring_slots) * kv_dim);
-            CUDA_CHECK(cudaMemsetAsync(kr_bat.back().get(), 0, kr_bat.back().bytes(), ctx.stream.get()));
-            CUDA_CHECK(cudaMemsetAsync(vr_bat.back().get(), 0, vr_bat.back().bytes(), ctx.stream.get()));
+            kv_bat.emplace_back(2u * layer_kv_elems);
+            kr_ref.emplace_back(layer_kv_elems);
+            vr_ref.emplace_back(layer_kv_elems);
+            CUDA_CHECK(cudaMemsetAsync(kv_bat.back().get(), 0, kv_bat.back().bytes(), ctx.stream.get()));
             CUDA_CHECK(cudaMemsetAsync(kr_ref.back().get(), 0, kr_ref.back().bytes(), ctx.stream.get()));
             CUDA_CHECK(cudaMemsetAsync(vr_ref.back().get(), 0, vr_ref.back().bytes(), ctx.stream.get()));
-            cdesc.k_ring[bi] = reinterpret_cast<__nv_bfloat16*>(kr_bat.back().get());
-            cdesc.v_ring[bi] = reinterpret_cast<__nv_bfloat16*>(vr_bat.back().get());
+            cdesc.kv_ring_base[bi] = reinterpret_cast<__nv_bfloat16*>(kv_bat.back().get());
             cdesc.start_pos[bi] = starts[static_cast<std::size_t>(bi)];
             const int cnt = counts[static_cast<std::size_t>(bi)];
             for (int j = 0; j < cnt; ++j) {
@@ -1418,39 +1423,48 @@ void test_batched_dflash2_kernels(GpuContext& ctx) {
                 ctx.stream.get());
             row_cur += cnt;
         }
-        dflash2::kernels::fused_kv_norm_rope_store_batched(
+        DeviceArray<dflash2::kernels::BatchCommitDevDesc> d_cdesc(
+            std::vector<dflash2::kernels::BatchCommitDevDesc>{cdesc});
+        dflash2::kernels::fused_kv_norm_rope_store_batched_dev(
             reinterpret_cast<const __nv_bfloat16*>(kv_dev.get()),
-            reinterpret_cast<const __nv_bfloat16*>(kw_dev.get()), cdesc, total_rows, kv_heads,
-            head_dim, 1e-6f, 10000000.0f, ring_slots, ctx.stream.get());
+            reinterpret_cast<const __nv_bfloat16*>(kw_dev.get()), d_cdesc.get(), 0u, layer_kv_elems,
+            total_rows, kv_heads, head_dim, 1e-6f, 10000000.0f, ring_slots, ctx.stream.get());
         ctx.sync();
         for (int bi = 0; bi < k_b; ++bi) {
-            SEPPIA_TEST_CHECK(kr_bat[static_cast<std::size_t>(bi)].download() ==
-                              kr_ref[static_cast<std::size_t>(bi)].download());
-            SEPPIA_TEST_CHECK(vr_bat[static_cast<std::size_t>(bi)].download() ==
-                              vr_ref[static_cast<std::size_t>(bi)].download());
+            const auto got_kv = kv_bat[static_cast<std::size_t>(bi)].download();
+            const auto ref_k = kr_ref[static_cast<std::size_t>(bi)].download();
+            const auto ref_v = vr_ref[static_cast<std::size_t>(bi)].download();
+            SEPPIA_TEST_CHECK(std::equal(ref_k.begin(), ref_k.end(), got_kv.begin()));
+            SEPPIA_TEST_CHECK(
+                std::equal(ref_v.begin(), ref_v.end(),
+                           got_kv.begin() + static_cast<std::ptrdiff_t>(layer_kv_elems)));
         }
     }
 
     {
         constexpr int k_b = 4;
         constexpr int k_blk = 8;
+        constexpr int k_pred = 7;
         constexpr int32_t k_mask = 248077;
+        const std::array<int32_t, k_b> caps = {1, 3, 2, 7};
         std::vector<DeviceArray<DeviceParams>> pbufs;
         DeviceArray<int32_t> d_anchor(std::vector<int32_t>{4242});
         DeviceArray<int32_t> block_ids_out(static_cast<std::size_t>(k_b) * k_blk);
-        dflash2::kernels::BatchDraftSetupDesc sdesc{};
-        sdesc.num_slots = k_b;
+        dflash2::kernels::BatchDraftWaveDesc wdesc{};
         for (int bi = 0; bi < k_b; ++bi) {
             pbufs.emplace_back(1);
-            sdesc.params[bi] = pbufs.back().get();
-            sdesc.anchor_dev[bi] = (bi == 2) ? d_anchor.get() : nullptr;
-            sdesc.anchor_token[bi] = (bi == 2) ? 0 : (100 + bi * 17);
-            sdesc.prefix_len[bi] = static_cast<int64_t>(bi * 333);
-            sdesc.temperature[bi] = 0.25f * static_cast<float>(bi);
-            sdesc.seed[bi] = 900u + static_cast<uint64_t>(bi);
+            wdesc.params[bi] = pbufs.back().get();
+            wdesc.anchor_dev[bi] = (bi == 2) ? d_anchor.get() : nullptr;
+            wdesc.anchor_token[bi] = (bi == 2) ? 0 : (100 + bi * 17);
+            wdesc.prefix_len[bi] = static_cast<int64_t>(bi * 333);
+            wdesc.temperature[bi] = 0.25f * static_cast<float>(bi);
+            wdesc.seed[bi] = 900u + static_cast<uint64_t>(bi);
+            wdesc.slot_cap[bi] = caps[static_cast<std::size_t>(bi)];
         }
-        dflash2::kernels::set_batch_draft_params(sdesc, k_mask, k_blk, block_ids_out.get(),
-                                                 ctx.stream.get());
+        DeviceArray<dflash2::kernels::BatchDraftWaveDesc> d_wdesc(
+            std::vector<dflash2::kernels::BatchDraftWaveDesc>{wdesc});
+        dflash2::kernels::set_batch_draft_params_dev(d_wdesc.get(), k_b, k_mask, k_blk, k_pred,
+                                                     block_ids_out.get(), ctx.stream.get());
         ctx.sync();
         const auto flat_ids = block_ids_out.download();
         for (int bi = 0; bi < k_b; ++bi) {
@@ -1465,7 +1479,7 @@ void test_batched_dflash2_kernels(GpuContext& ctx) {
             SEPPIA_TEST_EQ(p.prefix_len, static_cast<int64_t>(bi * 333));
             SEPPIA_TEST_NEAR(p.temperature, 0.25f * static_cast<float>(bi), 1e-6);
             SEPPIA_TEST_EQ(p.seed, 900u + static_cast<uint64_t>(bi));
-            SEPPIA_TEST_EQ(p.draft_count, k_blk - 1);
+            SEPPIA_TEST_EQ(p.draft_count, caps[static_cast<std::size_t>(bi)]);
         }
     }
 
@@ -1494,9 +1508,14 @@ void test_batched_dflash2_kernels(GpuContext& ctx) {
         DeviceArray<uint16_t> k_ref(static_cast<std::size_t>(total_toks) * kv_dim);
         DeviceArray<uint16_t> v_ref(static_cast<std::size_t>(total_toks) * kv_dim);
 
-        dflash2::kernels::BatchDraftPosDesc pos_desc{};
+        const int ring_slots = 2048;
+        const std::size_t layer_kv_elems = static_cast<std::size_t>(ring_slots) * kv_dim;
+        std::vector<DeviceArray<uint16_t>> kv_slots;
+        dflash2::kernels::BatchDraftWaveDesc wdesc{};
         for (int bi = 0; bi < k_b; ++bi) {
-            pos_desc.prefix_len[bi] = prefixes[static_cast<std::size_t>(bi)];
+            kv_slots.emplace_back(to_bf16(randn_bf16(rng, 2u * layer_kv_elems, 0.35)));
+            wdesc.kv_ring_base[bi] = reinterpret_cast<const __nv_bfloat16*>(kv_slots.back().get());
+            wdesc.prefix_len[bi] = prefixes[static_cast<std::size_t>(bi)];
             dflash2::kernels::fused_qkv_norm_rope(
                 reinterpret_cast<const __nv_bfloat16*>(qkv_dev.get()) +
                     static_cast<std::size_t>(bi * blk) * (q_dim + 2 * kv_dim),
@@ -1511,40 +1530,30 @@ void test_batched_dflash2_kernels(GpuContext& ctx) {
                 blk, q_heads, kv_heads, head_dim, 1e-6f, 10000000.0f, nullptr,
                 prefixes[static_cast<std::size_t>(bi)], ctx.stream.get());
         }
-        dflash2::kernels::fused_qkv_norm_rope_batched(
+        DeviceArray<dflash2::kernels::BatchDraftWaveDesc> d_wdesc(
+            std::vector<dflash2::kernels::BatchDraftWaveDesc>{wdesc});
+        dflash2::kernels::fused_qkv_norm_rope_batched_dev(
             reinterpret_cast<const __nv_bfloat16*>(qkv_dev.get()),
             reinterpret_cast<const __nv_bfloat16*>(qw_dev.get()),
             reinterpret_cast<const __nv_bfloat16*>(kw_dev.get()),
             reinterpret_cast<__nv_bfloat16*>(q_bat.get()),
             reinterpret_cast<__nv_bfloat16*>(k_bat.get()),
             reinterpret_cast<__nv_bfloat16*>(v_bat.get()), k_b, blk, q_heads, kv_heads, head_dim,
-            1e-6f, 10000000.0f, pos_desc, ctx.stream.get());
+            1e-6f, 10000000.0f, d_wdesc.get(), ctx.stream.get());
         ctx.sync();
         SEPPIA_TEST_CHECK(q_bat.download() == q_ref.download());
         SEPPIA_TEST_CHECK(k_bat.download() == k_ref.download());
         SEPPIA_TEST_CHECK(v_bat.download() == v_ref.download());
 
-        const int ring_slots = 2048;
-        std::vector<DeviceArray<uint16_t>> kr_slots, vr_slots;
-        dflash2::kernels::BatchAttnDesc adesc{};
-        for (int bi = 0; bi < k_b; ++bi) {
-            kr_slots.emplace_back(to_bf16(
-                randn_bf16(rng, static_cast<std::size_t>(ring_slots) * kv_dim, 0.35)));
-            vr_slots.emplace_back(to_bf16(
-                randn_bf16(rng, static_cast<std::size_t>(ring_slots) * kv_dim, 0.35)));
-            adesc.k_ring[bi] = reinterpret_cast<const __nv_bfloat16*>(kr_slots.back().get());
-            adesc.v_ring[bi] = reinterpret_cast<const __nv_bfloat16*>(vr_slots.back().get());
-            adesc.prefix_len[bi] = prefixes[static_cast<std::size_t>(bi)];
-        }
         for (bool is_causal : {false, true}) {
             DeviceArray<uint16_t> out_bat(static_cast<std::size_t>(total_toks) * q_dim);
             DeviceArray<uint16_t> out_ref(static_cast<std::size_t>(total_toks) * q_dim);
-            dflash2::kernels::block_attention_batched(
+            dflash2::kernels::block_attention_batched_dev(
                 reinterpret_cast<const __nv_bfloat16*>(q_bat.get()),
                 reinterpret_cast<const __nv_bfloat16*>(k_bat.get()),
-                reinterpret_cast<const __nv_bfloat16*>(v_bat.get()), adesc,
-                reinterpret_cast<__nv_bfloat16*>(out_bat.get()), k_b, blk, q_heads, kv_heads,
-                head_dim, ring_slots, 2048, is_causal, ctx.stream.get());
+                reinterpret_cast<const __nv_bfloat16*>(v_bat.get()), d_wdesc.get(), 0u,
+                layer_kv_elems, reinterpret_cast<__nv_bfloat16*>(out_bat.get()), k_b, blk, q_heads,
+                kv_heads, head_dim, ring_slots, 2048, is_causal, ctx.stream.get());
             for (int bi = 0; bi < k_b; ++bi) {
                 dflash2::kernels::block_attention(
                     reinterpret_cast<const __nv_bfloat16*>(q_bat.get()) +
@@ -1553,14 +1562,14 @@ void test_batched_dflash2_kernels(GpuContext& ctx) {
                         static_cast<std::size_t>(bi * blk) * kv_dim,
                     reinterpret_cast<const __nv_bfloat16*>(v_bat.get()) +
                         static_cast<std::size_t>(bi * blk) * kv_dim,
-                    adesc.k_ring[bi], adesc.v_ring[bi],
+                    wdesc.kv_ring_base[bi], wdesc.kv_ring_base[bi] + layer_kv_elems,
                     reinterpret_cast<__nv_bfloat16*>(out_ref.get()) +
                         static_cast<std::size_t>(bi * blk) * q_dim,
-                    blk, q_heads, kv_heads, head_dim, nullptr, adesc.prefix_len[bi], ring_slots,
+                    blk, q_heads, kv_heads, head_dim, nullptr, wdesc.prefix_len[bi], ring_slots,
                     2048, is_causal, ctx.stream.get());
             }
             ctx.sync();
-            OracleCheck chk_attn{"dflash2_block_attention_batched", 1e-2, 1e-2, 1.0};
+            OracleCheck chk_attn{"dflash2_block_attention_batched_dev", 1e-2, 1e-2, 1.0};
             SEPPIA_TEST_CHECK(chk_attn(bf16_download(out_bat), to_f64(bf16_download(out_ref))));
         }
     }
@@ -1601,6 +1610,7 @@ void test_batched_dflash2_kernels(GpuContext& ctx) {
         constexpr int k_top_k = 16;
         constexpr int k_rank = 256;
         constexpr int k_vocab = 256;
+        const std::array<int32_t, k_b> caps = {1, 3, 5, 7};
         const int total_rows = k_b * k_slots;
         std::vector<int32_t> cand_ids(static_cast<std::size_t>(total_rows) * k_top_k);
         for (int32_t& id : cand_ids) id = static_cast<int32_t>(rng.next() % k_vocab);
@@ -1651,7 +1661,7 @@ void test_batched_dflash2_kernels(GpuContext& ctx) {
         for (const auto& [pcb, scb] : cb_pairs) {
             for (float conf_th : {0.0f, 0.35f}) {
                 std::vector<DeviceArray<DeviceParams>> bat_p, ref_p;
-                dflash2::kernels::BatchSelectorDesc sel_desc{};
+                dflash2::kernels::BatchDraftWaveDesc sel_desc{};
                 for (int bi = 0; bi < k_b; ++bi) {
                     DeviceParams init{};
                     init.block_ids[0] = 11 + bi * 19;
@@ -1659,19 +1669,23 @@ void test_batched_dflash2_kernels(GpuContext& ctx) {
                     bat_p.emplace_back(std::vector<DeviceParams>{init});
                     ref_p.emplace_back(std::vector<DeviceParams>{init});
                     sel_desc.params[bi] = bat_p.back().get();
+                    sel_desc.slot_cap[bi] = caps[static_cast<std::size_t>(bi)];
                 }
+                DeviceArray<dflash2::kernels::BatchDraftWaveDesc> d_sel_desc(
+                    std::vector<dflash2::kernels::BatchDraftWaveDesc>{sel_desc});
                 const bool write_conf = conf_th > 0.0f;
-                dflash2::kernels::selector_walk_batched(
+                dflash2::kernels::selector_walk_batched_dev(
                     cand_dev.get(), unary_dev.get(),
-                    reinterpret_cast<const __nv_bfloat16*>(h_dev.get()), pcb, scb, sel_desc, k_b,
-                    k_slots, k_top_k, k_rank, 30.0f, write_conf, conf_th, ctx.stream.get());
+                    reinterpret_cast<const __nv_bfloat16*>(h_dev.get()), pcb, scb, d_sel_desc.get(),
+                    k_b, k_slots, k_top_k, k_rank, 30.0f, write_conf, conf_th, ctx.stream.get());
                 for (int bi = 0; bi < k_b; ++bi) {
                     DeviceParams* rp = ref_p[static_cast<std::size_t>(bi)].get();
                     const std::size_t rbase = static_cast<std::size_t>(bi * k_slots);
+                    const int eff_slots = caps[static_cast<std::size_t>(bi)];
                     dflash2::kernels::selector_walk(
                         cand_dev.get() + rbase * k_top_k, unary_dev.get() + rbase * k_top_k,
                         reinterpret_cast<const __nv_bfloat16*>(h_dev.get()) + rbase * k_rank, pcb,
-                        scb, &rp->block_ids[0], 0, &rp->temperature, 0.0f, nullptr, 0, k_slots,
+                        scb, &rp->block_ids[0], 0, &rp->temperature, 0.0f, nullptr, 0, eff_slots,
                         k_top_k, k_rank, 30.0f, rp->draft_tokens, &rp->draft_count,
                         write_conf ? rp->draft_confidences : nullptr, conf_th, ctx.stream.get());
                 }
@@ -1679,8 +1693,10 @@ void test_batched_dflash2_kernels(GpuContext& ctx) {
                 for (int bi = 0; bi < k_b; ++bi) {
                     const DeviceParams gb = bat_p[static_cast<std::size_t>(bi)].download()[0];
                     const DeviceParams gr = ref_p[static_cast<std::size_t>(bi)].download()[0];
+                    const int eff_slots = caps[static_cast<std::size_t>(bi)];
+                    SEPPIA_TEST_CHECK(gb.draft_count >= 1 && gb.draft_count <= eff_slots);
                     SEPPIA_TEST_EQ(gb.draft_count, gr.draft_count);
-                    for (int s = 0; s < k_slots; ++s) {
+                    for (int s = 0; s < eff_slots; ++s) {
                         SEPPIA_TEST_EQ(gb.draft_tokens[s], gr.draft_tokens[s]);
                         if (write_conf) {
                             SEPPIA_TEST_NEAR(gb.draft_confidences[s], gr.draft_confidences[s], 1e-6);
@@ -1690,6 +1706,462 @@ void test_batched_dflash2_kernels(GpuContext& ctx) {
             }
         }
     }
+}
+
+void test_batched_dev_desc_kernels(GpuContext& ctx) {
+    Rng rng(1021);
+    constexpr int k_b = 3;
+    constexpr int k_full_blk = 8;
+    constexpr int k_eff_blk = 2;
+    constexpr int k_pred_k = 1;
+    constexpr int k_q_heads = 16;
+    constexpr int k_kv_heads = 2;
+    constexpr int k_head_dim = 128;
+    constexpr int k_q_dim = k_q_heads * k_head_dim;
+    constexpr int k_kv_dim = k_kv_heads * k_head_dim;
+    constexpr int k_ring_slots = 256;
+    constexpr int k_layers = 2;
+    constexpr int k_layer_idx = 1;
+    const std::size_t layer_kv_elems = static_cast<std::size_t>(k_ring_slots) * k_kv_dim;
+    const std::size_t k_off = static_cast<std::size_t>(k_layer_idx) * 2u * layer_kv_elems;
+    const std::size_t v_off = k_off + layer_kv_elems;
+    const std::array<int64_t, k_b> prefixes = {0, 73, 305};
+
+    std::vector<DeviceArray<uint16_t>> rings;
+    std::vector<DeviceArray<uint16_t>> embed_stages;
+    std::vector<DeviceArray<DeviceParams>> pbufs;
+    dflash2::kernels::BatchDraftWaveDesc h_desc{};
+
+    const auto q_full = randn_bf16(rng, static_cast<std::size_t>(k_b * k_full_blk) * k_q_dim, 0.35);
+    const auto k_full = randn_bf16(rng, static_cast<std::size_t>(k_b * k_full_blk) * k_kv_dim, 0.35);
+    const auto v_full = randn_bf16(rng, static_cast<std::size_t>(k_b * k_full_blk) * k_kv_dim, 0.35);
+    std::vector<float> q_eff(static_cast<std::size_t>(k_b * k_eff_blk) * k_q_dim);
+    std::vector<float> k_eff(static_cast<std::size_t>(k_b * k_eff_blk) * k_kv_dim);
+    std::vector<float> v_eff(static_cast<std::size_t>(k_b * k_eff_blk) * k_kv_dim);
+    std::vector<uint16_t> embed_ref;
+
+    for (int bi = 0; bi < k_b; ++bi) {
+        rings.emplace_back(to_bf16(randn_bf16(rng, k_layers * 2u * layer_kv_elems, 0.35)));
+        const auto emb_slot = to_bf16(randn_bf16(rng, k_full_blk * 2048u, 0.4));
+        embed_stages.emplace_back(emb_slot);
+        embed_ref.insert(embed_ref.end(), emb_slot.begin(),
+                         emb_slot.begin() + static_cast<std::ptrdiff_t>(k_eff_blk * 2048u));
+        pbufs.emplace_back(1);
+        h_desc.params[bi] = pbufs.back().get();
+        h_desc.anchor_dev[bi] = nullptr;
+        h_desc.anchor_token[bi] = 50 + bi * 13;
+        h_desc.kv_ring_base[bi] = reinterpret_cast<const __nv_bfloat16*>(rings.back().get());
+        h_desc.embed_stage[bi] = reinterpret_cast<const __nv_bfloat16*>(embed_stages.back().get());
+        h_desc.prefix_len[bi] = prefixes[static_cast<std::size_t>(bi)];
+        h_desc.temperature[bi] = 0.0f;
+        h_desc.seed[bi] = 10u + static_cast<uint64_t>(bi);
+        h_desc.slot_cap[bi] = k_pred_k;
+
+        for (int t = 0; t < k_eff_blk; ++t) {
+            std::copy_n(q_full.data() + static_cast<std::size_t>(bi * k_full_blk + t) * k_q_dim,
+                        k_q_dim,
+                        q_eff.data() + static_cast<std::size_t>(bi * k_eff_blk + t) * k_q_dim);
+            std::copy_n(k_full.data() + static_cast<std::size_t>(bi * k_full_blk + t) * k_kv_dim,
+                        k_kv_dim,
+                        k_eff.data() + static_cast<std::size_t>(bi * k_eff_blk + t) * k_kv_dim);
+            std::copy_n(v_full.data() + static_cast<std::size_t>(bi * k_full_blk + t) * k_kv_dim,
+                        k_kv_dim,
+                        v_eff.data() + static_cast<std::size_t>(bi * k_eff_blk + t) * k_kv_dim);
+        }
+    }
+
+    DeviceArray<dflash2::kernels::BatchDraftWaveDesc> d_desc(
+        std::vector<dflash2::kernels::BatchDraftWaveDesc>{h_desc});
+    DeviceArray<int32_t> block_ids_out(static_cast<std::size_t>(k_b) * k_eff_blk);
+    dflash2::kernels::set_batch_draft_params_dev(d_desc.get(), k_b, 255, k_eff_blk, k_pred_k,
+                                                 block_ids_out.get(), ctx.stream.get());
+
+    DeviceArray<uint16_t> gathered_emb(static_cast<std::size_t>(k_b * k_eff_blk) * 2048u);
+    dflash2::kernels::gather_embed_stage_batched_dev(
+        d_desc.get(), reinterpret_cast<__nv_bfloat16*>(gathered_emb.get()), k_b, k_eff_blk, 2048,
+        ctx.stream.get());
+
+    DeviceArray<uint16_t> d_q_full(to_bf16(q_full));
+    DeviceArray<uint16_t> d_k_full(to_bf16(k_full));
+    DeviceArray<uint16_t> d_v_full(to_bf16(v_full));
+    DeviceArray<uint16_t> d_q_eff(to_bf16(q_eff));
+    DeviceArray<uint16_t> d_k_eff(to_bf16(k_eff));
+    DeviceArray<uint16_t> d_v_eff(to_bf16(v_eff));
+    DeviceArray<uint16_t> out_eff(static_cast<std::size_t>(k_b * k_eff_blk) * k_q_dim);
+    DeviceArray<uint16_t> out_ref(static_cast<std::size_t>(k_b * k_full_blk) * k_q_dim);
+
+    dflash2::kernels::block_attention_batched_dev(
+        reinterpret_cast<const __nv_bfloat16*>(d_q_eff.get()),
+        reinterpret_cast<const __nv_bfloat16*>(d_k_eff.get()),
+        reinterpret_cast<const __nv_bfloat16*>(d_v_eff.get()), d_desc.get(), k_off, v_off,
+        reinterpret_cast<__nv_bfloat16*>(out_eff.get()), k_b, k_eff_blk, k_q_heads, k_kv_heads,
+        k_head_dim, k_ring_slots, k_ring_slots, true, ctx.stream.get());
+
+    for (int bi = 0; bi < k_b; ++bi) {
+        dflash2::kernels::block_attention(
+            reinterpret_cast<const __nv_bfloat16*>(d_q_full.get()) +
+                static_cast<std::size_t>(bi * k_full_blk) * k_q_dim,
+            reinterpret_cast<const __nv_bfloat16*>(d_k_full.get()) +
+                static_cast<std::size_t>(bi * k_full_blk) * k_kv_dim,
+            reinterpret_cast<const __nv_bfloat16*>(d_v_full.get()) +
+                static_cast<std::size_t>(bi * k_full_blk) * k_kv_dim,
+            h_desc.kv_ring_base[bi] + k_off, h_desc.kv_ring_base[bi] + v_off,
+            reinterpret_cast<__nv_bfloat16*>(out_ref.get()) +
+                static_cast<std::size_t>(bi * k_full_blk) * k_q_dim,
+            k_full_blk, k_q_heads, k_kv_heads, k_head_dim, nullptr,
+            prefixes[static_cast<std::size_t>(bi)], k_ring_slots, k_ring_slots, true,
+            ctx.stream.get());
+    }
+    ctx.sync();
+
+    SEPPIA_TEST_CHECK(gathered_emb.download() == embed_ref);
+    const auto flat_ids = block_ids_out.download();
+    for (int bi = 0; bi < k_b; ++bi) {
+        const DeviceParams p = pbufs[static_cast<std::size_t>(bi)].download()[0];
+        SEPPIA_TEST_EQ(p.block_ids[0], 50 + bi * 13);
+        SEPPIA_TEST_EQ(p.block_ids[1], 255);
+        SEPPIA_TEST_EQ(flat_ids[static_cast<std::size_t>(bi * k_eff_blk + 0)], 50 + bi * 13);
+        SEPPIA_TEST_EQ(flat_ids[static_cast<std::size_t>(bi * k_eff_blk + 1)], 255);
+        SEPPIA_TEST_EQ(p.draft_count, k_pred_k);
+    }
+
+    const auto got_eff = bf16_download(out_eff);
+    const auto got_full = bf16_download(out_ref);
+    std::vector<double> ref_eff(got_eff.size());
+    for (int bi = 0; bi < k_b; ++bi) {
+        for (int t = 0; t < k_eff_blk; ++t) {
+            for (int c = 0; c < k_q_dim; ++c) {
+                ref_eff[static_cast<std::size_t>(bi * k_eff_blk + t) * k_q_dim + c] =
+                    static_cast<double>(
+                        got_full[static_cast<std::size_t>(bi * k_full_blk + t) * k_q_dim + c]);
+            }
+        }
+    }
+    OracleCheck chk_causal{"dflash2_causal_eff_blk2_vs_blk8", 1e-2, 1e-2, 1.0};
+    SEPPIA_TEST_CHECK(chk_causal(got_eff, ref_eff));
+}
+
+void write_synthetic_dflash2_checkpoint(const std::filesystem::path& dir, Rng& rng,
+                                        bool is_causal = true) {
+    constexpr int k_hidden = 2048;
+    constexpr int k_inter = 512;
+    constexpr int k_q_heads = 16;
+    constexpr int k_kv_heads = 2;
+    constexpr int k_head_dim = 128;
+    constexpr int k_q_dim = k_q_heads * k_head_dim;
+    constexpr int k_kv_dim = k_kv_heads * k_head_dim;
+    constexpr int k_vocab = 256;
+    constexpr int k_rank = 128;
+    constexpr int k_conv_taps = 2;
+    constexpr int k_conv_group = 16;
+    constexpr int k_conv_out = 2 * k_conv_taps * (k_hidden / k_conv_group);
+
+    {
+        std::ofstream out(dir / "config.json");
+        out << "{\n"
+            << "  \"architectures\": [\"DFlash2DraftModel\"],\n"
+            << "  \"hidden_size\": 2048,\n"
+            << "  \"intermediate_size\": 512,\n"
+            << "  \"num_hidden_layers\": 1,\n"
+            << "  \"num_attention_heads\": 16,\n"
+            << "  \"num_key_value_heads\": 2,\n"
+            << "  \"head_dim\": 128,\n"
+            << "  \"vocab_size\": 256,\n"
+            << "  \"sliding_window\": 256,\n"
+            << "  \"use_sliding_window\": true,\n"
+            << "  \"is_causal\": " << (is_causal ? "true" : "false") << ",\n"
+            << "  \"rms_norm_eps\": 1e-6,\n"
+            << "  \"rope_theta\": 10000000.0,\n"
+            << "  \"dflash_config\": {\n"
+            << "    \"block_size\": 8,\n"
+            << "    \"mask_token_id\": 255,\n"
+            << "    \"conv_kernel_size\": 2,\n"
+            << "    \"conv_group_size\": 16,\n"
+            << "    \"selector_rank\": 128,\n"
+            << "    \"selector_top_k\": 16,\n"
+            << "    \"output_multiplier\": 1.0,\n"
+            << "    \"final_logit_softcapping\": 0.0,\n"
+            << "    \"target_layer_ids\": [0]\n"
+            << "  }\n"
+            << "}";
+    }
+
+    struct TensorEntry {
+        std::string name;
+        std::vector<int64_t> shape;
+        std::size_t off_begin = 0;
+        std::size_t off_end = 0;
+    };
+    std::vector<TensorEntry> entries;
+    std::vector<uint16_t> blob;
+
+    auto add_bf16 = [&](const std::string& name, std::vector<int64_t> shape, double scale,
+                        double bias = 0.0) {
+        std::size_t elems = 1;
+        for (int64_t d : shape) elems *= static_cast<std::size_t>(d);
+        const std::size_t b0 = blob.size() * sizeof(uint16_t);
+        const auto vals = to_bf16(randn_bf16(rng, elems, scale));
+        if (bias != 0.0) {
+            std::vector<uint16_t> shifted(elems);
+            for (std::size_t i = 0; i < elems; ++i) {
+                shifted[i] = f32_to_bf16(bf16_to_f32(vals[i]) + static_cast<float>(bias));
+            }
+            blob.insert(blob.end(), shifted.begin(), shifted.end());
+        } else {
+            blob.insert(blob.end(), vals.begin(), vals.end());
+        }
+        const std::size_t b1 = blob.size() * sizeof(uint16_t);
+        entries.push_back(TensorEntry{name, std::move(shape), b0, b1});
+    };
+
+    add_bf16("fc.weight", {k_hidden, k_hidden}, 0.04);
+    add_bf16("hidden_norm.weight", {k_hidden}, 0.05, 1.0);
+    add_bf16("norm.weight", {k_hidden}, 0.05, 1.0);
+    add_bf16("candidate_selector.hidden_projection.weight", {k_rank, k_hidden}, 0.04);
+    add_bf16("candidate_selector.predecessor_codebook", {k_vocab, k_rank}, 0.15);
+    add_bf16("candidate_selector.successor_codebook", {k_vocab, k_rank}, 0.15);
+    add_bf16("layers.0.input_layernorm.weight", {k_hidden}, 0.05, 1.0);
+    add_bf16("layers.0.post_attention_layernorm.weight", {k_hidden}, 0.05, 1.0);
+    add_bf16("layers.0.self_attn.q_norm.weight", {k_head_dim}, 0.05, 1.0);
+    add_bf16("layers.0.self_attn.k_norm.weight", {k_head_dim}, 0.05, 1.0);
+    add_bf16("layers.0.self_attn.q_proj.weight", {k_q_dim, k_hidden}, 0.04);
+    add_bf16("layers.0.self_attn.k_proj.weight", {k_kv_dim, k_hidden}, 0.04);
+    add_bf16("layers.0.self_attn.v_proj.weight", {k_kv_dim, k_hidden}, 0.04);
+    add_bf16("layers.0.self_attn.o_proj.weight", {k_hidden, k_q_dim}, 0.04);
+    add_bf16("layers.0.mlp.gate_proj.weight", {k_inter, k_hidden}, 0.04);
+    add_bf16("layers.0.mlp.up_proj.weight", {k_inter, k_hidden}, 0.04);
+    add_bf16("layers.0.mlp.down_proj.weight", {k_hidden, k_inter}, 0.04);
+    add_bf16("layers.0.attention_conv.base_kernel", {2, k_conv_taps, k_hidden}, 0.1);
+    add_bf16("layers.0.attention_conv.kernel_projection.weight", {k_conv_out, k_hidden}, 0.04);
+    add_bf16("layers.0.mlp_conv.base_kernel", {2, k_conv_taps, k_hidden}, 0.1);
+    add_bf16("layers.0.mlp_conv.kernel_projection.weight", {k_conv_out, k_hidden}, 0.04);
+
+    std::string header = "{";
+    for (std::size_t i = 0; i < entries.size(); ++i) {
+        if (i > 0) header += ",";
+        header += "\"" + entries[i].name + "\":{\"dtype\":\"BF16\",\"shape\":[";
+        for (std::size_t d = 0; d < entries[i].shape.size(); ++d) {
+            if (d > 0) header += ",";
+            header += std::to_string(entries[i].shape[d]);
+        }
+        header += "],\"data_offsets\":[" + std::to_string(entries[i].off_begin) + "," +
+                  std::to_string(entries[i].off_end) + "]}";
+    }
+    header += "}";
+    const uint64_t hlen = static_cast<uint64_t>(header.size());
+    std::ofstream sf(dir / "model.safetensors", std::ios::binary);
+    sf.write(reinterpret_cast<const char*>(&hlen), sizeof(hlen));
+    sf.write(header.data(), static_cast<std::streamsize>(header.size()));
+    sf.write(reinterpret_cast<const char*>(blob.data()),
+             static_cast<std::streamsize>(blob.size() * sizeof(uint16_t)));
+}
+
+void test_dflash2_batched_cap_and_graph_parity(GpuContext& ctx) {
+    Rng rng(1337);
+    constexpr int k_hidden = 2048;
+    constexpr int k_vocab = 256;
+    constexpr int k_top_k = 16;
+
+    DeviceArray<uint16_t> embed_dev(to_bf16(randn_bf16(rng, k_vocab * k_hidden, 0.3)));
+    DeviceArray<uint16_t> unembed_dev(to_bf16(randn_bf16(rng, k_vocab * k_hidden, 0.4)));
+    draft::SharedWeights base_shared{};
+    base_shared.embed = weights::Dense{embed_dev.get(), nullptr, nullptr, nullptr, k_vocab,
+                                       k_hidden, 0, weights::DenseFormat::bf16};
+    base_shared.unembed = weights::Dense{unembed_dev.get(), nullptr, nullptr, nullptr, k_vocab,
+                                         k_hidden, 0, weights::DenseFormat::bf16};
+    base_shared.valid_vocab_size = k_vocab;
+
+    auto read_slot_proposal = [&](const DFlash2& df, int slot, int& out_count, int& out_max_tokens) {
+        const draft::Proposal prop = df.proposal_buffers_slot(slot);
+        out_max_tokens = prop.max_tokens;
+        int32_t cnt = 0;
+        std::vector<int32_t> toks(static_cast<std::size_t>(prop.max_tokens), -1);
+        CUDA_CHECK(cudaMemcpyAsync(&cnt, prop.count_dev, sizeof(int32_t), cudaMemcpyDeviceToHost,
+                                   ctx.stream.get()));
+        CUDA_CHECK(cudaMemcpyAsync(toks.data(), prop.tokens_dev,
+                                   static_cast<std::size_t>(prop.max_tokens) * sizeof(int32_t),
+                                   cudaMemcpyDeviceToHost, ctx.stream.get()));
+        ctx.sync();
+        out_count = cnt;
+        return toks;
+    };
+
+    auto run_suite = [&](bool is_causal, const draft::SharedWeights& shared, bool is_sharded) {
+        const seppia::test::TempDir tmp(is_causal ? "seppia_dflash2_batched_causal"
+                                                  : "seppia_dflash2_batched_noncausal");
+        write_synthetic_dflash2_checkpoint(tmp.path(), rng, is_causal);
+
+        draft::Settings settings{};
+        settings.weights_path = tmp.path();
+        settings.max_tokens = 7;
+        settings.min_confidence = 0.0f;
+        settings.min_confidence_explicit = true;
+        settings.weight_format = weights::DenseFormat::bf16;
+
+        perf::state().reset();
+        DFlash2 df_graph(settings, ctx.facts, true, tmp.path(), shared, 256, ctx.stream.get());
+        DFlash2 df_eager(settings, ctx.facts, false, tmp.path(), shared, 256, ctx.stream.get());
+        df_graph.configure_slots(4, ctx.stream.get());
+        df_eager.configure_slots(4, ctx.stream.get());
+        {
+            std::lock_guard<std::mutex> lk(perf::state().notes_mu);
+            SEPPIA_TEST_EQ(perf::state().notes.count("draft_topk_fallback"), std::size_t{0});
+        }
+
+        const std::array<int, 4> init_lens = {12, 20, 28, 36};
+        std::array<int, 4> cur_pos = init_lens;
+        for (int s = 0; s < 4; ++s) {
+            const int len = init_lens[static_cast<std::size_t>(s)];
+            std::vector<int32_t> ptoks(static_cast<std::size_t>(len));
+            for (int i = 0; i < len; ++i) {
+                ptoks[static_cast<std::size_t>(i)] = (s * 29 + i * 7) % 250;
+            }
+            DeviceArray<uint16_t> ptaps(
+                to_bf16(randn_bf16(rng, static_cast<std::size_t>(len) * k_hidden, 0.3)));
+            df_graph.note_prompt_slot(s, ptoks, ptaps.get(), 0, ctx.stream.get());
+            df_eager.note_prompt_slot(s, ptoks, ptaps.get(), 0, ctx.stream.get());
+            ctx.sync();
+        }
+
+        auto run_wave_parity = [&](std::span<const int> slots, std::span<const int> caps,
+                                   int rounds, bool expect_fallback) {
+            SEPPIA_TEST_EQ(slots.size(), caps.size());
+            for (int rnd = 0; rnd < rounds; ++rnd) {
+                perf::state().reset();
+                std::vector<std::vector<int32_t>> tok_vecs(slots.size());
+                std::vector<DeviceArray<uint16_t>> tap_bufs;
+                tap_bufs.reserve(slots.size());
+                std::vector<draft::BatchAdvanceReq> reqs(slots.size());
+
+                for (std::size_t i = 0; i < slots.size(); ++i) {
+                    const int s = slots[i];
+                    const int n_ver = 1 + ((rnd + static_cast<int>(i)) % 2);
+                    tok_vecs[i].resize(static_cast<std::size_t>(n_ver));
+                    for (int j = 0; j < n_ver; ++j) {
+                        tok_vecs[i][static_cast<std::size_t>(j)] =
+                            (s * 31 + rnd * 17 + j * 5 + 3) % 250;
+                    }
+                    tap_bufs.emplace_back(
+                        to_bf16(randn_bf16(rng, static_cast<std::size_t>(n_ver) * k_hidden, 0.35)));
+                    reqs[i].slot = s;
+                    reqs[i].verified_tokens = tok_vecs[i];
+                    reqs[i].verified_taps_bf16_dev = tap_bufs.back().get();
+                    reqs[i].first_verified_pos = cur_pos[static_cast<std::size_t>(s)] + 1;
+                    reqs[i].temperature = 0.0f;
+                    reqs[i].seed = static_cast<uint64_t>(100 + rnd * 10 + i);
+                    reqs[i].skip_draft = false;
+                    reqs[i].max_draft_tokens = caps[i];
+                    cur_pos[static_cast<std::size_t>(s)] += n_ver;
+                }
+
+                df_graph.advance_batch(reqs, ctx.stream.get());
+                ctx.sync();
+                {
+                    std::lock_guard<std::mutex> lk(perf::state().notes_mu);
+                    SEPPIA_TEST_EQ(perf::state().notes.count("dflash2_batch_graph_fallback"),
+                                   std::size_t{0});
+                    if (expect_fallback) {
+                        const auto it = perf::state().notes.find("draft_topk_fallback");
+                        SEPPIA_TEST_CHECK(it != perf::state().notes.end());
+                        SEPPIA_TEST_EQ(it->second.first, std::size_t{1});
+                    } else {
+                        SEPPIA_TEST_EQ(perf::state().notes.count("draft_topk_fallback"),
+                                       std::size_t{0});
+                    }
+                }
+
+                df_eager.advance_batch(reqs, ctx.stream.get());
+                ctx.sync();
+
+                for (std::size_t i = 0; i < slots.size(); ++i) {
+                    const int s = slots[i];
+                    const int cap_k = caps[i];
+                    int g_cnt = 0, g_max = 0, e_cnt = 0, e_max = 0;
+                    const auto g_toks = read_slot_proposal(df_graph, s, g_cnt, g_max);
+                    const auto e_toks = read_slot_proposal(df_eager, s, e_cnt, e_max);
+                    SEPPIA_TEST_EQ(g_max, cap_k);
+                    SEPPIA_TEST_EQ(e_max, cap_k);
+                    SEPPIA_TEST_CHECK(g_cnt >= 1 && g_cnt <= cap_k);
+                    SEPPIA_TEST_EQ(g_cnt, cap_k);
+                    SEPPIA_TEST_EQ(e_cnt, cap_k);
+                    SEPPIA_TEST_CHECK(g_toks == e_toks);
+                }
+            }
+        };
+
+        const std::array<int, 3> b3_a = {0, 1, 2};
+        const std::array<int, 3> b3_b = {1, 2, 3};
+        const std::array<int, 3> cap3_1 = {1, 1, 1};
+        run_wave_parity(b3_a, cap3_1, 2, false);
+        run_wave_parity(b3_b, cap3_1, 2, false);
+
+        const std::array<int, 2> b2 = {0, 3};
+        const std::array<int, 2> cap2_3 = {3, 3};
+        run_wave_parity(b2, cap2_3, 2, false);
+
+        const std::array<int, 2> cap2_het = {1, 3};
+        run_wave_parity(b2, cap2_het, 2, false);
+
+        const std::array<int, 1> b1_cap = {2};
+        const std::array<int, 1> cap1_2 = {2};
+        run_wave_parity(b1_cap, cap1_2, 2, false);
+
+        const std::array<int, 2> cap2_7 = {7, 7};
+        run_wave_parity(b2, cap2_7, 2, !is_sharded);
+
+        df_graph.save_checkpoint_slot(0, ctx.stream.get());
+        run_wave_parity(b2, cap2_het, 1, false);
+        SEPPIA_TEST_EQ(df_graph.proposal_buffers_slot(0).max_tokens, 1);
+        df_graph.restore_checkpoint_slot(0, ctx.stream.get());
+        SEPPIA_TEST_EQ(df_graph.proposal_buffers_slot(0).max_tokens, 7);
+        SEPPIA_TEST_EQ(df_graph.proposal_buffers_slot(1).max_tokens, 1);
+        df_graph.clone_checkpoint_slot(0, 1, ctx.stream.get());
+        SEPPIA_TEST_EQ(df_graph.proposal_buffers_slot(1).max_tokens, 7);
+        SEPPIA_TEST_EQ(df_graph.proposal_buffers_slot(2).max_tokens, 2);
+        const std::array<int32_t, 1> adopt_ctx{16};
+        df_graph.adopt_checkpoint_slot(2, adopt_ctx, ctx.stream.get());
+        SEPPIA_TEST_EQ(df_graph.proposal_buffers_slot(2).max_tokens, 7);
+        ctx.sync();
+    };
+
+    run_suite(true, base_shared, false);
+    run_suite(false, base_shared, false);
+
+    struct ShardedCbCtx {
+        weights::Dense unembed{};
+        const gpu::Facts* facts = nullptr;
+        const gpu::Paths* paths = nullptr;
+        float* stage_vals = nullptr;
+        int32_t* stage_ids = nullptr;
+        int total_calls = 0;
+        int graph_calls = 0;
+    };
+    const int n_blocks = seppia::kernels::dense::gemv_topk_blocks(k_vocab);
+    DeviceArray<float> cb_stage_vals(
+        static_cast<std::size_t>(seppia::kernels::dense::k_max_decode_m) * n_blocks * k_top_k);
+    DeviceArray<int32_t> cb_stage_ids(
+        static_cast<std::size_t>(seppia::kernels::dense::k_max_decode_m) * n_blocks * k_top_k);
+    const gpu::Paths cb_paths{};
+    ShardedCbCtx cb_ctx{
+        base_shared.unembed, &ctx.facts, &cb_paths, cb_stage_vals.get(), cb_stage_ids.get(), 0, 0};
+    auto sharded_fn = [](const void* raw_ctx, const void* pred_hidden, int rows, int valid_vocab,
+                         int top_k, float output_multiplier, float pre_cap, int32_t* cand_ids_out,
+                         float* unary_logits_out, Stream stream, bool use_graph) {
+        auto* c = const_cast<ShardedCbCtx*>(static_cast<const ShardedCbCtx*>(raw_ctx));
+        ++c->total_calls;
+        if (use_graph) ++c->graph_calls;
+        const int blocks = seppia::kernels::dense::gemv_topk_blocks(valid_vocab);
+        seppia::kernels::dense::gemv_topk(pred_hidden, rows, c->unembed.cols, c->unembed,
+                                          valid_vocab, top_k, c->stage_vals, c->stage_ids,
+                                          *c->facts, *c->paths, stream);
+        dflash2::kernels::topk_merge(c->stage_vals, c->stage_ids, rows, blocks, top_k,
+                                     output_multiplier, pre_cap, cand_ids_out, unary_logits_out,
+                                     stream);
+    };
+    draft::SharedWeights sharded_shared = base_shared;
+    sharded_shared.sharded_unembed = draft::ShardedUnembedTopk{&cb_ctx, +sharded_fn};
+    run_suite(true, sharded_shared, true);
+    SEPPIA_TEST_CHECK(cb_ctx.total_calls > 0 && cb_ctx.graph_calls > 0);
 }
 
 }
@@ -1713,5 +2185,7 @@ int main() {
         test_fused_norm_rope_and_conv(ctx);
         test_gemv_q8_split_k2_cta(ctx);
         test_batched_dflash2_kernels(ctx);
+        test_batched_dev_desc_kernels(ctx);
+        test_dflash2_batched_cap_and_graph_parity(ctx);
     });
 }

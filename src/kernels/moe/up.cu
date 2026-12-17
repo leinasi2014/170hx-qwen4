@@ -133,12 +133,13 @@ void up_impl(const uint16_t* x_bf16, int m, const int32_t* idx, const weights::E
     }
     SEPPIA_CHECK(kH % expert_block_qk(fmt) == 0, "moe::up: hidden dim not divisible by block size");
     if (out_q8_act != nullptr) {
-        SEPPIA_CHECK(m == 1 && kH == 2048 && (kI == 512 || kI == 256 || kI == 128) &&
-                         kExperts == 256 && fmt == weights::ExpertFormat::q8_0 &&
+        SEPPIA_CHECK(m >= 1 && m <= k_max_m && kH == 2048 &&
+                         (kI == 512 || kI == 256 || kI == 128) && kExperts == 256 &&
+                         fmt == weights::ExpertFormat::q8_0 &&
                          is_q8_0_split_aligned(expert.w13, expert.w13_scale, 4) &&
                          x_q8_qs != nullptr && x_q8_ds != nullptr &&
                          (reinterpret_cast<std::uintptr_t>(out_q8_act) & 15u) == 0u,
-                     "moe::up: out_q8_act requires m == 1 aligned split q8_0 preq fast path");
+                     "moe::up: out_q8_act requires aligned split q8_0 preq fast path");
     }
 
     const bool split = expert.gate_up == weights::GateUpLayout::split;
@@ -219,10 +220,24 @@ void up_impl(const uint16_t* x_bf16, int m, const int32_t* idx, const weights::E
                                     moe_up_q8_split_m1_preq_kernel<kH, kI, k_sp, k_softcap, k_e>,
                                     dim3(kI / 32, k_topk), dim3(256), 0, stream, enable_pdl,
                                     x_q8_qs, x_q8_ds, idx, w_qs, w_ds, out_bf16, out_q8));
+                            } else if (out_q8 != nullptr) {
+                                auto* fn =
+                                    moe_up_q8_split_multi_preq_kernel<kH, kI, kExperts, 4, k_sp,
+                                                                      k_softcap, k_e, true>;
+                                static cuda::DeviceCache<bool> carveout_preq_q8;
+                                (void)carveout_preq_q8.get([fn] {
+                                    CUDA_CHECK(cudaFuncSetAttribute(
+                                        fn, cudaFuncAttributePreferredSharedMemoryCarveout,
+                                        cudaSharedmemCarveoutMaxShared));
+                                    return true;
+                                });
+                                CUDA_CHECK(pdl_launch(fn, dim3(kI / 32, m * k_topk), dim3(256), 0,
+                                                      stream, enable_pdl, x_q8_qs, x_q8_ds, idx,
+                                                      w_qs, w_ds, m, out_bf16, out_q8));
                             } else {
                                 auto* fn =
                                     moe_up_q8_split_multi_preq_kernel<kH, kI, kExperts, 2, k_sp,
-                                                                      k_softcap, k_e>;
+                                                                      k_softcap, k_e, false>;
                                 static cuda::DeviceCache<bool> carveout_preq;
                                 (void)carveout_preq.get([fn] {
                                     CUDA_CHECK(cudaFuncSetAttribute(
@@ -232,7 +247,7 @@ void up_impl(const uint16_t* x_bf16, int m, const int32_t* idx, const weights::E
                                 });
                                 CUDA_CHECK(pdl_launch(fn, dim3(kI / 16, m * k_topk), dim3(256), 0,
                                                       stream, enable_pdl, x_q8_qs, x_q8_ds, idx,
-                                                      w_qs, w_ds, m, out_bf16));
+                                                      w_qs, w_ds, m, out_bf16, out_q8));
                             }
                         } else if (m == 1) {
                             constexpr int k_pairs = kI == 512 ? 2 : 1;

@@ -59,6 +59,7 @@ inline constexpr int k_max_ple_heads = 32;
 constexpr int bucket_batch_size(int active_b) noexcept {
     if (active_b <= 1) return 1;
     if (active_b <= 2) return 2;
+    if (active_b <= 3) return 3;
     if (active_b <= 4) return 4;
     return 8;
 }

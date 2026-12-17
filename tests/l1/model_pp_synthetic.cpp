@@ -1,11 +1,14 @@
 #include "core/cuda/check.h"
 #include "core/cuda/memory.h"
 #include "core/cuda/peer.h"
+#include "core/cuda/stream.h"
 #include "core/host/convert.h"
 #include "core/host/math.h"
+#include "core/host/perf.h"
 #include "engine/cuda/slot_pool.h"
 #include "engine/cuda/validate.h"
 #include "engine/host/options.h"
+#include "kernels/head/head.h"
 #include "l1_common.h"
 #include "models/common/model.h"
 #include "models/common/registry.h"
@@ -704,6 +707,324 @@ void compare_taps_and_spec_rollback(const std::filesystem::path& dir) {
                 pp.stats.rounds, pp.stats.accepted_tokens, k_gen - 1);
 }
 
+class RepeatPenaltyDrafter final : public draft::Drafter {
+  public:
+    RepeatPenaltyDrafter(int device, std::vector<int32_t> truth, std::vector<int32_t> prompt)
+        : device_(device), truth_(std::move(truth)), prompt_(std::move(prompt)) {
+        const cuda::ScopedDevice guard(device_);
+        dev_tokens_ =
+            cuda::DeviceBuffer(static_cast<std::size_t>(k_dflash_block_size) * sizeof(int32_t));
+    }
+
+    draft::Kind kind() const noexcept override { return draft::Kind::dflash2; }
+    bool has_taps() const noexcept override { return false; }
+    int max_tokens() const noexcept override { return k_dflash_block_size - 1; }
+    uint64_t fingerprint_hash() const noexcept override { return 0xFA179901ULL; }
+
+    draft::Proposal proposal_buffers() const noexcept override {
+        draft::Proposal p{};
+        p.mode = draft::Mode::greedy_only;
+        p.tokens_dev = static_cast<const int32_t*>(dev_tokens_.data());
+        p.max_tokens = k_dflash_block_size - 1;
+        p.host_count = 0;
+        return p;
+    }
+
+    void reset(Stream) override { round_ = 0; }
+    void note_prompt(std::span<const int32_t>, const uint16_t*, int, Stream) override {}
+
+    draft::Proposal propose(int32_t, int token_pos, float, uint64_t, Stream stream) override {
+        return emit_for_idx(token_pos - static_cast<int>(prompt_.size()) + 1, stream);
+    }
+
+    draft::Proposal advance(std::span<const int32_t> verified_tokens, const int32_t*,
+                            const uint16_t*, int first_verified_pos, float, uint64_t,
+                            Stream stream) override {
+        const int next_idx = (first_verified_pos - static_cast<int>(prompt_.size())) +
+                             static_cast<int>(verified_tokens.size());
+        return emit_for_idx(next_idx, stream);
+    }
+
+    void finish_round(std::span<const int32_t>, const int32_t*, const uint16_t*, int,
+                      Stream) override {}
+    void save_checkpoint(Stream) override {}
+    void restore_checkpoint(Stream) override {}
+    std::vector<ConstDeviceSpan> checkpoint_read_spans() const override { return {}; }
+    std::vector<DeviceSpan> checkpoint_write_spans() override { return {}; }
+    std::span<const int32_t> context_tokens() const noexcept override { return {}; }
+    void adopt_checkpoint(std::span<const int32_t>, Stream) override {}
+
+  private:
+    draft::Proposal emit_for_idx(int idx, Stream stream) {
+        draft::Proposal p = proposal_buffers();
+        const int r = round_++;
+        auto safe_truth = [&](int off) -> int32_t {
+            const int i = std::clamp(idx + off, 0, static_cast<int>(truth_.size()) - 1);
+            return truth_[static_cast<std::size_t>(i)];
+        };
+        std::vector<int32_t> toks;
+        if (r == 0) {
+            const int32_t t = safe_truth(0);
+            toks = {t, t, t};
+        } else if (r == 1) {
+            const int32_t t0 = safe_truth(0);
+            const int32_t t1 = safe_truth(1);
+            toks = {t0, t1, t1};
+        } else if (r == 2) {
+            const int32_t pt = prompt_[5 % prompt_.size()];
+            toks = {pt, pt, pt};
+        } else if (r == 3) {
+            toks = {};
+        } else if (r == 4) {
+            toks = {safe_truth(0), safe_truth(1), safe_truth(2)};
+        } else {
+            const int32_t t = safe_truth(0);
+            toks = {t, t, (t + 17) % k_vocab};
+        }
+        p.host_count = static_cast<int>(toks.size());
+        if (!toks.empty()) {
+            std::copy(toks.begin(), toks.end(), host_tokens_.begin());
+            const cuda::ScopedDevice guard(device_);
+            CUDA_CHECK(cudaMemcpyAsync(dev_tokens_.data(), host_tokens_.data(),
+                                       toks.size() * sizeof(int32_t), cudaMemcpyHostToDevice,
+                                       stream));
+            cuda::sync_download(stream);
+        }
+        return p;
+    }
+
+    int device_ = 0;
+    std::vector<int32_t> truth_;
+    std::vector<int32_t> prompt_;
+    cuda::DeviceBuffer dev_tokens_;
+    std::array<int32_t, k_dflash_block_size> host_tokens_{};
+    int round_ = 0;
+};
+
+void compare_fused_argmax_penalties(const std::filesystem::path& dir) {
+    std::vector<int32_t> prompt = synth_ids(131, 180);
+    constexpr int k_gen = 16;
+
+    Sampling pen_sampling{};
+    pen_sampling.temperature = 0.0f;
+    pen_sampling.repetition_penalty = 8.0f;
+    pen_sampling.frequency_penalty = 4.0f;
+    pen_sampling.presence_penalty = 4.0f;
+    const kernels::head::PenaltyParams head_pen{
+        pen_sampling.presence_penalty, pen_sampling.frequency_penalty,
+        pen_sampling.repetition_penalty};
+
+    std::vector<int32_t> unpen_truth;
+    {
+        auto eng = open_engine(synthetic_options(dir, true, false));
+        for (int attempt = 0; attempt < 8; ++attempt) {
+            unpen_truth = generate_with(*eng, prompt, k_gen).tokens;
+            bool hits = false;
+            for (std::size_t i = 0; i < unpen_truth.size() && !hits; ++i) {
+                if (std::find(prompt.begin(), prompt.end(), unpen_truth[i]) != prompt.end()) {
+                    hits = true;
+                }
+                for (std::size_t j = 0; j < i && !hits; ++j) {
+                    if (unpen_truth[j] == unpen_truth[i]) hits = true;
+                }
+            }
+            if (hits) break;
+            prompt.insert(prompt.begin(), unpen_truth.begin(), unpen_truth.end());
+        }
+    }
+
+    std::vector<int32_t> full_oracle;
+    {
+        validate::LogitsSession sess(synthetic_options(dir, true, false));
+        const cuda::ScopedDevice guard(0);
+        std::vector<uint32_t> pen_state(static_cast<std::size_t>(k_vocab), 0u);
+        for (int32_t id : prompt) {
+            if (id >= 0 && id < k_vocab) pen_state[static_cast<std::size_t>(id)] |= 0x80000000u;
+        }
+        cuda::DeviceBuffer d_pen(static_cast<std::size_t>(k_vocab) * sizeof(uint32_t));
+        cuda::DeviceBuffer d_logits(static_cast<std::size_t>(k_vocab) * sizeof(float));
+        cuda::DeviceBuffer d_tok(sizeof(int32_t));
+        cuda::OwnedStream st = cuda::OwnedStream::create();
+        CUDA_CHECK(cudaMemcpyAsync(d_pen.data(), pen_state.data(),
+                                   pen_state.size() * sizeof(uint32_t), cudaMemcpyHostToDevice,
+                                   st.get()));
+
+        std::vector<float> logits = sess.prefill_logits(prompt);
+        std::vector<float> pen_logits(static_cast<std::size_t>(k_vocab));
+        int pos = static_cast<int>(prompt.size());
+        for (int step = 0; step < k_gen; ++step) {
+            CUDA_CHECK(cudaMemcpyAsync(d_logits.data(), logits.data(),
+                                       static_cast<std::size_t>(k_vocab) * sizeof(float),
+                                       cudaMemcpyHostToDevice, st.get()));
+            kernels::head::apply_penalties(static_cast<float*>(d_logits.data()), 1, k_vocab,
+                                           k_vocab, static_cast<const uint32_t*>(d_pen.data()),
+                                           nullptr, head_pen, st.get());
+            CUDA_CHECK(cudaMemcpyAsync(pen_logits.data(), d_logits.data(),
+                                       static_cast<std::size_t>(k_vocab) * sizeof(float),
+                                       cudaMemcpyDeviceToHost, st.get()));
+            cuda::sync_download(st.get());
+            const int32_t best = static_cast<int32_t>(argmax_of(pen_logits));
+            full_oracle.push_back(best);
+            if (step + 1 < k_gen) {
+                CUDA_CHECK(cudaMemcpyAsync(d_tok.data(), &best, sizeof(int32_t),
+                                           cudaMemcpyHostToDevice, st.get()));
+                kernels::head::add_generated_tokens(static_cast<uint32_t*>(d_pen.data()), k_vocab,
+                                                    static_cast<const int32_t*>(d_tok.data()), 1,
+                                                    st.get());
+                cuda::sync_download(st.get());
+                logits = sess.decode_logits(best, pos++);
+            }
+        }
+    }
+    SEPPIA_TEST_EQ(full_oracle.size(), static_cast<std::size_t>(k_gen));
+    SEPPIA_TEST_CHECK(full_oracle != unpen_truth);
+
+    struct ModeResult {
+        std::vector<int32_t> plain_toks;
+        std::vector<int32_t> topk1_toks;
+        std::vector<int32_t> spec_toks;
+        models::SpecStats spec_stats{};
+        std::array<int32_t, 4> full_m4_argmax{};
+    };
+
+    auto run_mode = [&](bool pp) -> ModeResult {
+        auto open_rt = [&](bool enable_spec) {
+            Options opt = synthetic_options(dir, true, pp);
+            if (enable_spec) opt.overrides.drafter = draft::Kind::dflash2;
+            const std::vector<int> devs = resolved_devices(opt);
+            const cuda::ScopedDevice dev0_guard(devs.front());
+            const gpu::Facts facts = gpu::read(devs.front());
+            const ResolvedOptions resolved = resolve_options(opt, facts);
+            register_builtin_models();
+            const models::RuntimeConfig cfg =
+                make_runtime_config(resolved, facts, false, enable_spec);
+            return models::open_model(cfg, edit::Plan{});
+        };
+
+        ModeResult res;
+        {
+            auto rt = open_rt(false);
+            const int hd = rt->head_device() >= 0 ? rt->head_device() : 0;
+            const cuda::ScopedDevice head_guard(hd);
+            rt->finalize_ctx_and_graphs(2048);
+
+            const models::PrefillResult pre =
+                rt->prefill(models::PrefillRequest{prompt, {}, 0, false, {}});
+            perf::state().reset();
+            (void)rt->run_plain_decode(
+                pre.last_logits_dev, static_cast<int>(prompt.size()), k_gen, pen_sampling, {},
+                [&](std::span<const int32_t> chunk) {
+                    res.plain_toks.insert(res.plain_toks.end(), chunk.begin(), chunk.end());
+                    return true;
+                },
+                CancelToken{}, prompt);
+            SEPPIA_TEST_CHECK(perf::state().decode_graph.seen && !perf::state().decode_graph.off);
+
+            Sampling topk1_pen = pen_sampling;
+            topk1_pen.temperature = 0.7f;
+            topk1_pen.top_k = 1;
+            topk1_pen.seed = 42ULL;
+            rt->reset_state();
+            const models::PrefillResult pre2 =
+                rt->prefill(models::PrefillRequest{prompt, {}, 0, false, {}});
+            perf::state().reset();
+            (void)rt->run_plain_decode(
+                pre2.last_logits_dev, static_cast<int>(prompt.size()), k_gen, topk1_pen, {},
+                [&](std::span<const int32_t> chunk) {
+                    res.topk1_toks.insert(res.topk1_toks.end(), chunk.begin(), chunk.end());
+                    return true;
+                },
+                CancelToken{}, prompt);
+            SEPPIA_TEST_CHECK(perf::state().decode_graph.seen && !perf::state().decode_graph.off);
+
+            rt->reset_state();
+            (void)rt->prefill(models::PrefillRequest{prompt, {}, 0, false, {}});
+            const std::array<int32_t, 4> batch_rep = {
+                full_oracle[0], full_oracle[1], full_oracle[1], full_oracle[1]};
+            rt->set_inputs(batch_rep, static_cast<int>(prompt.size()));
+            const float* full_m4_dev = rt->run_step(4);
+
+            const Stream s = rt->stream();
+            const std::size_t m4_elems = 4u * static_cast<std::size_t>(k_vocab);
+            cuda::DeviceBuffer d_logits(m4_elems * sizeof(float));
+            CUDA_CHECK(cudaMemcpyAsync(d_logits.data(), full_m4_dev, m4_elems * sizeof(float),
+                                       cudaMemcpyDeviceToDevice, s));
+            std::vector<uint32_t> pen_state(static_cast<std::size_t>(k_vocab), 0u);
+            for (int32_t id : prompt) {
+                if (id >= 0 && id < k_vocab) {
+                    pen_state[static_cast<std::size_t>(id)] |= 0x80000000u;
+                }
+            }
+            pen_state[static_cast<std::size_t>(full_oracle[0])] += 1u;
+            cuda::DeviceBuffer d_pen(pen_state.size() * sizeof(uint32_t));
+            CUDA_CHECK(cudaMemcpyAsync(d_pen.data(), pen_state.data(),
+                                       pen_state.size() * sizeof(uint32_t), cudaMemcpyHostToDevice,
+                                       s));
+            const std::array<int32_t, 3> drafts = {full_oracle[1], full_oracle[1], full_oracle[1]};
+            cuda::DeviceBuffer d_drafts(drafts.size() * sizeof(int32_t));
+            CUDA_CHECK(cudaMemcpyAsync(d_drafts.data(), drafts.data(),
+                                       drafts.size() * sizeof(int32_t), cudaMemcpyHostToDevice, s));
+            kernels::head::apply_penalties(static_cast<float*>(d_logits.data()), 4, k_vocab,
+                                           k_vocab, static_cast<const uint32_t*>(d_pen.data()),
+                                           static_cast<const int32_t*>(d_drafts.data()), head_pen,
+                                           s);
+            std::vector<float> got_m4(m4_elems);
+            CUDA_CHECK(cudaMemcpyAsync(got_m4.data(), d_logits.data(), m4_elems * sizeof(float),
+                                       cudaMemcpyDeviceToHost, s));
+            cuda::sync_download(s);
+            for (int r = 0; r < 4; ++r) {
+                const auto begin = got_m4.begin() + static_cast<std::ptrdiff_t>(r * k_vocab);
+                res.full_m4_argmax[static_cast<std::size_t>(r)] =
+                    static_cast<int32_t>(std::max_element(begin, begin + k_vocab) - begin);
+            }
+        }
+        {
+            auto rt = open_rt(true);
+            const int hd = rt->head_device() >= 0 ? rt->head_device() : 0;
+            const cuda::ScopedDevice head_guard(hd);
+            RepeatPenaltyDrafter drafter(hd, full_oracle, prompt);
+            rt->bind_drafter(&drafter);
+            rt->finalize_ctx_and_graphs(2048);
+
+            const models::PrefillResult pre =
+                rt->prefill(models::PrefillRequest{prompt, {}, 0, false, {}}, &drafter);
+            perf::state().reset();
+            res.spec_stats = rt->run_spec_decode(
+                pre.last_logits_dev, static_cast<int>(prompt.size()), k_gen, pen_sampling, {},
+                drafter,
+                [&](std::span<const int32_t> chunk) {
+                    res.spec_toks.insert(res.spec_toks.end(), chunk.begin(), chunk.end());
+                    return true;
+                },
+                CancelToken{}, prompt);
+            rt->bind_drafter(nullptr);
+            SEPPIA_TEST_CHECK(perf::state().spec_graph.seen && !perf::state().spec_graph.off);
+        }
+        return res;
+    };
+
+    const ModeResult single = run_mode(false);
+    const ModeResult pp = run_mode(true);
+
+    SEPPIA_TEST_CHECK(single.plain_toks == full_oracle);
+    SEPPIA_TEST_CHECK(pp.plain_toks == full_oracle);
+    SEPPIA_TEST_CHECK(single.topk1_toks == full_oracle);
+    SEPPIA_TEST_CHECK(pp.topk1_toks == full_oracle);
+    SEPPIA_TEST_CHECK(single.spec_toks == full_oracle);
+    SEPPIA_TEST_CHECK(pp.spec_toks == full_oracle);
+    SEPPIA_TEST_EQ(single.spec_stats.rounds, pp.spec_stats.rounds);
+    SEPPIA_TEST_EQ(single.spec_stats.accepted_tokens, pp.spec_stats.accepted_tokens);
+    SEPPIA_TEST_CHECK(pp.spec_stats.accepted_tokens > 0);
+    SEPPIA_TEST_EQ(single.full_m4_argmax[0], full_oracle[1]);
+    SEPPIA_TEST_EQ(single.full_m4_argmax[1], full_oracle[2]);
+    SEPPIA_TEST_CHECK(single.full_m4_argmax == pp.full_m4_argmax);
+
+    std::printf(
+        "PASS fused_argmax penalties (single + PP): m=1 & m=4 repeated drafts exact vs "
+        "full_logits+apply_penalties, rounds=%d accepted=%d\n",
+        pp.spec_stats.rounds, pp.spec_stats.accepted_tokens);
+}
+
 }
 
 int main() {
@@ -722,6 +1043,7 @@ int main() {
         compare_logits(dir.path(), false);
         const std::vector<GenOut> greedy = compare_plain_generation(dir.path(), true);
         compare_taps_and_spec_rollback(dir.path());
+        compare_fused_argmax_penalties(dir.path());
         compare_dflash2_generation(dir.path(), dflash_dir.path(), true, false, greedy);
         compare_dflash2_generation(dir.path(), dflash_dir.path(), false, true, greedy);
     });

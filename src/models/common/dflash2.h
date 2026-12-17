@@ -20,6 +20,8 @@
 #include "core/cuda/graph.h"
 #include "core/cuda/heap.h"
 #include "core/cuda/memory.h"
+#include "core/cuda/stream.h"
+#include "models/common/graph.h"
 #include "nn/linear.h"
 #include "nn/mlp.h"
 #include "nn/norm.h"
@@ -40,6 +42,8 @@ inline constexpr int k_max_slots = 8;
 inline constexpr int k_max_batch_commit_rows = 64;
 inline constexpr int k_max_draft_wave_slots = 4;
 inline constexpr int k_multi_slot_max_ring = 2048;
+inline constexpr int k_batch_desc_ring = 16;
+inline constexpr std::size_t k_max_batch_graphs = 32;
 inline constexpr std::size_t k_slot_align = 256;
 
 constexpr std::size_t align_slot_bytes(std::size_t bytes) noexcept {
@@ -164,63 +168,33 @@ static_assert(!std::is_polymorphic_v<LayerKvRing>);
 
 namespace kernels {
 
-struct BatchTapPackDesc {
+struct alignas(64) BatchCommitDevDesc {
     const __nv_bfloat16* src_taps[k_max_slots];
-    int row_offset[k_max_slots];
-    int row_count[k_max_slots];
-    int num_slots;
-};
-
-static_assert(std::is_trivially_copyable_v<BatchTapPackDesc>);
-static_assert(!std::is_polymorphic_v<BatchTapPackDesc>);
-
-struct BatchCommitDesc {
-    __nv_bfloat16* k_ring[k_max_slots];
-    __nv_bfloat16* v_ring[k_max_slots];
+    __nv_bfloat16* kv_ring_base[k_max_slots];
     int64_t start_pos[k_max_slots];
     uint8_t row_slot[k_max_batch_commit_rows];
     uint8_t row_local[k_max_batch_commit_rows];
-    int num_slots;
 };
 
-static_assert(std::is_trivially_copyable_v<BatchCommitDesc>);
-static_assert(!std::is_polymorphic_v<BatchCommitDesc>);
+static_assert(std::is_trivially_copyable_v<BatchCommitDevDesc>);
+static_assert(!std::is_polymorphic_v<BatchCommitDevDesc>);
+static_assert((sizeof(BatchCommitDevDesc) % 64u) == 0u);
 
-struct BatchDraftSetupDesc {
+struct alignas(64) BatchDraftWaveDesc {
     DeviceParams* params[k_max_draft_wave_slots];
     const int32_t* anchor_dev[k_max_draft_wave_slots];
-    int32_t anchor_token[k_max_draft_wave_slots];
+    const __nv_bfloat16* kv_ring_base[k_max_draft_wave_slots];
+    const __nv_bfloat16* embed_stage[k_max_draft_wave_slots];
     int64_t prefix_len[k_max_draft_wave_slots];
-    float temperature[k_max_draft_wave_slots];
     uint64_t seed[k_max_draft_wave_slots];
-    int num_slots;
+    int32_t anchor_token[k_max_draft_wave_slots];
+    float temperature[k_max_draft_wave_slots];
+    int32_t slot_cap[k_max_draft_wave_slots];
 };
 
-static_assert(std::is_trivially_copyable_v<BatchDraftSetupDesc>);
-static_assert(!std::is_polymorphic_v<BatchDraftSetupDesc>);
-
-struct BatchDraftPosDesc {
-    int64_t prefix_len[k_max_draft_wave_slots];
-};
-
-static_assert(std::is_trivially_copyable_v<BatchDraftPosDesc>);
-static_assert(!std::is_polymorphic_v<BatchDraftPosDesc>);
-
-struct BatchAttnDesc {
-    const __nv_bfloat16* k_ring[k_max_draft_wave_slots];
-    const __nv_bfloat16* v_ring[k_max_draft_wave_slots];
-    int64_t prefix_len[k_max_draft_wave_slots];
-};
-
-static_assert(std::is_trivially_copyable_v<BatchAttnDesc>);
-static_assert(!std::is_polymorphic_v<BatchAttnDesc>);
-
-struct BatchSelectorDesc {
-    DeviceParams* params[k_max_draft_wave_slots];
-};
-
-static_assert(std::is_trivially_copyable_v<BatchSelectorDesc>);
-static_assert(!std::is_polymorphic_v<BatchSelectorDesc>);
+static_assert(std::is_trivially_copyable_v<BatchDraftWaveDesc>);
+static_assert(!std::is_polymorphic_v<BatchDraftWaveDesc>);
+static_assert((sizeof(BatchDraftWaveDesc) % 64u) == 0u);
 
 void set_params(DeviceParams* params_dev, int32_t anchor_token, const int32_t* anchor_dev,
                 int32_t mask_token_id, int block_size, int64_t prefix_len, float temperature,
@@ -306,38 +280,47 @@ void selector_walk(const int32_t* cand_ids, const float* unary_logits, const __n
                    int32_t* draft_count_out, float* draft_confidences_out, float conf_threshold,
                    Stream stream);
 
-void pack_commit_taps_batched(const BatchTapPackDesc& desc, __nv_bfloat16* dst_taps,
-                              int total_rows, int tap_cols, Stream stream);
-
-void fused_kv_norm_rope_store_batched(const __nv_bfloat16* kv, const __nv_bfloat16* k_norm_w,
-                                      const BatchCommitDesc& desc, int total_rows, int kv_heads,
-                                      int head_dim, float rms_norm_eps, float rope_theta,
-                                      int ring_slots, Stream stream);
-
-void set_batch_draft_params(const BatchDraftSetupDesc& desc, int32_t mask_token_id, int block_size,
-                            int32_t* block_ids_out, Stream stream);
-
-void fused_qkv_norm_rope_batched(const __nv_bfloat16* qkv, const __nv_bfloat16* q_norm_w,
-                                 const __nv_bfloat16* k_norm_w, __nv_bfloat16* q, __nv_bfloat16* k,
-                                 __nv_bfloat16* v, int batch_size, int block_size, int q_heads,
-                                 int kv_heads, int head_dim, float rms_norm_eps, float rope_theta,
-                                 const BatchDraftPosDesc& pos_desc, Stream stream);
-
-void block_attention_batched(const __nv_bfloat16* q, const __nv_bfloat16* k_blk,
-                             const __nv_bfloat16* v_blk, const BatchAttnDesc& desc,
-                             __nv_bfloat16* out, int batch_size, int block_size, int q_heads,
-                             int kv_heads, int head_dim, int ring_slots, int sliding_window,
-                             bool is_causal, Stream stream);
-
 void gather_pred_hidden_batched(const __nv_bfloat16* h_in, __nv_bfloat16* pred_out, int batch_size,
                                 int block_size, int pred_offset, int num_pred, int hidden,
                                 Stream stream);
 
-void selector_walk_batched(const int32_t* cand_ids, const float* unary_logits,
-                           const __nv_bfloat16* h_sel, const weights::Dense& pred_codebook,
-                           const weights::Dense& succ_codebook, const BatchSelectorDesc& desc,
-                           int batch_size, int slots, int top_k, int rank, float post_softcap,
-                           bool write_confidences, float conf_threshold, Stream stream);
+void pack_commit_taps_batched_dev(const BatchCommitDevDesc* desc_dev, __nv_bfloat16* dst_taps,
+                                  int total_rows, int tap_cols, Stream stream);
+
+void fused_kv_norm_rope_store_batched_dev(const __nv_bfloat16* kv, const __nv_bfloat16* k_norm_w,
+                                          const BatchCommitDevDesc* desc_dev,
+                                          std::size_t layer_k_off_elems,
+                                          std::size_t layer_v_off_elems, int total_rows,
+                                          int kv_heads, int head_dim, float rms_norm_eps,
+                                          float rope_theta, int ring_slots, Stream stream);
+
+void set_batch_draft_params_dev(const BatchDraftWaveDesc* desc_dev, int batch_size,
+                                int32_t mask_token_id, int block_size, int pred_k,
+                                int32_t* block_ids_out, Stream stream);
+
+void gather_embed_stage_batched_dev(const BatchDraftWaveDesc* desc_dev, __nv_bfloat16* residual,
+                                    int batch_size, int block_size, int hidden, Stream stream);
+
+void fused_qkv_norm_rope_batched_dev(const __nv_bfloat16* qkv, const __nv_bfloat16* q_norm_w,
+                                     const __nv_bfloat16* k_norm_w, __nv_bfloat16* q,
+                                     __nv_bfloat16* k, __nv_bfloat16* v, int batch_size,
+                                     int block_size, int q_heads, int kv_heads, int head_dim,
+                                     float rms_norm_eps, float rope_theta,
+                                     const BatchDraftWaveDesc* desc_dev, Stream stream);
+
+void block_attention_batched_dev(const __nv_bfloat16* q, const __nv_bfloat16* k_blk,
+                                 const __nv_bfloat16* v_blk, const BatchDraftWaveDesc* desc_dev,
+                                 std::size_t layer_k_off_elems, std::size_t layer_v_off_elems,
+                                 __nv_bfloat16* out, int batch_size, int block_size, int q_heads,
+                                 int kv_heads, int head_dim, int ring_slots, int sliding_window,
+                                 bool is_causal, Stream stream);
+
+void selector_walk_batched_dev(const int32_t* cand_ids, const float* unary_logits,
+                               const __nv_bfloat16* h_sel, const weights::Dense& pred_codebook,
+                               const weights::Dense& succ_codebook,
+                               const BatchDraftWaveDesc* desc_dev, int batch_size, int slots,
+                               int top_k, int rank, float post_softcap, bool write_confidences,
+                               float conf_threshold, Stream stream);
 
 }
 
@@ -376,6 +359,7 @@ class DFlash2 final : public draft::Drafter {
 
         int length = 0;
         int checkpoint_length = 0;
+        int proposal_max_tokens = 0;
         bool has_checkpoint = false;
         std::vector<int32_t> ckpt_ctx_tokens;
 
@@ -475,25 +459,55 @@ class DFlash2 final : public draft::Drafter {
                                Stream stream);
     draft::Proposal override_proposal(std::span<const int32_t> tokens, Stream stream);
     draft::Proposal override_proposal_slot(int slot, std::span<const int32_t> tokens,
-                                           Stream stream);
+                                           Stream stream, int max_tokens_cap = 0);
 
   private:
+    struct BatchCommitKey {
+        int total_rows = 0;
+        Stream stream = nullptr;
+        bool operator==(const BatchCommitKey&) const noexcept = default;
+    };
+
+    struct BatchDraftKey {
+        int wave_n = 0;
+        int pred_k = 0;
+        Stream stream = nullptr;
+        bool operator==(const BatchDraftKey&) const noexcept = default;
+    };
+
+    struct BatchDraftPayload {
+        DraftIo io{};
+        bool uses_topk_fallback = false;
+        bool uses_dequant_fallback = false;
+    };
+
     void check_slot(int slot) const;
     draft::Proposal make_proposal(const SlotState& s) const noexcept;
     void update_fingerprint() noexcept;
+    void init_batch_desc_staging();
+    void drain_desc_rings() noexcept;
+    void stage_commit_desc(const kernels::BatchCommitDevDesc& desc, Stream stream);
+    void stage_wave_desc(const kernels::BatchDraftWaveDesc& desc, Stream stream);
     void allocate_slots(int slots, Stream stream);
     void run_draft_pass(int slot, nn::Ctx& c, bool skip_unembed = false,
-                        DraftIo* out_io = nullptr) const;
+                        DraftIo* out_io = nullptr, bool emit_notes = true) const;
     void run_draft_post(int slot, const DraftIo& io, Stream stream) const;
     void run_sharded_draft_tail(int slot, const DraftIo& io, Stream stream, bool use_graph) const;
     void run_commit_chunk(int slot, nn::Ctx& c, const __nv_bfloat16* taps_bf16_dev, int rows,
                           const int64_t* start_pos_dev, int64_t start_pos) const;
     void run_batched_commit(std::span<const draft::BatchAdvanceReq> reqs, int total_rows,
-                            Stream stream) const;
-    void run_batched_draft_wave(std::span<const int> wave_slots,
-                                const kernels::BatchDraftSetupDesc& setup_desc,
-                                const kernels::BatchDraftPosDesc& pos_desc,
-                                const kernels::BatchSelectorDesc& sel_desc, Stream stream) const;
+                            Stream stream);
+    void run_batched_draft_pass(int wave_n, int pred_k, bool skip_unembed, DraftIo* out_io,
+                                bool emit_notes, Stream stream) const;
+    void run_batched_draft_wave(int wave_n, int pred_k, const kernels::BatchDraftWaveDesc& desc,
+                                Stream stream);
+    void run_batched_draft_post(const DraftIo& io, int wave_n, int pred_k, Stream stream) const;
+    void run_sharded_batched_unembed(const DraftIo& io, int total_pred, Stream stream,
+                                     bool use_graph) const;
+    void run_sharded_batched_tail(const BatchDraftKey& key, const DraftIo& io, int wave_n,
+                                  int pred_k, Stream stream);
+    void dispatch_draft_wave(std::span<const draft::BatchAdvanceReq> reqs,
+                             std::span<const int> wave_indices, Stream stream);
     void launch_draft(int slot, int32_t anchor_token, const int32_t* anchor_dev, int token_pos,
                       float temperature, uint64_t seed, Stream stream);
     void ensure_graphs(Stream stream);
@@ -502,6 +516,8 @@ class DFlash2 final : public draft::Drafter {
     gpu::Facts facts_{};
     gpu::Paths paths_{};
     bool use_cuda_graphs_ = true;
+    bool draft_uses_topk_fallback_ = false;
+    bool draft_uses_dequant_fallback_ = false;
     weights::DenseFormat weight_format_ = weights::DenseFormat::bf16;
     float min_confidence_ = 0.0f;
     int max_ctx_tokens_ = 0;
@@ -534,6 +550,22 @@ class DFlash2 final : public draft::Drafter {
 
     cuda::DeviceBuffer slots_arena_;
     std::vector<SlotState> slots_;
+
+    cuda::DeviceBuffer batch_desc_dev_;
+    kernels::BatchCommitDevDesc* dev_commit_desc_ = nullptr;
+    kernels::BatchDraftWaveDesc* dev_wave_desc_ = nullptr;
+    cuda::PinnedHost batch_desc_host_;
+    kernels::BatchCommitDevDesc* host_commit_desc_ring_ = nullptr;
+    kernels::BatchDraftWaveDesc* host_wave_desc_ring_ = nullptr;
+    int commit_desc_ring_slot_ = 0;
+    int wave_desc_ring_slot_ = 0;
+    std::array<cuda::Event, k_batch_desc_ring> commit_desc_done_{};
+    std::array<bool, k_batch_desc_ring> commit_desc_in_flight_{};
+    std::array<cuda::Event, k_batch_desc_ring> wave_desc_done_{};
+    std::array<bool, k_batch_desc_ring> wave_desc_in_flight_{};
+    model::GraphCache<BatchCommitKey, std::monostate, k_max_batch_graphs> batch_commit_graphs_;
+    model::GraphCache<BatchDraftKey, BatchDraftPayload, k_max_batch_graphs> batch_draft_graphs_;
+    model::GraphCache<BatchDraftKey, std::monostate, k_max_batch_graphs> batch_draft_post_graphs_;
 };
 
 std::unique_ptr<draft::Drafter> make_dflash2(const draft::Settings& settings,

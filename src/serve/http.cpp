@@ -5,7 +5,7 @@
 
 #include <httplib.h>
 
-#if defined(__linux__)
+#if !defined(_WIN32)
 #include <netinet/tcp.h>
 #include <sys/socket.h>
 #endif
@@ -22,22 +22,31 @@
 namespace seppia::serve {
 namespace {
 
+#if defined(_WIN32)
+template <class T>
+void set_sockopt(socket_t sock, int level, int opt, const T& val) noexcept {
+    (void)::setsockopt(sock, level, opt, reinterpret_cast<const char*>(&val),
+                       static_cast<int>(sizeof(val)));
+}
+#else
+template <class T>
+void set_sockopt(socket_t sock, int level, int opt, const T& val) noexcept {
+    (void)::setsockopt(sock, level, opt, &val, static_cast<socklen_t>(sizeof(val)));
+}
+#endif
+
 #if defined(__linux__)
 constexpr int k_keepalive_idle_s = 10;
 constexpr int k_keepalive_interval_s = 3;
 constexpr int k_keepalive_probes = 3;
 constexpr unsigned int k_tcp_user_timeout_ms = 15000;
-
-template <class T>
-void set_sockopt(socket_t sock, int level, int opt, const T& val) noexcept {
-    (void)::setsockopt(sock, level, opt, &val, sizeof(val));
-}
 #endif
 
 void configure_socket(socket_t sock) noexcept {
     httplib::default_socket_options(sock);
-#if defined(__linux__)
     const int enabled = 1;
+    set_sockopt(sock, IPPROTO_TCP, TCP_NODELAY, enabled);
+#if defined(__linux__)
     set_sockopt(sock, SOL_SOCKET, SO_KEEPALIVE, enabled);
     set_sockopt(sock, IPPROTO_TCP, TCP_KEEPIDLE, k_keepalive_idle_s);
     set_sockopt(sock, IPPROTO_TCP, TCP_KEEPINTVL, k_keepalive_interval_s);

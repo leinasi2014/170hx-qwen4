@@ -1927,7 +1927,9 @@ void Qwen4Runtime::step_decode_batch(std::span<const int> active_slots,
     for (int b = 0; b < active_B; ++b) {
         if (!terminal_arr[static_cast<std::size_t>(b)]) ++next_active_B;
     }
-    const bool next_skip_draft = (batch_draft_cap(bucket_batch_size(next_active_B)) == 0);
+    const int next_b_bucket = bucket_batch_size(next_active_B);
+    const int next_draft_cap = batch_draft_cap(next_b_bucket);
+    const bool next_skip_draft = (next_draft_cap == 0);
 
     struct PendingDrafterCall {
         draft::Drafter* drafter = nullptr;
@@ -2048,6 +2050,7 @@ void Qwen4Runtime::step_decode_batch(std::span<const int> active_slots,
                     req.temperature = dec.samp.temperature;
                     req.seed = draft_seed;
                     req.skip_draft = next_skip_draft;
+                    req.max_draft_tokens = next_skip_draft ? 0 : next_draft_cap;
                     pending_calls[static_cast<std::size_t>(pending_count++)] =
                         PendingDrafterCall{dec.drafter, req, false};
                     dec.has_pending_proposal = !next_skip_draft;

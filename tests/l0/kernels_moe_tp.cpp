@@ -446,93 +446,78 @@ bool test_decode(const GpuContext& ctx, Rng& rng, const ShardSet& p, weights::Ga
                 const float* x_q8_ds = dx_ds.get();
                 const std::size_t out_n = static_cast<std::size_t>(m) * k_hidden;
 
-                if (m == 1) {
-                    std::vector<uint16_t> nan_f(pairs * k_inter_full, 0x7FC0u);
-                    std::vector<uint16_t> nan_s(pairs * static_cast<std::size_t>(inter_s), 0x7FC0u);
-                    DeviceArray<uint16_t> dnan_f(nan_f), dnan_s(nan_s);
-                    DeviceArray<uint16_t> du_f(pairs * k_inter_full),
-                        du_s0(pairs * static_cast<std::size_t>(inter_s));
-                    DeviceArray<float> df_fused(out_n), df_unfused(out_n), ds0_unfused(out_n);
+                std::vector<uint16_t> nan_f(pairs * k_inter_full, 0x7FC0u);
+                std::vector<uint16_t> nan_s(pairs * static_cast<std::size_t>(inter_s), 0x7FC0u);
+                DeviceArray<uint16_t> dnan_f(nan_f), dnan_s(nan_s);
+                DeviceArray<uint16_t> du_f(pairs * k_inter_full),
+                    du_s0(pairs * static_cast<std::size_t>(inter_s));
+                DeviceArray<float> df_fused(out_n), df_unfused(out_n), ds0_unfused(out_n);
 
-                    moe::up(dx.get(), m, didx.get(), full.desc, dnan_f.get(), ctx.facts, ctx.paths,
-                            ctx.stream.get(), k_shape_full, x_q8_qs, x_q8_ds, ws_f.scratch);
-                    moe::down(dnan_f.get(), m, didx.get(), dwts.get(), full.desc, nullptr, nullptr,
-                              df_fused.get(), nullptr, ws_f, ctx.facts, ctx.paths, ctx.stream.get(),
-                              k_shape_full, true);
+                moe::up(dx.get(), m, didx.get(), full.desc, dnan_f.get(), ctx.facts, ctx.paths,
+                        ctx.stream.get(), k_shape_full, x_q8_qs, x_q8_ds, ws_f.scratch);
+                moe::down(dnan_f.get(), m, didx.get(), dwts.get(), full.desc, nullptr, nullptr,
+                          df_fused.get(), nullptr, ws_f, ctx.facts, ctx.paths, ctx.stream.get(),
+                          k_shape_full, true);
 
-                    moe::up(dx.get(), m, didx.get(), full.desc, du_f.get(), ctx.facts, ctx.paths,
-                            ctx.stream.get(), k_shape_full, x_q8_qs, x_q8_ds, nullptr);
-                    moe::down(du_f.get(), m, didx.get(), dwts.get(), full.desc, nullptr, nullptr,
-                              df_unfused.get(), nullptr, ws_f, ctx.facts, ctx.paths,
-                              ctx.stream.get(), k_shape_full, false);
+                moe::up(dx.get(), m, didx.get(), full.desc, du_f.get(), ctx.facts, ctx.paths,
+                        ctx.stream.get(), k_shape_full, x_q8_qs, x_q8_ds, nullptr);
+                moe::down(du_f.get(), m, didx.get(), dwts.get(), full.desc, nullptr, nullptr,
+                          df_unfused.get(), nullptr, ws_f, ctx.facts, ctx.paths, ctx.stream.get(),
+                          k_shape_full, false);
 
-                    moe::up(dx.get(), m, didx.get(), shards[0].desc, du_s0.get(), ctx.facts,
-                            ctx.paths, ctx.stream.get(), shape_s, x_q8_qs, x_q8_ds, nullptr);
-                    moe::down(du_s0.get(), m, didx.get(), dwts.get(), shards[0].desc, nullptr,
-                              nullptr, ds0_unfused.get(), nullptr, ws_s, ctx.facts, ctx.paths,
-                              ctx.stream.get(), shape_s, false);
+                moe::up(dx.get(), m, didx.get(), shards[0].desc, du_s0.get(), ctx.facts, ctx.paths,
+                        ctx.stream.get(), shape_s, x_q8_qs, x_q8_ds, nullptr);
+                moe::down(du_s0.get(), m, didx.get(), dwts.get(), shards[0].desc, nullptr, nullptr,
+                          ds0_unfused.get(), nullptr, ws_s, ctx.facts, ctx.paths, ctx.stream.get(),
+                          shape_s, false);
 
-                    std::vector<DeviceArray<float>> ds_fused;
-                    ds_fused.reserve(static_cast<std::size_t>(tp));
-                    for (int s = 0; s < tp; ++s) {
-                        ds_fused.emplace_back(out_n);
-                        moe::up(dx.get(), m, didx.get(), shards[s].desc, dnan_s.get(), ctx.facts,
-                                ctx.paths, ctx.stream.get(), shape_s, x_q8_qs, x_q8_ds,
-                                ws_s.scratch);
-                        moe::down(dnan_s.get(), m, didx.get(), dwts.get(), shards[s].desc, nullptr,
-                                  nullptr, ds_fused[s].get(), nullptr, ws_s, ctx.facts, ctx.paths,
-                                  ctx.stream.get(), shape_s, true);
-                    }
-                    ctx.sync();
-
-                    const auto ff = df_fused.download();
-                    const auto fu = df_unfused.download();
-                    const auto s0u = ds0_unfused.download();
-                    std::vector<float> s0f;
-                    std::vector<float> fsum(ff.size(), 0.0f);
-                    for (int s = 0; s < tp; ++s) {
-                        const auto sf = ds_fused[s].download();
-                        if (s == 0) s0f = sf;
-                        for (std::size_t i = 0; i < fsum.size(); ++i) fsum[i] += sf[i];
-                    }
-                    const Bars fused_bars{1e-4, 5e-4};
-                    ok &= judge((tag + " fused Q8 i=512 vs unfused").c_str(), compare(ff, fu),
-                                fused_bars);
-                    ok &= judge((tag + " fused Q8 " + inter_tag + " vs unfused").c_str(),
-                                compare(s0f, s0u), fused_bars);
-                    ok &= judge((tag + " fused Q8 sum(shards) vs i=512").c_str(),
-                                compare(fsum, ff), decode_bars);
-                } else {
-                    DeviceArray<uint16_t> du_f(pairs * k_inter_full),
-                        du_s(pairs * static_cast<std::size_t>(inter_s));
-                    DeviceArray<float> df_preq(out_n);
-                    moe::up(dx.get(), m, didx.get(), full.desc, du_f.get(), ctx.facts, ctx.paths,
-                            ctx.stream.get(), k_shape_full, x_q8_qs, x_q8_ds, nullptr);
-                    moe::down(du_f.get(), m, didx.get(), dwts.get(), full.desc, nullptr, nullptr,
-                              df_preq.get(), nullptr, ws_f, ctx.facts, ctx.paths, ctx.stream.get(),
-                              k_shape_full, false);
-
-                    std::vector<DeviceArray<float>> ds_preq;
-                    ds_preq.reserve(static_cast<std::size_t>(tp));
-                    for (int s = 0; s < tp; ++s) {
-                        ds_preq.emplace_back(out_n);
-                        moe::up(dx.get(), m, didx.get(), shards[s].desc, du_s.get(), ctx.facts,
-                                ctx.paths, ctx.stream.get(), shape_s, x_q8_qs, x_q8_ds, nullptr);
-                        moe::down(du_s.get(), m, didx.get(), dwts.get(), shards[s].desc, nullptr,
-                                  nullptr, ds_preq[s].get(), nullptr, ws_s, ctx.facts, ctx.paths,
-                                  ctx.stream.get(), shape_s, false);
-                    }
-                    ctx.sync();
-
-                    const auto fp = df_preq.download();
-                    std::vector<float> psum(fp.size(), 0.0f);
-                    for (int s = 0; s < tp; ++s) {
-                        const auto sp = ds_preq[s].download();
-                        for (std::size_t i = 0; i < psum.size(); ++i) psum[i] += sp[i];
-                    }
-                    ok &= judge((tag + " preq Q8 sum(shards) vs i=512").c_str(), compare(psum, fp),
-                                decode_bars);
+                std::vector<DeviceArray<float>> ds_fused;
+                ds_fused.reserve(static_cast<std::size_t>(tp));
+                for (int s = 0; s < tp; ++s) {
+                    ds_fused.emplace_back(out_n);
+                    moe::up(dx.get(), m, didx.get(), shards[s].desc, dnan_s.get(), ctx.facts,
+                            ctx.paths, ctx.stream.get(), shape_s, x_q8_qs, x_q8_ds, ws_s.scratch);
+                    moe::down(dnan_s.get(), m, didx.get(), dwts.get(), shards[s].desc, nullptr,
+                              nullptr, ds_fused[s].get(), nullptr, ws_s, ctx.facts, ctx.paths,
+                              ctx.stream.get(), shape_s, true);
                 }
+                ctx.sync();
+
+                const auto ff = df_fused.download();
+                const auto fu = df_unfused.download();
+                const auto s0u = ds0_unfused.download();
+                const auto got_nan_f = dnan_f.download();
+                const auto got_nan_s = dnan_s.download();
+                const bool skipped_bf16 = (got_nan_f == nan_f) && (got_nan_s == nan_s);
+                std::printf("%s %-58s out_bf16 untouched=%d\n", skipped_bf16 ? "PASS" : "FAIL",
+                            (tag + " fused Q8 skip out_bf16").c_str(), skipped_bf16 ? 1 : 0);
+                ok &= skipped_bf16;
+
+                std::vector<float> s0f;
+                std::vector<float> fsum(ff.size(), 0.0f);
+                for (int s = 0; s < tp; ++s) {
+                    const auto sf = ds_fused[s].download();
+                    if (s == 0) s0f = sf;
+                    for (std::size_t i = 0; i < fsum.size(); ++i) fsum[i] += sf[i];
+                }
+                const Bars fused_bars = (m == 1) ? Bars{1e-4, 5e-4} : Bars{1e-6, 1e-6};
+                ok &= judge((tag + " fused Q8 i=512 vs unfused").c_str(), compare(ff, fu),
+                            fused_bars);
+                ok &= judge((tag + " fused Q8 " + inter_tag + " vs unfused").c_str(),
+                            compare(s0f, s0u), fused_bars);
+                if (m >= 2) {
+                    const bool bit_exact_f =
+                        std::memcmp(ff.data(), fu.data(), ff.size() * sizeof(float)) == 0;
+                    const bool bit_exact_s =
+                        std::memcmp(s0f.data(), s0u.data(), s0f.size() * sizeof(float)) == 0;
+                    std::printf("%s %-58s bit_exact full=%d shard=%d\n",
+                                (bit_exact_f && bit_exact_s) ? "PASS" : "FAIL",
+                                (tag + " fused Q8 bit-exact").c_str(), bit_exact_f ? 1 : 0,
+                                bit_exact_s ? 1 : 0);
+                    ok &= bit_exact_f && bit_exact_s;
+                }
+                ok &= judge((tag + " fused Q8 sum(shards) vs i=512").c_str(), compare(fsum, ff),
+                            decode_bars);
             }
         }
     }
