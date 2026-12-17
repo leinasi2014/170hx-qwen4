@@ -1,5 +1,6 @@
 #include "models/qwen4/qwen4_kernels.h"
 
+#include "core/cuda/allreduce_device.cuh"
 #include "core/cuda/check.h"
 #include "core/host/check.h"
 #include "core/host/math.h"
@@ -534,67 +535,24 @@ hc_post_combine_vec8_kernel(Bf16x8* __restrict__ hc_state, const float4* __restr
     }
 }
 
-template <bool HasShared, bool BlockIsF32, bool WithNorm, seppia::kernels::l2::Evict Evict>
-__global__ void __launch_bounds__(k_threads)
-hc_post_combine_hc4_vec8_kernel(Bf16x8* __restrict__ hc_state, const float4* __restrict__ block_f32,
-                                const Bf16x8* __restrict__ block_bf16,
-                                const Bf16x8* __restrict__ shared_out,
-                                const __nv_bfloat16* __restrict__ shared_gate_logit,
-                                const float* __restrict__ inject_w,
-                                const float4* __restrict__ next_norm_w,
-                                Bf16x8* __restrict__ hc_norm_out, int hidden, float eps,
-                                int32_t* __restrict__ q8_qs, float2* __restrict__ q8_ds) {
-    static_assert(HasShared || !BlockIsF32);
-    static_assert(k_threads == 256);
+__device__ __forceinline__ uint4 bf16x8_to_u4(Bf16x8 v) {
+    uint4 out;
+    memcpy(&out, &v, sizeof(out));
+    return out;
+}
 
-    const int t = static_cast<int>(blockIdx.x);
-    const int tid = static_cast<int>(threadIdx.x);
-    const int n_vec = hidden >> 3;
-    const std::size_t blk_vec_off = static_cast<std::size_t>(t) * n_vec + tid;
-    const uint64_t pol = seppia::kernels::l2::policy<Evict>();
+__device__ __forceinline__ Bf16x8 u4_to_bf16x8(uint4 v) {
+    Bf16x8 out;
+    memcpy(&out, &v, sizeof(out));
+    return out;
+}
 
-    Bf16x8 blk{};
-    if (tid < n_vec) {
-        if constexpr (HasShared) {
-            const float sh_g = sigmoid_f32(__bfloat162float(__ldg(shared_gate_logit + t)));
-            const Bf16x8 s_val = shared_out[blk_vec_off];
-            if constexpr (BlockIsF32) {
-                (void)block_bf16;
-                const std::size_t f4_off = blk_vec_off * 2;
-                const float4 b0 = block_f32[f4_off];
-                const float4 b1 = block_f32[f4_off + 1];
-                blk.p0 = __floats2bfloat162_rn(fmaf(sh_g, __low2float(s_val.p0), b0.x),
-                                               fmaf(sh_g, __high2float(s_val.p0), b0.y));
-                blk.p1 = __floats2bfloat162_rn(fmaf(sh_g, __low2float(s_val.p1), b0.z),
-                                               fmaf(sh_g, __high2float(s_val.p1), b0.w));
-                blk.p2 = __floats2bfloat162_rn(fmaf(sh_g, __low2float(s_val.p2), b1.x),
-                                               fmaf(sh_g, __high2float(s_val.p2), b1.y));
-                blk.p3 = __floats2bfloat162_rn(fmaf(sh_g, __low2float(s_val.p3), b1.z),
-                                               fmaf(sh_g, __high2float(s_val.p3), b1.w));
-            } else {
-                (void)block_f32;
-                const Bf16x8 b = block_bf16[blk_vec_off];
-                blk.p0 =
-                    __floats2bfloat162_rn(fmaf(sh_g, __low2float(s_val.p0), __low2float(b.p0)),
-                                          fmaf(sh_g, __high2float(s_val.p0), __high2float(b.p0)));
-                blk.p1 =
-                    __floats2bfloat162_rn(fmaf(sh_g, __low2float(s_val.p1), __low2float(b.p1)),
-                                          fmaf(sh_g, __high2float(s_val.p1), __high2float(b.p1)));
-                blk.p2 =
-                    __floats2bfloat162_rn(fmaf(sh_g, __low2float(s_val.p2), __low2float(b.p2)),
-                                          fmaf(sh_g, __high2float(s_val.p2), __high2float(b.p2)));
-                blk.p3 =
-                    __floats2bfloat162_rn(fmaf(sh_g, __low2float(s_val.p3), __low2float(b.p3)),
-                                          fmaf(sh_g, __high2float(s_val.p3), __high2float(b.p3)));
-            }
-        } else {
-            (void)block_f32;
-            (void)shared_out;
-            (void)shared_gate_logit;
-            blk = block_bf16[blk_vec_off];
-        }
-    }
-
+template <bool WithNorm, seppia::kernels::l2::Evict Evict>
+__device__ __forceinline__ void hc_post_combine_hc4_vec8_finish(
+    Bf16x8* __restrict__ hc_state, Bf16x8 blk, const float* __restrict__ inject_w,
+    const float4* __restrict__ next_norm_w, Bf16x8* __restrict__ hc_norm_out, int t, int tid,
+    int n_vec, int hidden, float eps, int32_t* __restrict__ q8_qs, float2* __restrict__ q8_ds,
+    uint64_t pol) {
     const float a0 = __low2float(blk.p0);
     const float a1 = __high2float(blk.p0);
     const float a2 = __low2float(blk.p1);
@@ -675,6 +633,141 @@ hc_post_combine_hc4_vec8_kernel(Bf16x8* __restrict__ hc_state, const float4* __r
         (void)q8_qs;
         (void)q8_ds;
     }
+}
+
+template <bool HasShared, bool BlockIsF32, bool WithNorm, seppia::kernels::l2::Evict Evict>
+__global__ void __launch_bounds__(k_threads)
+hc_post_combine_hc4_vec8_kernel(Bf16x8* __restrict__ hc_state, const float4* __restrict__ block_f32,
+                                const Bf16x8* __restrict__ block_bf16,
+                                const Bf16x8* __restrict__ shared_out,
+                                const __nv_bfloat16* __restrict__ shared_gate_logit,
+                                const float* __restrict__ inject_w,
+                                const float4* __restrict__ next_norm_w,
+                                Bf16x8* __restrict__ hc_norm_out, int hidden, float eps,
+                                int32_t* __restrict__ q8_qs, float2* __restrict__ q8_ds) {
+    static_assert(HasShared || !BlockIsF32);
+    static_assert(k_threads == 256);
+
+    const int t = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int n_vec = hidden >> 3;
+    const std::size_t blk_vec_off = static_cast<std::size_t>(t) * n_vec + tid;
+    const uint64_t pol = seppia::kernels::l2::policy<Evict>();
+
+    Bf16x8 blk{};
+    if (tid < n_vec) {
+        if constexpr (HasShared) {
+            const float sh_g = sigmoid_f32(__bfloat162float(__ldg(shared_gate_logit + t)));
+            const Bf16x8 s_val = shared_out[blk_vec_off];
+            if constexpr (BlockIsF32) {
+                (void)block_bf16;
+                const std::size_t f4_off = blk_vec_off * 2;
+                const float4 b0 = block_f32[f4_off];
+                const float4 b1 = block_f32[f4_off + 1];
+                blk.p0 = __floats2bfloat162_rn(fmaf(sh_g, __low2float(s_val.p0), b0.x),
+                                               fmaf(sh_g, __high2float(s_val.p0), b0.y));
+                blk.p1 = __floats2bfloat162_rn(fmaf(sh_g, __low2float(s_val.p1), b0.z),
+                                               fmaf(sh_g, __high2float(s_val.p1), b0.w));
+                blk.p2 = __floats2bfloat162_rn(fmaf(sh_g, __low2float(s_val.p2), b1.x),
+                                               fmaf(sh_g, __high2float(s_val.p2), b1.y));
+                blk.p3 = __floats2bfloat162_rn(fmaf(sh_g, __low2float(s_val.p3), b1.z),
+                                               fmaf(sh_g, __high2float(s_val.p3), b1.w));
+            } else {
+                (void)block_f32;
+                const Bf16x8 b = block_bf16[blk_vec_off];
+                blk.p0 =
+                    __floats2bfloat162_rn(fmaf(sh_g, __low2float(s_val.p0), __low2float(b.p0)),
+                                          fmaf(sh_g, __high2float(s_val.p0), __high2float(b.p0)));
+                blk.p1 =
+                    __floats2bfloat162_rn(fmaf(sh_g, __low2float(s_val.p1), __low2float(b.p1)),
+                                          fmaf(sh_g, __high2float(s_val.p1), __high2float(b.p1)));
+                blk.p2 =
+                    __floats2bfloat162_rn(fmaf(sh_g, __low2float(s_val.p2), __low2float(b.p2)),
+                                          fmaf(sh_g, __high2float(s_val.p2), __high2float(b.p2)));
+                blk.p3 =
+                    __floats2bfloat162_rn(fmaf(sh_g, __low2float(s_val.p3), __low2float(b.p3)),
+                                          fmaf(sh_g, __high2float(s_val.p3), __high2float(b.p3)));
+            }
+        } else {
+            (void)block_f32;
+            (void)shared_out;
+            (void)shared_gate_logit;
+            blk = block_bf16[blk_vec_off];
+        }
+    }
+
+    hc_post_combine_hc4_vec8_finish<WithNorm, Evict>(
+        hc_state, blk, inject_w, next_norm_w, hc_norm_out, t, tid, n_vec, hidden, eps, q8_qs, q8_ds,
+        pol);
+}
+
+template <bool WithGatedShared, bool WithNorm>
+__global__ void __launch_bounds__(k_threads)
+allreduce2_hc_post_combine_hc4_vec8_kernel(const cuda::AllReduce2RankView ar_view,
+                                           Bf16x8* __restrict__ hc_state,
+                                           const float4* __restrict__ block_f32,
+                                           const Bf16x8* __restrict__ block_bf16,
+                                           const Bf16x8* __restrict__ shared_out,
+                                           const __nv_bfloat16* __restrict__ shared_gate_logit,
+                                           const float* __restrict__ inject_w,
+                                           const float4* __restrict__ next_norm_w,
+                                           Bf16x8* __restrict__ hc_norm_out, uint32_t rows,
+                                           int hidden, float eps, int32_t* __restrict__ q8_qs,
+                                           float2* __restrict__ q8_ds) {
+    static_assert(k_threads == cuda::k_allreduce_threads);
+    __shared__ uint32_t s_code;
+
+    const uint32_t block = blockIdx.x;
+    const int t = static_cast<int>(block);
+    const int tid = static_cast<int>(threadIdx.x);
+    auto* local = cuda::allreduce2_local(ar_view);
+    if (tid == 0) s_code = cuda::ar_ld_volatile_u32(&local->status);
+    __syncthreads();
+    if (s_code != 0u) return;
+
+    const uint32_t seq = local->ctr[block][0] + 1u;
+    const uint32_t slot = seq & 1u;
+    const int n_vec = hidden >> 3;
+    const std::size_t idx = static_cast<std::size_t>(block) * static_cast<std::size_t>(n_vec) +
+                            static_cast<std::size_t>(tid);
+
+    Bf16x8 me_bf16{};
+    if constexpr (WithGatedShared) {
+        (void)block_bf16;
+        const float sh_g = sigmoid_f32(__bfloat162float(__ldg(shared_gate_logit + t)));
+        const Bf16x8 s_val = shared_out[idx];
+        const std::size_t f4_off = idx * 2;
+        const float4 b0 = block_f32[f4_off];
+        const float4 b1 = block_f32[f4_off + 1];
+        me_bf16.p0 = __floats2bfloat162_rn(fmaf(sh_g, __low2float(s_val.p0), b0.x),
+                                           fmaf(sh_g, __high2float(s_val.p0), b0.y));
+        me_bf16.p1 = __floats2bfloat162_rn(fmaf(sh_g, __low2float(s_val.p1), b0.z),
+                                           fmaf(sh_g, __high2float(s_val.p1), b0.w));
+        me_bf16.p2 = __floats2bfloat162_rn(fmaf(sh_g, __low2float(s_val.p2), b1.x),
+                                           fmaf(sh_g, __high2float(s_val.p2), b1.y));
+        me_bf16.p3 = __floats2bfloat162_rn(fmaf(sh_g, __low2float(s_val.p3), b1.z),
+                                           fmaf(sh_g, __high2float(s_val.p3), b1.w));
+    } else {
+        (void)block_f32;
+        (void)shared_out;
+        (void)shared_gate_logit;
+        me_bf16 = block_bf16[idx];
+    }
+
+    const uint4 me = bf16x8_to_u4(me_bf16);
+    cuda::allreduce2_push_u4(ar_view, slot, idx, me);
+    __syncthreads();
+    if (tid == 0) s_code = cuda::allreduce2_signal_and_wait(ar_view, block, slot, seq, rows);
+    __syncthreads();
+    if (s_code != 0u) return;
+
+    const uint4 peer = cuda::allreduce2_pull_u4<false>(ar_view, slot, idx);
+    if (tid == 0) local->ctr[block][0] = seq;
+    const Bf16x8 blk = u4_to_bf16x8(cuda::ar_add_bf16x8(me, peer));
+
+    hc_post_combine_hc4_vec8_finish<WithNorm, seppia::kernels::l2::Evict::none>(
+        hc_state, blk, inject_w, next_norm_w, hc_norm_out, t, tid, n_vec, hidden, eps, q8_qs, q8_ds,
+        0ull);
 }
 
 template <bool HasShared, bool BlockIsF32, bool WithNorm>
@@ -3018,6 +3111,75 @@ bool hc_post_combine(__nv_bfloat16* hc_state, const float* block_f32,
     return launch_hc_post_combine<false, false, false>(
         hc_state, block_f32, block_bf16, shared_out, shared_gate_logit, inject_w,
         next_norm_w, hc_norm_out, tokens, hidden, hc_count, eps, stream, q8_qs, q8_ds);
+}
+
+bool allreduce2_hc_post_combine(const cuda::AllReduce2RankView& ar_view, __nv_bfloat16* hc_state,
+                                const float* block_f32, const __nv_bfloat16* block_bf16,
+                                const __nv_bfloat16* shared_out,
+                                const __nv_bfloat16* shared_gate_logit, const float* inject_w,
+                                const float* next_norm_w, __nv_bfloat16* hc_norm_out, int tokens,
+                                int hidden, int hc_count, float eps, cudaStream_t stream,
+                                int32_t* q8_qs, float* q8_ds) {
+    if (tokens <= 0) return false;
+    const bool has_shared = (shared_out != nullptr);
+    const bool block_is_f32 = (block_f32 != nullptr);
+    const bool with_norm = (next_norm_w != nullptr && hc_norm_out != nullptr);
+    SEPPIA_CHECK(ar_view.data_me != nullptr && ar_view.data_peer != nullptr &&
+                     ar_view.local != nullptr,
+                 "qwen4::allreduce2_hc_post_combine: invalid AllReduce2RankView");
+    SEPPIA_CHECK(tokens <= 8 && tokens <= cuda::k_allreduce_max_blocks,
+                 "qwen4::allreduce2_hc_post_combine: tokens out of range");
+    SEPPIA_CHECK(hidden == 8 * k_threads && hc_count == 4,
+                 "qwen4::allreduce2_hc_post_combine: requires hidden=2048 hc_count=4");
+    SEPPIA_CHECK(static_cast<std::size_t>(tokens) * static_cast<std::size_t>(k_threads) <=
+                     ar_view.slot_u4,
+                 "qwen4::allreduce2_hc_post_combine: tokens exceed allreduce slot capacity");
+    SEPPIA_CHECK(has_shared ? (block_is_f32 && shared_gate_logit != nullptr)
+                            : (!block_is_f32 && block_bf16 != nullptr),
+                 "qwen4::allreduce2_hc_post_combine: invalid block/shared inputs");
+    SEPPIA_CHECK(is_aligned_16(hc_state) &&
+                     (has_shared ? (is_aligned_16(block_f32) && is_aligned_16(shared_out))
+                                 : is_aligned_16(block_bf16)) &&
+                     (!with_norm || (is_aligned_16(next_norm_w) && is_aligned_16(hc_norm_out))),
+                 "qwen4::allreduce2_hc_post_combine: unaligned pointer");
+
+    const bool emit_q8 = with_norm && (q8_qs != nullptr) && (q8_ds != nullptr);
+    auto* hc_v = reinterpret_cast<Bf16x8*>(hc_state);
+    auto* bf32_v = reinterpret_cast<const float4*>(block_f32);
+    auto* b16_v = reinterpret_cast<const Bf16x8*>(block_bf16);
+    auto* sh_v = reinterpret_cast<const Bf16x8*>(shared_out);
+    auto* nw_v = reinterpret_cast<const float4*>(next_norm_w);
+    auto* hn_v = reinterpret_cast<Bf16x8*>(hc_norm_out);
+    int32_t* qs_p = emit_q8 ? q8_qs : nullptr;
+    auto* ds_p = emit_q8 ? reinterpret_cast<float2*>(q8_ds) : nullptr;
+    const unsigned grid = static_cast<unsigned>(tokens);
+    const uint32_t rows_u32 = static_cast<uint32_t>(tokens);
+
+    if (has_shared) {
+        if (with_norm) {
+            allreduce2_hc_post_combine_hc4_vec8_kernel<true, true>
+                <<<grid, k_threads, 0, stream>>>(ar_view, hc_v, bf32_v, b16_v, sh_v,
+                                                 shared_gate_logit, inject_w, nw_v, hn_v, rows_u32,
+                                                 hidden, eps, qs_p, ds_p);
+        } else {
+            allreduce2_hc_post_combine_hc4_vec8_kernel<true, false>
+                <<<grid, k_threads, 0, stream>>>(ar_view, hc_v, bf32_v, b16_v, sh_v,
+                                                 shared_gate_logit, inject_w, nw_v, hn_v, rows_u32,
+                                                 hidden, eps, qs_p, ds_p);
+        }
+    } else if (with_norm) {
+        allreduce2_hc_post_combine_hc4_vec8_kernel<false, true>
+            <<<grid, k_threads, 0, stream>>>(ar_view, hc_v, bf32_v, b16_v, sh_v,
+                                             shared_gate_logit, inject_w, nw_v, hn_v, rows_u32,
+                                             hidden, eps, qs_p, ds_p);
+    } else {
+        allreduce2_hc_post_combine_hc4_vec8_kernel<false, false>
+            <<<grid, k_threads, 0, stream>>>(ar_view, hc_v, bf32_v, b16_v, sh_v,
+                                             shared_gate_logit, inject_w, nw_v, hn_v, rows_u32,
+                                             hidden, eps, qs_p, ds_p);
+    }
+    CUDA_CHECK(cudaGetLastError());
+    return emit_q8;
 }
 
 void add_gated_shared_bf16(const float* moe_f32, const __nv_bfloat16* moe_bf16,

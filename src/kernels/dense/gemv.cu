@@ -2033,18 +2033,190 @@ union SwigluQ8TileSmem {
     float red2[2][4][M][17];
 };
 
-template <int M>
-union MmaQ8K512InlineSmem {
+template <int KCols>
+struct alignas(16) MmaQ8SmallKStage {
+    static_assert(KCols == 128 || KCols == 256 || KCols == 512);
+    static constexpr int k_nblocks = KCols / 32;
+    static constexpr int k_w_stride = k_nblocks * 8 + 4;
+    static constexpr int k_d_stride = 24;
+    uint32_t w[16][k_w_stride];
+    uint16_t d[16][k_d_stride];
+};
+
+static_assert((offsetof(MmaQ8SmallKStage<128>, d) & 15u) == 0u);
+static_assert((offsetof(MmaQ8SmallKStage<256>, d) & 15u) == 0u);
+static_assert((offsetof(MmaQ8SmallKStage<512>, d) & 15u) == 0u);
+
+template <int KCols, int M>
+union MmaQ8SmallKInlineSmem {
     struct {
-        MmaQ8TileStage q;
-        // Stride 132 (4 mod 32, 16B aligned) avoids 8-way SMEM bank conflicts across rg=0..M-1.
-        alignas(16) int32_t x_qs[M][132];
-        float x_d[M][17];
+        MmaQ8SmallKStage<KCols> q;
+        // Stride (k_nblocks*8 + 4) is 4 mod 32 and 16B aligned, avoiding 8-way SMEM bank conflicts across rg=0..M-1.
+        alignas(16) int32_t x_qs[M][MmaQ8SmallKStage<KCols>::k_w_stride];
+        float x_d[M][MmaQ8SmallKStage<KCols>::k_nblocks + 1];
     } s;
     float red[4][M][17];
 };
 
-static_assert(sizeof(MmaQ8K512InlineSmem<8>) == 13984);
+static_assert(sizeof(MmaQ8SmallKInlineSmem<512, 8>) == 13984);
+
+template <int KCols, l2::Evict Evict>
+__device__ __forceinline__ void mma_q8_cp_small_k(MmaQ8SmallKStage<KCols>& st, const weights::Dense& w,
+                                                  int r0, int warp, int lane, uint64_t wpol) {
+    const auto* qs_u4 = reinterpret_cast<const uint4*>(w.data);
+    if constexpr (KCols == 512) {
+        const auto* ds_u4 = reinterpret_cast<const uint4*>(w.scales);
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const int r_local = warp * 4 + k;
+            const int row = r0 + r_local;
+            const std::size_t pr = static_cast<std::size_t>((row < w.rows) ? row : 0);
+            l2::cp_async16<Evict>(st.w[r_local] + lane * 4,
+                                  qs_u4 + pr * 32u + static_cast<std::size_t>(lane), wpol);
+            if (lane < 2) {
+                l2::cp_async16<Evict>(&st.d[r_local][lane * 8],
+                                      ds_u4 + pr * 2u + static_cast<std::size_t>(lane), wpol);
+            }
+        }
+    } else if constexpr (KCols == 256) {
+        const auto* ds_u4 = reinterpret_cast<const uint4*>(w.scales);
+        const int half = lane >> 4;
+        const int rl = lane & 15;
+#pragma unroll
+        for (int k = 0; k < 2; ++k) {
+            const int r_local = warp * 4 + k * 2 + half;
+            const int row = r0 + r_local;
+            const std::size_t pr = static_cast<std::size_t>((row < w.rows) ? row : 0);
+            l2::cp_async16<Evict>(st.w[r_local] + rl * 4,
+                                  qs_u4 + pr * 16u + static_cast<std::size_t>(rl), wpol);
+        }
+        if (lane < 4) {
+            const int r_local = warp * 4 + lane;
+            const int row = r0 + r_local;
+            const std::size_t pr = static_cast<std::size_t>((row < w.rows) ? row : 0);
+            l2::cp_async16<Evict>(&st.d[r_local][0], ds_u4 + pr, wpol);
+        }
+    } else {
+        const int qrow = lane >> 3;
+        const int rl = lane & 7;
+        const int r_local = warp * 4 + qrow;
+        const int row = r0 + r_local;
+        const std::size_t pr = static_cast<std::size_t>((row < w.rows) ? row : 0);
+        l2::cp_async16<Evict>(st.w[r_local] + rl * 4,
+                              qs_u4 + pr * 8u + static_cast<std::size_t>(rl), wpol);
+        if (lane < 4) {
+            const int rd = warp * 4 + lane;
+            const int row_d = r0 + rd;
+            const std::size_t pr_d = static_cast<std::size_t>((row_d < w.rows) ? row_d : 0);
+            const auto* ds_u2 = reinterpret_cast<const uint2*>(w.scales);
+            *reinterpret_cast<uint2*>(&st.d[rd][0]) = __ldg(ds_u2 + pr_d);
+        }
+    }
+}
+
+__device__ __forceinline__ void quantize_bf16x8_lane4(uint4 xv, int32_t* dst_qs, float* dst_d,
+                                                      int q_lane, bool write) {
+    float xf[8];
+    unpack_bf16x8(xv, xf);
+    float amax = fmaxf(fmaxf(fabsf(xf[0]), fabsf(xf[1])), fmaxf(fabsf(xf[2]), fabsf(xf[3])));
+    amax = fmaxf(amax, fmaxf(fmaxf(fabsf(xf[4]), fabsf(xf[5])), fmaxf(fabsf(xf[6]), fabsf(xf[7]))));
+    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
+    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
+    const float d = amax * (1.0f / 127.0f);
+    const float inv_d = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    uint32_t w0 = 0u;
+    uint32_t w1 = 0u;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int32_t q0 = max(-127, min(127, __float2int_rn(xf[j] * inv_d)));
+        const int32_t q1 = max(-127, min(127, __float2int_rn(xf[j + 4] * inv_d)));
+        w0 |= (static_cast<uint32_t>(q0) & 0xFFu) << (8 * j);
+        w1 |= (static_cast<uint32_t>(q1) & 0xFFu) << (8 * j);
+    }
+    if (write) {
+        *reinterpret_cast<int2*>(dst_qs + q_lane * 2) =
+            make_int2(static_cast<int32_t>(w0), static_cast<int32_t>(w1));
+        if (q_lane == 0) *dst_d = d;
+    }
+}
+
+template <int KCols, int MStride>
+__device__ __forceinline__ void quantize_x_small_k_smem(
+    const __nv_bfloat16* __restrict__ x_base, int tm,
+    int32_t (&sx_qs)[MStride][MmaQ8SmallKStage<KCols>::k_w_stride],
+    float (&sx_d)[MStride][MmaQ8SmallKStage<KCols>::k_nblocks + 1], int warp, int lane) {
+    if constexpr (KCols == 512) {
+        const int q_id = lane >> 2;
+        const int q_lane = lane & 3;
+        // Unroll 1 keeps xf[8] scoped to a single half-row iteration so peak regs stay under 64.
+#pragma unroll 1
+        for (int wb = warp; wb < tm * 2; wb += 4) {
+            const int m = wb >> 1;
+            const int half = wb & 1;
+            const int b = (half << 3) + q_id;
+            const uint4 xv = load_x_u4(x_base + static_cast<std::size_t>(m) * 512u +
+                                       static_cast<std::size_t>(half) * 256u +
+                                       static_cast<std::size_t>(lane) * 8u);
+            quantize_bf16x8_lane4(xv, sx_qs[m] + b * 8, &sx_d[m][b], q_lane, true);
+        }
+    } else if constexpr (KCols == 256) {
+        const int q_id = lane >> 2;
+        const int q_lane = lane & 3;
+#pragma unroll 1
+        for (int m = warp; m < tm; m += 4) {
+            const uint4 xv = load_x_u4(x_base + static_cast<std::size_t>(m) * 256u +
+                                       static_cast<std::size_t>(lane) * 8u);
+            quantize_bf16x8_lane4(xv, sx_qs[m] + q_id * 8, &sx_d[m][q_id], q_lane, true);
+        }
+    } else {
+        const int q_tok = lane >> 4;
+        const int q_id = (lane >> 2) & 3;
+        const int q_lane = lane & 3;
+        const int lane16 = lane & 15;
+#pragma unroll 1
+        for (int m_pair = warp * 2; m_pair < tm; m_pair += 8) {
+            const int m = m_pair + q_tok;
+            const bool active = m < tm;
+            const uint4 xv = active ? load_x_u4(x_base + static_cast<std::size_t>(m) * 128u +
+                                                static_cast<std::size_t>(lane16) * 8u)
+                                    : make_uint4(0u, 0u, 0u, 0u);
+            const int m_safe = active ? m : 0;
+            quantize_bf16x8_lane4(xv, sx_qs[m_safe] + q_id * 8, &sx_d[m_safe][q_id], q_lane,
+                                  active);
+        }
+    }
+}
+
+template <int KCols, int MStride>
+__device__ __forceinline__ void mma_q8_accum_stage_small_k(
+    const MmaQ8SmallKStage<KCols>& st, int tm,
+    const int32_t (&sx_qs)[MStride][MmaQ8SmallKStage<KCols>::k_w_stride],
+    const float (&sx_d)[MStride][MmaQ8SmallKStage<KCols>::k_nblocks + 1], int warp, int rg, int t,
+    float (&acc)[4]) {
+    constexpr int k_ws = MmaQ8SmallKStage<KCols>::k_nblocks / 4;
+#pragma unroll
+    for (int ws = 0; ws < k_ws; ++ws) {
+        const int sb = warp * k_ws + ws;
+        const uint32_t a_op[4] = {st.w[rg][sb * 8 + t], st.w[rg + 8][sb * 8 + t],
+                                  st.w[rg][sb * 8 + 4 + t], st.w[rg + 8][sb * 8 + 4 + t]};
+        uint32_t b0 = 0u;
+        uint32_t b1 = 0u;
+        if (rg < tm) {
+            b0 = static_cast<uint32_t>(sx_qs[rg][sb * 8 + t]);
+            b1 = static_cast<uint32_t>(sx_qs[rg][sb * 8 + 4 + t]);
+        }
+        const float xd0 = (2 * t < tm) ? sx_d[2 * t][sb] : 0.0f;
+        const float xd1 = (2 * t + 1 < tm) ? sx_d[2 * t + 1][sb] : 0.0f;
+        int32_t d_int[4] = {0, 0, 0, 0};
+        mma_m16n8k32_s8(d_int, a_op, b0, b1);
+        const float d_a = quant_f16_to_f32(st.d[rg][sb]);
+        const float d_b = quant_f16_to_f32(st.d[rg + 8][sb]);
+        acc[0] = fmaf(d_a * xd0, static_cast<float>(d_int[0]), acc[0]);
+        acc[1] = fmaf(d_a * xd1, static_cast<float>(d_int[1]), acc[1]);
+        acc[2] = fmaf(d_b * xd0, static_cast<float>(d_int[2]), acc[2]);
+        acc[3] = fmaf(d_b * xd1, static_cast<float>(d_int[3]), acc[3]);
+    }
+}
 
 template <l2::Evict Evict>
 __device__ __forceinline__ void mma_q8_cp_stage(MmaQ8TileStage& st, const uint4* __restrict__ qs_u4,
@@ -2066,11 +2238,11 @@ __device__ __forceinline__ void mma_q8_cp_stage(MmaQ8TileStage& st, const uint4*
     }
 }
 
-template <int M, bool SmemX>
-__device__ __forceinline__ void mma_q8_accum_stage_core(
-    const MmaQ8TileStage& st, int blk_base, int nblocks, const int32_t* __restrict__ q8_qs,
-    const float2* __restrict__ q8_ds, const int32_t (*sx_qs)[132], const float (*sx_d)[17],
-    int warp, int rg, int t, float (&acc)[4]) {
+template <int M>
+__device__ __forceinline__ void mma_q8_accum_stage(const MmaQ8TileStage& st, int blk_base,
+                                                   int nblocks, const int32_t* __restrict__ q8_qs,
+                                                   const float2* __restrict__ q8_ds, int warp,
+                                                   int rg, int t, float (&acc)[4]) {
 #pragma unroll
     for (int ws = 0; ws < 4; ++ws) {
         const int sb = warp * 4 + ws;
@@ -2080,28 +2252,13 @@ __device__ __forceinline__ void mma_q8_accum_stage_core(
         uint32_t b1 = 0u;
         float xd0 = 0.0f;
         float xd1 = 0.0f;
-        if constexpr (SmemX) {
-            (void)blk_base;
-            (void)nblocks;
-            (void)q8_qs;
-            (void)q8_ds;
-            if (rg < M) {
-                b0 = static_cast<uint32_t>(sx_qs[rg][sb * 8 + t]);
-                b1 = static_cast<uint32_t>(sx_qs[rg][sb * 8 + 4 + t]);
-            }
-            if (2 * t < M) xd0 = sx_d[2 * t][sb];
-            if (2 * t + 1 < M) xd1 = sx_d[2 * t + 1][sb];
-        } else {
-            (void)sx_qs;
-            (void)sx_d;
-            if (rg < M) {
-                const int qoff = (rg * nblocks + blk_base + sb) * 8 + t;
-                b0 = static_cast<uint32_t>(__ldg(q8_qs + qoff));
-                b1 = static_cast<uint32_t>(__ldg(q8_qs + qoff + 4));
-            }
-            if (2 * t < M) xd0 = __ldg(q8_ds + (2 * t) * nblocks + blk_base + sb).x;
-            if (2 * t + 1 < M) xd1 = __ldg(q8_ds + (2 * t + 1) * nblocks + blk_base + sb).x;
+        if (rg < M) {
+            const int qoff = (rg * nblocks + blk_base + sb) * 8 + t;
+            b0 = static_cast<uint32_t>(__ldg(q8_qs + qoff));
+            b1 = static_cast<uint32_t>(__ldg(q8_qs + qoff + 4));
         }
+        if (2 * t < M) xd0 = __ldg(q8_ds + (2 * t) * nblocks + blk_base + sb).x;
+        if (2 * t + 1 < M) xd1 = __ldg(q8_ds + (2 * t + 1) * nblocks + blk_base + sb).x;
         int32_t d_int[4] = {0, 0, 0, 0};
         mma_m16n8k32_s8(d_int, a_op, b0, b1);
         const float d_a = quant_f16_to_f32(st.d[rg][sb]);
@@ -2111,23 +2268,6 @@ __device__ __forceinline__ void mma_q8_accum_stage_core(
         acc[2] = fmaf(d_b * xd0, static_cast<float>(d_int[2]), acc[2]);
         acc[3] = fmaf(d_b * xd1, static_cast<float>(d_int[3]), acc[3]);
     }
-}
-
-template <int M>
-__device__ __forceinline__ void mma_q8_accum_stage(const MmaQ8TileStage& st, int blk_base,
-                                                   int nblocks, const int32_t* __restrict__ q8_qs,
-                                                   const float2* __restrict__ q8_ds, int warp,
-                                                   int rg, int t, float (&acc)[4]) {
-    mma_q8_accum_stage_core<M, false>(st, blk_base, nblocks, q8_qs, q8_ds, nullptr, nullptr, warp,
-                                      rg, t, acc);
-}
-
-template <int M>
-__device__ __forceinline__ void mma_q8_accum_stage_smem(const MmaQ8TileStage& st,
-                                                        const int32_t (&sx_qs)[M][132],
-                                                        const float (&sx_d)[M][17], int warp,
-                                                        int rg, int t, float (&acc)[4]) {
-    mma_q8_accum_stage_core<M, true>(st, 0, 0, nullptr, nullptr, sx_qs, sx_d, warp, rg, t, acc);
 }
 
 template <int M, int SplitK, l2::Evict Evict>
@@ -2358,19 +2498,25 @@ gemv_mma_q8_split_k2_cta_kernel(weights::Dense w, const int32_t* __restrict__ q8
     }
 }
 
-template <int M, class Epi, l2::Evict Evict>
+template <int KCols, int M, class Epi, l2::Evict Evict>
 __global__ void __launch_bounds__(256, 4)
-gemv_q8_split_k512_vec_kernel(weights::Dense w, uint32_t zero_opaque, Epi epi) {
+gemv_q8_split_small_k_vec_kernel(weights::Dense w, uint32_t zero_opaque, Epi epi) {
+    static_assert(KCols == 128 || KCols == 256 || KCols == 512);
     static_assert(Epi::k_inputs == 1 && Epi::k_scatter);
-    constexpr int k_rows_per_cta = 8;
+    constexpr int k_nblocks = KCols / 32;
+    constexpr int k_lanes_per_row = KCols / 16;
+    constexpr int k_rows_per_warp = 32 / k_lanes_per_row;
+    constexpr int k_rows_per_cta = 8 * k_rows_per_warp;
 
-    __shared__ alignas(16) int32_t sx_qs[M][128];
-    __shared__ float sx_d[M][16];
+    __shared__ alignas(16) int32_t sx_qs[M][k_nblocks * 8];
+    __shared__ float sx_d[M][k_nblocks];
 
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
     const int lane = tid & 31;
-    const int row = static_cast<int>(blockIdx.x) * k_rows_per_cta + warp;
+    const int local_r = lane / k_lanes_per_row;
+    const int rl = lane & (k_lanes_per_row - 1);
+    const int row = static_cast<int>(blockIdx.x) * k_rows_per_cta + warp * k_rows_per_warp + local_r;
     const bool valid = row < w.rows;
     const uint64_t wpol = l2::policy<Evict>();
 
@@ -2378,31 +2524,34 @@ gemv_q8_split_k512_vec_kernel(weights::Dense w, uint32_t zero_opaque, Epi epi) {
     uint32_t d_pair = 0u;
     if (valid) {
         const auto* qs_u4 = reinterpret_cast<const uint4*>(
-            static_cast<const uint8_t*>(w.data) + static_cast<std::size_t>(row) * 512u);
+            static_cast<const uint8_t*>(w.data) +
+            static_cast<std::size_t>(row) * static_cast<std::size_t>(KCols));
         const auto* ds_u32 = reinterpret_cast<const uint32_t*>(
-            static_cast<const uint16_t*>(w.scales) + static_cast<std::size_t>(row) * 16u);
-        qw = l2::ld_stream_256b<Evict>(qs_u4 + lane, wpol);
-        d_pair = (lane < 8) ? detail::ld_u32_stream<Evict>(ds_u32 + lane, wpol) : 0u;
+            static_cast<const uint16_t*>(w.scales) +
+            static_cast<std::size_t>(row) * static_cast<std::size_t>(k_nblocks));
+        qw = l2::ld_stream_256b<Evict>(qs_u4 + rl, wpol);
+        d_pair = (rl < (k_nblocks / 2)) ? detail::ld_u32_stream<Evict>(ds_u32 + rl, wpol) : 0u;
     }
 
     pdl_fence_and_launch(zero_opaque);
 
     const __nv_bfloat16* x_base = epi.x_of(0);
 #pragma unroll
-    for (int blk = warp; blk < M * 16; blk += 8) {
-        const int m = blk >> 4;
-        const int b = blk & 15;
+    for (int blk = warp; blk < M * k_nblocks; blk += 8) {
+        const int m = blk / k_nblocks;
+        const int b = blk - m * k_nblocks;
         float xd = 0.0f;
-        quantize_x32_warp<false>(x_base + static_cast<std::size_t>(m) * 512u + b * 32,
-                                 sx_qs[m] + b * 8, xd, nullptr, lane);
+        quantize_x32_warp<false>(
+            x_base + static_cast<std::size_t>(m) * static_cast<std::size_t>(KCols) + b * 32,
+            sx_qs[m] + b * 8, xd, nullptr, lane);
         if (lane == 0) sx_d[m][b] = xd;
     }
     __syncthreads();
-    if (!valid) return;
 
-    const int sb = lane >> 1;
-    const int half = lane & 1;
-    const uint32_t d_w = __shfl_sync(0xFFFFFFFFu, d_pair, sb >> 1);
+    const int sb = rl >> 1;
+    const int half = rl & 1;
+    const int src_lane = local_r * k_lanes_per_row + (sb >> 1);
+    const uint32_t d_w = __shfl_sync(0xFFFFFFFFu, d_pair, src_lane);
     const float d = quant_f16_to_f32(
         static_cast<uint16_t>((sb & 1) ? (d_w >> 16) : (d_w & 0xFFFFu)));
 #pragma unroll
@@ -2412,58 +2561,24 @@ gemv_q8_split_k512_vec_kernel(weights::Dense w, uint32_t zero_opaque, Epi epi) {
         dp = __dp4a(static_cast<int32_t>(qw.y), static_cast<int32_t>(xq.y), dp);
         dp = __dp4a(static_cast<int32_t>(qw.z), static_cast<int32_t>(xq.z), dp);
         dp = __dp4a(static_cast<int32_t>(qw.w), static_cast<int32_t>(xq.w), dp);
-        const float sum = warp_reduce_sum(d * sx_d[m][sb] * static_cast<float>(dp));
-        if (lane == 0) epi.store1(row, m, sum);
-    }
-}
-
-template <int M>
-__device__ __forceinline__ void quantize_x_k512_smem(const __nv_bfloat16* __restrict__ x_base,
-                                                     int32_t (&sx_qs)[M][132],
-                                                     float (&sx_d)[M][17], int warp, int lane) {
-    const int q_id = lane >> 2;
-    const int q_lane = lane & 3;
-    // Unroll 1 keeps xf[8] scoped to a single half-row iteration so peak regs stay under 64.
-#pragma unroll 1
-    for (int wb = warp; wb < M * 2; wb += 4) {
-        const int m = wb >> 1;
-        const int half = wb & 1;
-        const int b = (half << 3) + q_id;
-        const uint4 xv = load_x_u4(x_base + static_cast<std::size_t>(m) * 512u +
-                                   static_cast<std::size_t>(half) * 256u +
-                                   static_cast<std::size_t>(lane) * 8u);
-        float xf[8];
-        unpack_bf16x8(xv, xf);
-        float amax = fmaxf(fmaxf(fabsf(xf[0]), fabsf(xf[1])), fmaxf(fabsf(xf[2]), fabsf(xf[3])));
-        amax = fmaxf(amax,
-                     fmaxf(fmaxf(fabsf(xf[4]), fabsf(xf[5])), fmaxf(fabsf(xf[6]), fabsf(xf[7]))));
-        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
-        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
-        const float d = amax * (1.0f / 127.0f);
-        const float inv_d = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
-        uint32_t w0 = 0u;
-        uint32_t w1 = 0u;
+        float sum = d * sx_d[m][sb] * static_cast<float>(dp);
 #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const int32_t q0 = max(-127, min(127, __float2int_rn(xf[j] * inv_d)));
-            const int32_t q1 = max(-127, min(127, __float2int_rn(xf[j + 4] * inv_d)));
-            w0 |= (static_cast<uint32_t>(q0) & 0xFFu) << (8 * j);
-            w1 |= (static_cast<uint32_t>(q1) & 0xFFu) << (8 * j);
+        for (int off = k_lanes_per_row >> 1; off > 0; off >>= 1) {
+            sum += __shfl_xor_sync(0xFFFFFFFFu, sum, off);
         }
-        *reinterpret_cast<int2*>(sx_qs[m] + b * 8 + q_lane * 2) =
-            make_int2(static_cast<int32_t>(w0), static_cast<int32_t>(w1));
-        if (q_lane == 0) sx_d[m][b] = d;
+        if (valid && rl == 0) epi.store1(row, m, sum);
     }
 }
 
-template <int M, class Epi, l2::Evict Evict>
+template <int KCols, int M, class Epi, l2::Evict Evict>
 __global__ void __launch_bounds__(128, 8)
-gemv_mma_q8_split_k512_inline_kernel(weights::Dense w, uint32_t zero_opaque, Epi epi) {
+gemv_mma_q8_split_small_k_inline_kernel(weights::Dense w, uint32_t zero_opaque, Epi epi) {
+    static_assert(KCols == 128 || KCols == 256 || KCols == 512);
     static_assert(M >= 3 && M <= k_max_decode_m);
     static_assert(Epi::k_inputs == 1 && Epi::k_scatter);
     constexpr int k_tile_rows = 16;
 
-    __shared__ MmaQ8K512InlineSmem<M> sm;
+    __shared__ MmaQ8SmallKInlineSmem<KCols, M> sm;
 
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
@@ -2474,27 +2589,17 @@ gemv_mma_q8_split_k512_inline_kernel(weights::Dense w, uint32_t zero_opaque, Epi
     if (r0 >= w.rows) return;
 
     const uint64_t wpol = l2::policy<Evict>();
-    const auto* qs_u4 = reinterpret_cast<const uint4*>(w.data);
-    const auto* ds_u4 = reinterpret_cast<const uint4*>(w.scales);
-
-    int phys_rows[4];
-#pragma unroll
-    for (int k = 0; k < 4; ++k) {
-        const int row = r0 + warp * 4 + k;
-        phys_rows[k] = (row < w.rows) ? row : 0;
-    }
-
-    mma_q8_cp_stage<Evict>(sm.s.q, qs_u4, ds_u4, phys_rows, 0, 1, warp, lane, wpol);
+    mma_q8_cp_small_k<KCols, Evict>(sm.s.q, w, r0, warp, lane, wpol);
     cp_async_commit();
 
     pdl_fence_and_launch(zero_opaque);
 
-    quantize_x_k512_smem<M>(epi.x_of(0), sm.s.x_qs, sm.s.x_d, warp, lane);
+    quantize_x_small_k_smem<KCols, M>(epi.x_of(0), M, sm.s.x_qs, sm.s.x_d, warp, lane);
     cp_async_wait<0>();
     __syncthreads();
 
     float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    mma_q8_accum_stage_smem<M>(sm.s.q, sm.s.x_qs, sm.s.x_d, warp, rg, t, acc);
+    mma_q8_accum_stage_small_k<KCols, M>(sm.s.q, M, sm.s.x_qs, sm.s.x_d, warp, rg, t, acc);
     __syncthreads();
 
     const int m0 = 2 * t;
@@ -3203,91 +3308,27 @@ gemv_swiglu_mma_q8_split_batched_kernel(weights::Dense w_gate, weights::Dense w_
     if (tid == 0) __stcg(split_done + bx, 0u);
 }
 
-struct alignas(16) MmaQ8K512InlineBatchedSmem {
-    MmaQ8TileStage q;
+template <int KCols>
+struct alignas(16) MmaQ8SmallKInlineBatchedSmem {
+    MmaQ8SmallKStage<KCols> q;
     union {
         struct {
-            alignas(16) int32_t x_qs[8][132];
-            float x_d[8][17];
+            alignas(16) int32_t x_qs[8][MmaQ8SmallKStage<KCols>::k_w_stride];
+            float x_d[8][MmaQ8SmallKStage<KCols>::k_nblocks + 1];
         } x;
         float red[4][8][17];
     } u;
 };
 
-__device__ __forceinline__ void quantize_x_k512_smem_batched(
-    const __nv_bfloat16* __restrict__ x_base, int tm, int32_t (&sx_qs)[8][132],
-    float (&sx_d)[8][17], int warp, int lane) {
-    const int q_id = lane >> 2;
-    const int q_lane = lane & 3;
-#pragma unroll 1
-    for (int wb = warp; wb < tm * 2; wb += 4) {
-        const int m = wb >> 1;
-        const int half = wb & 1;
-        const int b = (half << 3) + q_id;
-        const uint4 xv = load_x_u4(x_base + static_cast<std::size_t>(m) * 512u +
-                                   static_cast<std::size_t>(half) * 256u +
-                                   static_cast<std::size_t>(lane) * 8u);
-        float xf[8];
-        unpack_bf16x8(xv, xf);
-        float amax = fmaxf(fmaxf(fabsf(xf[0]), fabsf(xf[1])), fmaxf(fabsf(xf[2]), fabsf(xf[3])));
-        amax = fmaxf(amax,
-                     fmaxf(fmaxf(fabsf(xf[4]), fabsf(xf[5])), fmaxf(fabsf(xf[6]), fabsf(xf[7]))));
-        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
-        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
-        const float d = amax * (1.0f / 127.0f);
-        const float inv_d = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
-        uint32_t w0 = 0u;
-        uint32_t w1 = 0u;
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const int32_t q0 = max(-127, min(127, __float2int_rn(xf[j] * inv_d)));
-            const int32_t q1 = max(-127, min(127, __float2int_rn(xf[j + 4] * inv_d)));
-            w0 |= (static_cast<uint32_t>(q0) & 0xFFu) << (8 * j);
-            w1 |= (static_cast<uint32_t>(q1) & 0xFFu) << (8 * j);
-        }
-        *reinterpret_cast<int2*>(sx_qs[m] + b * 8 + q_lane * 2) =
-            make_int2(static_cast<int32_t>(w0), static_cast<int32_t>(w1));
-        if (q_lane == 0) sx_d[m][b] = d;
-    }
-}
-
-__device__ __forceinline__ void mma_q8_accum_stage_smem_batched(const MmaQ8TileStage& st, int tm,
-                                                                const int32_t (&sx_qs)[8][132],
-                                                                const float (&sx_d)[8][17],
-                                                                int warp, int rg, int t,
-                                                                float (&acc)[4]) {
-#pragma unroll
-    for (int ws = 0; ws < 4; ++ws) {
-        const int sb = warp * 4 + ws;
-        const uint32_t a_op[4] = {st.w[rg][sb * 8 + t], st.w[rg + 8][sb * 8 + t],
-                                  st.w[rg][sb * 8 + 4 + t], st.w[rg + 8][sb * 8 + 4 + t]};
-        uint32_t b0 = 0u;
-        uint32_t b1 = 0u;
-        if (rg < tm) {
-            b0 = static_cast<uint32_t>(sx_qs[rg][sb * 8 + t]);
-            b1 = static_cast<uint32_t>(sx_qs[rg][sb * 8 + 4 + t]);
-        }
-        const float xd0 = (2 * t < tm) ? sx_d[2 * t][sb] : 0.0f;
-        const float xd1 = (2 * t + 1 < tm) ? sx_d[2 * t + 1][sb] : 0.0f;
-        int32_t d_int[4] = {0, 0, 0, 0};
-        mma_m16n8k32_s8(d_int, a_op, b0, b1);
-        const float d_a = quant_f16_to_f32(st.d[rg][sb]);
-        const float d_b = quant_f16_to_f32(st.d[rg + 8][sb]);
-        acc[0] = fmaf(d_a * xd0, static_cast<float>(d_int[0]), acc[0]);
-        acc[1] = fmaf(d_a * xd1, static_cast<float>(d_int[1]), acc[1]);
-        acc[2] = fmaf(d_b * xd0, static_cast<float>(d_int[2]), acc[2]);
-        acc[3] = fmaf(d_b * xd1, static_cast<float>(d_int[3]), acc[3]);
-    }
-}
-
-template <class Epi, l2::Evict Evict>
+template <int KCols, class Epi, l2::Evict Evict>
 __global__ void __launch_bounds__(128, 4)
-gemv_mma_q8_split_k512_inline_batched_kernel(weights::Dense w, int m_total, uint32_t zero_opaque,
-                                             Epi epi) {
+gemv_mma_q8_split_small_k_inline_batched_kernel(weights::Dense w, int m_total, uint32_t zero_opaque,
+                                                Epi epi) {
+    static_assert(KCols == 128 || KCols == 256 || KCols == 512);
     static_assert(Epi::k_inputs == 1 && Epi::k_scatter);
     constexpr int k_tile_rows = 16;
 
-    __shared__ MmaQ8K512InlineBatchedSmem sm;
+    __shared__ MmaQ8SmallKInlineBatchedSmem<KCols> sm;
 
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
@@ -3298,17 +3339,7 @@ gemv_mma_q8_split_k512_inline_batched_kernel(weights::Dense w, int m_total, uint
     if (r0 >= w.rows) return;
 
     const uint64_t wpol = l2::policy<Evict>();
-    const auto* qs_u4 = reinterpret_cast<const uint4*>(w.data);
-    const auto* ds_u4 = reinterpret_cast<const uint4*>(w.scales);
-
-    int phys_rows[4];
-#pragma unroll
-    for (int k = 0; k < 4; ++k) {
-        const int row = r0 + warp * 4 + k;
-        phys_rows[k] = (row < w.rows) ? row : 0;
-    }
-
-    mma_q8_cp_stage<Evict>(sm.q, qs_u4, ds_u4, phys_rows, 0, 1, warp, lane, wpol);
+    mma_q8_cp_small_k<KCols, Evict>(sm.q, w, r0, warp, lane, wpol);
     cp_async_commit();
 
     pdl_fence_and_launch(zero_opaque);
@@ -3321,12 +3352,13 @@ gemv_mma_q8_split_k512_inline_batched_kernel(weights::Dense w, int m_total, uint
 #pragma unroll 1
     for (int m_base = 0; m_base < m_total; m_base += 8) {
         const int tm = (m_total - m_base < 8) ? (m_total - m_base) : 8;
-        quantize_x_k512_smem_batched(x_all + static_cast<std::size_t>(m_base) * 512u, tm,
-                                     sm.u.x.x_qs, sm.u.x.x_d, warp, lane);
+        quantize_x_small_k_smem<KCols, 8>(
+            x_all + static_cast<std::size_t>(m_base) * static_cast<std::size_t>(KCols), tm,
+            sm.u.x.x_qs, sm.u.x.x_d, warp, lane);
         __syncthreads();
 
         float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        mma_q8_accum_stage_smem_batched(sm.q, tm, sm.u.x.x_qs, sm.u.x.x_d, warp, rg, t, acc);
+        mma_q8_accum_stage_small_k<KCols, 8>(sm.q, tm, sm.u.x.x_qs, sm.u.x.x_d, warp, rg, t, acc);
         __syncthreads();
 
         const int m0 = 2 * t;
@@ -3700,15 +3732,16 @@ void launch_swiglu_dp4a(const weights::Dense& w_gate, const weights::Dense& w_up
 #endif
 }
 
-template <int M, class Epi, l2::Evict Evict>
-void launch_q8_split_k512_inline(const weights::Dense& w, bool use_pdl, cudaStream_t stream,
-                                 Epi epi) {
+template <int KCols, int M, class Epi, l2::Evict Evict>
+void launch_q8_split_small_k_inline_cols(const weights::Dense& w, bool use_pdl, cudaStream_t stream,
+                                         Epi epi) {
     if constexpr (M <= 2) {
-        const dim3 grid(static_cast<unsigned>((w.rows + 7) / 8));
-        launch_dense(gemv_q8_split_k512_vec_kernel<M, Epi, Evict>, grid, 256, 0, 1, false, use_pdl,
-                     stream, w, 0u, epi);
+        constexpr int k_rows_per_cta = 8 * (32 / (KCols / 16));
+        const dim3 grid(static_cast<unsigned>((w.rows + k_rows_per_cta - 1) / k_rows_per_cta));
+        launch_dense(gemv_q8_split_small_k_vec_kernel<KCols, M, Epi, Evict>, grid, 256, 0, 1, false,
+                     use_pdl, stream, w, 0u, epi);
     } else {
-        auto* fn = gemv_mma_q8_split_k512_inline_kernel<M, Epi, Evict>;
+        auto* fn = gemv_mma_q8_split_small_k_inline_kernel<KCols, M, Epi, Evict>;
         static cuda::DeviceCache<bool> carveout;
         (void)carveout.get([fn] {
             CUDA_CHECK(cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout,
@@ -3720,20 +3753,39 @@ void launch_q8_split_k512_inline(const weights::Dense& w, bool use_pdl, cudaStre
     }
 }
 
+template <int M, class Epi, l2::Evict Evict>
+void launch_q8_split_small_k_inline(const weights::Dense& w, bool use_pdl, cudaStream_t stream,
+                                    Epi epi) {
+    switch (w.cols) {
+        case 512:
+            launch_q8_split_small_k_inline_cols<512, M, Epi, Evict>(w, use_pdl, stream, epi);
+            break;
+        case 256:
+            launch_q8_split_small_k_inline_cols<256, M, Epi, Evict>(w, use_pdl, stream, epi);
+            break;
+        case 128:
+            launch_q8_split_small_k_inline_cols<128, M, Epi, Evict>(w, use_pdl, stream, epi);
+            break;
+        default:
+            SEPPIA_CHECK(false, "dense: unsupported inline small-k cols");
+    }
+}
+
 template <int M, class Epi, bool Gather>
 void launch_tile_format(const weights::Dense& w, int sms, bool use_pdl, bool use_l2,
                         cudaStream_t stream, Epi epi) {
     if constexpr (Epi::k_inputs == 1 && Epi::k_scatter && !Gather) {
-        if (supports_inline_k512_q8_split(w, M)) {
+        if (supports_inline_small_k_q8_split(w, M)) {
 #if SEPPIA_L2_HINTS
             if constexpr (Epi::k_allow_splitk) {
                 if (use_l2) {
-                    launch_q8_split_k512_inline<M, Epi, l2::Evict::first>(w, use_pdl, stream, epi);
+                    launch_q8_split_small_k_inline<M, Epi, l2::Evict::first>(w, use_pdl, stream,
+                                                                             epi);
                     return;
                 }
             }
 #endif
-            launch_q8_split_k512_inline<M, Epi, l2::Evict::none>(w, use_pdl, stream, epi);
+            launch_q8_split_small_k_inline<M, Epi, l2::Evict::none>(w, use_pdl, stream, epi);
             return;
         }
     }
@@ -4182,10 +4234,10 @@ void launch_swiglu_dp4a_batched(const weights::Dense& w_gate, const weights::Den
 #endif
 }
 
-template <class Epi, l2::Evict Evict>
-void launch_q8_split_k512_inline_batched(const weights::Dense& w, int m_total, bool use_pdl,
-                                         cudaStream_t stream, Epi epi) {
-    auto* fn = gemv_mma_q8_split_k512_inline_batched_kernel<Epi, Evict>;
+template <int KCols, class Epi, l2::Evict Evict>
+void launch_q8_split_small_k_inline_batched_cols(const weights::Dense& w, int m_total, bool use_pdl,
+                                                 cudaStream_t stream, Epi epi) {
+    auto* fn = gemv_mma_q8_split_small_k_inline_batched_kernel<KCols, Epi, Evict>;
     static cuda::DeviceCache<bool> carveout;
     (void)carveout.get([fn] {
         CUDA_CHECK(cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout,
@@ -4196,20 +4248,41 @@ void launch_q8_split_k512_inline_batched(const weights::Dense& w, int m_total, b
     launch_dense(fn, grid, 128, 0, 1, false, use_pdl, stream, w, m_total, 0u, epi);
 }
 
+template <class Epi, l2::Evict Evict>
+void launch_q8_split_small_k_inline_batched(const weights::Dense& w, int m_total, bool use_pdl,
+                                            cudaStream_t stream, Epi epi) {
+    switch (w.cols) {
+        case 512:
+            launch_q8_split_small_k_inline_batched_cols<512, Epi, Evict>(w, m_total, use_pdl,
+                                                                         stream, epi);
+            break;
+        case 256:
+            launch_q8_split_small_k_inline_batched_cols<256, Epi, Evict>(w, m_total, use_pdl,
+                                                                         stream, epi);
+            break;
+        case 128:
+            launch_q8_split_small_k_inline_batched_cols<128, Epi, Evict>(w, m_total, use_pdl,
+                                                                         stream, epi);
+            break;
+        default:
+            SEPPIA_CHECK(false, "dense: unsupported inline small-k cols");
+    }
+}
+
 template <class Epi, bool Gather>
 void launch_tile_format_batched(const weights::Dense& w, int m_total, int sms, bool use_pdl,
                                 bool use_l2, cudaStream_t stream, Epi epi) {
     if constexpr (!Gather) {
-        if (supports_inline_k512_q8_split(w, m_total)) {
+        if (supports_inline_small_k_q8_split(w, m_total)) {
 #if SEPPIA_L2_HINTS
             if (use_l2) {
-                launch_q8_split_k512_inline_batched<Epi, l2::Evict::first>(w, m_total, use_pdl,
-                                                                           stream, epi);
+                launch_q8_split_small_k_inline_batched<Epi, l2::Evict::first>(w, m_total, use_pdl,
+                                                                              stream, epi);
                 return;
             }
 #endif
-            launch_q8_split_k512_inline_batched<Epi, l2::Evict::none>(w, m_total, use_pdl, stream,
-                                                                      epi);
+            launch_q8_split_small_k_inline_batched<Epi, l2::Evict::none>(w, m_total, use_pdl,
+                                                                         stream, epi);
             return;
         }
     }
@@ -4612,13 +4685,14 @@ bool can_prepare_q8_1(const weights::Dense& w, int m) noexcept {
     return m >= 1 && m <= k_q8_max_m && dp4a_eligible(w);
 }
 
-bool supports_inline_k512_q8_split(const weights::Dense& w, int m) noexcept {
+bool supports_inline_small_k_q8_split(const weights::Dense& w, int m) noexcept {
     if (m < 1 || m > k_q8_max_m || w.format != weights::DenseFormat::q8_0 || w.data == nullptr ||
-        w.scales == nullptr || w.rows <= 0 || w.cols != 512 || w.row_map != nullptr) {
+        w.scales == nullptr || w.rows <= 0 || w.row_map != nullptr) {
         return false;
     }
+    if (w.cols != 512 && w.cols != 256 && w.cols != 128) return false;
     if ((reinterpret_cast<std::uintptr_t>(w.data) & 15u) != 0u) return false;
-    const std::uintptr_t scale_align = (m <= 2) ? 3u : 15u;
+    const std::uintptr_t scale_align = (m <= 2) ? 3u : ((w.cols == 128) ? 7u : 15u);
     return (reinterpret_cast<std::uintptr_t>(w.scales) & scale_align) == 0u;
 }
 

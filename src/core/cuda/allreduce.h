@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <type_traits>
 
 namespace seppia::cuda {
 
@@ -42,6 +43,23 @@ struct AllReduceReport {
     bool ok() const noexcept { return code == AllReduceFault::none; }
 };
 
+struct AllReduce2RankView {
+    uint64_t* flags_me = nullptr;
+    uint64_t* flags_peer = nullptr;
+    void* data_me = nullptr;
+    void* data_peer = nullptr;
+    uint32_t* abort_me = nullptr;
+    uint32_t* abort_peer = nullptr;
+    void* local = nullptr;
+    void* host = nullptr;
+    uint64_t timeout_ns = 0;
+    uint32_t slot_u4 = 0;
+    uint32_t rank = 0;
+};
+
+static_assert(std::is_trivially_copyable_v<AllReduce2RankView>);
+static_assert(!std::is_polymorphic_v<AllReduce2RankView>);
+
 const char* name(AllReduceFault fault) noexcept;
 const char* name(AllReduceBackend backend) noexcept;
 
@@ -65,6 +83,10 @@ class AllReduce2 {
     void recover();
 
     explicit operator bool() const noexcept { return impl_ != nullptr; }
+    bool is_p2p() const noexcept {
+        return impl_ != nullptr && backend() == AllReduceBackend::direct_p2p;
+    }
+    AllReduce2RankView rank_view(int rank) const;
     int device(int rank) const;
     int max_rows() const noexcept;
     int hidden() const noexcept;

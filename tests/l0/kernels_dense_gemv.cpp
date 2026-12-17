@@ -1012,16 +1012,17 @@ bool check_q8_exact_parity(const char* what, const std::vector<float>& got,
     return ok;
 }
 
-std::vector<float> ref_q8_split_k512(const std::vector<uint8_t>& w_qs,
-                                     const std::vector<uint8_t>& w_ds, int rows,
-                                     const std::vector<float>& x, int m) {
-    constexpr int k_cols = 512;
-    constexpr int k_blks = 16;
-    std::vector<int8_t> xq(static_cast<std::size_t>(m) * k_cols);
+std::vector<float> ref_q8_split_small_k(const std::vector<uint8_t>& w_qs,
+                                        const std::vector<uint8_t>& w_ds, int rows, int cols,
+                                        const std::vector<float>& x, int m) {
+    const int k_blks = cols / 32;
+    const int k_lanes_per_row = cols / 16;
+    const int k_ws = k_blks / 4;
+    std::vector<int8_t> xq(static_cast<std::size_t>(m) * cols);
     std::vector<float> xd(static_cast<std::size_t>(m) * k_blks);
     for (int i = 0; i < m; ++i) {
         for (int b = 0; b < k_blks; ++b) {
-            const float* xb = &x[static_cast<std::size_t>(i) * k_cols + b * 32];
+            const float* xb = &x[static_cast<std::size_t>(i) * cols + b * 32];
             float amax = 0.0f;
             for (int j = 0; j < 32; ++j) amax = std::max(amax, std::fabs(xb[j]));
             const float d = amax * (1.0f / 127.0f);
@@ -1029,25 +1030,25 @@ std::vector<float> ref_q8_split_k512(const std::vector<uint8_t>& w_qs,
             xd[static_cast<std::size_t>(i) * k_blks + b] = d;
             for (int j = 0; j < 32; ++j) {
                 const int q = std::clamp(static_cast<int>(std::nearbyint(xb[j] * inv_d)), -127, 127);
-                xq[static_cast<std::size_t>(i) * k_cols + b * 32 + j] = static_cast<int8_t>(q);
+                xq[static_cast<std::size_t>(i) * cols + b * 32 + j] = static_cast<int8_t>(q);
             }
         }
     }
     std::vector<float> out(static_cast<std::size_t>(m) * rows);
+    std::vector<float> wd(static_cast<std::size_t>(k_blks));
     for (int r = 0; r < rows; ++r) {
-        float wd[k_blks];
         for (int b = 0; b < k_blks; ++b) {
             uint16_t dh = 0;
             std::memcpy(&dh, w_ds.data() + (static_cast<std::size_t>(r) * k_blks + b) * 2, 2);
-            wd[b] = f16_to_f32(dh);
+            wd[static_cast<std::size_t>(b)] = f16_to_f32(dh);
         }
-        const uint8_t* wr = w_qs.data() + static_cast<std::size_t>(r) * k_cols;
+        const uint8_t* wr = w_qs.data() + static_cast<std::size_t>(r) * cols;
         for (int i = 0; i < m; ++i) {
-            const int8_t* xr = &xq[static_cast<std::size_t>(i) * k_cols];
+            const int8_t* xr = &xq[static_cast<std::size_t>(i) * cols];
             float sum = 0.0f;
             if (m <= 2) {
                 float lanes[32];
-                for (int lane = 0; lane < 32; ++lane) {
+                for (int lane = 0; lane < k_lanes_per_row; ++lane) {
                     const int sb = lane >> 1;
                     const int half = lane & 1;
                     int32_t dp = 0;
@@ -1057,9 +1058,10 @@ std::vector<float> ref_q8_split_k512(const std::vector<uint8_t>& w_qs,
                               static_cast<int32_t>(xr[off]);
                     }
                     lanes[lane] =
-                        wd[sb] * xd[static_cast<std::size_t>(i) * k_blks + sb] * static_cast<float>(dp);
+                        wd[static_cast<std::size_t>(sb)] *
+                        xd[static_cast<std::size_t>(i) * k_blks + sb] * static_cast<float>(dp);
                 }
-                for (int stride = 16; stride > 0; stride >>= 1) {
+                for (int stride = k_lanes_per_row / 2; stride > 0; stride >>= 1) {
                     for (int l = 0; l < stride; ++l) lanes[l] += lanes[l + stride];
                 }
                 sum = lanes[0];
@@ -1067,15 +1069,16 @@ std::vector<float> ref_q8_split_k512(const std::vector<uint8_t>& w_qs,
                 float wsum[4] = {0.0f, 0.0f, 0.0f, 0.0f};
                 for (int warp = 0; warp < 4; ++warp) {
                     float acc = 0.0f;
-                    for (int ws = 0; ws < 4; ++ws) {
-                        const int sb = warp * 4 + ws;
+                    for (int ws = 0; ws < k_ws; ++ws) {
+                        const int sb = warp * k_ws + ws;
                         int32_t dp = 0;
                         for (int j = 0; j < 32; ++j) {
                             const int off = sb * 32 + j;
                             dp += static_cast<int32_t>(static_cast<int8_t>(wr[off])) *
                                   static_cast<int32_t>(xr[off]);
                         }
-                        acc = std::fma(wd[sb] * xd[static_cast<std::size_t>(i) * k_blks + sb],
+                        acc = std::fma(wd[static_cast<std::size_t>(sb)] *
+                                           xd[static_cast<std::size_t>(i) * k_blks + sb],
                                        static_cast<float>(dp), acc);
                     }
                     wsum[warp] = acc;
@@ -1088,7 +1091,7 @@ std::vector<float> ref_q8_split_k512(const std::vector<uint8_t>& w_qs,
     return out;
 }
 
-bool test_q8_split_k512_inline(const GpuContext& ctx, Rng& rng) {
+bool test_q8_split_small_k_inline(const GpuContext& ctx, Rng& rng) {
     bool ok = true;
 
     constexpr int k_sent_m = 8;
@@ -1111,66 +1114,73 @@ bool test_q8_split_k512_inline(const GpuContext& ctx, Rng& rng) {
     CUDA_CHECK(cudaMemcpy(ds_before.data(), q8.ds, ds_before.size() * sizeof(float),
                           cudaMemcpyDeviceToHost));
 
-    for (const int rows : {2048, 2035}) {
-        const DenseMat w = make_q8_split_dense(rng, rows, 512, 0.04);
-        const auto w_qs = w.data->download();
-        const auto w_ds = w.scales->download();
-        const weights::Dense wd = w.desc();
+    for (const int cols : {128, 256, 512}) {
+        for (const int rows : {2048, 2035}) {
+            const DenseMat w = make_q8_split_dense(rng, rows, cols, 0.04);
+            const auto w_qs = w.data->download();
+            const auto w_ds = w.scales->download();
+            const weights::Dense wd = w.desc();
 
-        SEPPIA_TEST_CHECK(!dense::supports_inline_k512_q8_split(wd, 0));
-        SEPPIA_TEST_CHECK(!dense::supports_inline_k512_q8_split(wd, 9));
-        SEPPIA_TEST_CHECK(!dense::supports_inline_k512_q8_split(w_sent.desc(), 4));
-        weights::Dense w_packed = wd;
-        w_packed.scales = nullptr;
-        SEPPIA_TEST_CHECK(!dense::supports_inline_k512_q8_split(w_packed, 4));
+            SEPPIA_TEST_CHECK(!dense::supports_inline_small_k_q8_split(wd, 0));
+            SEPPIA_TEST_CHECK(
+                !dense::supports_inline_small_k_q8_split(wd, dense::k_max_batched_decode_m + 1));
+            SEPPIA_TEST_CHECK(!dense::supports_inline_small_k_q8_split(w_sent.desc(), 4));
+            weights::Dense w_packed = wd;
+            w_packed.scales = nullptr;
+            SEPPIA_TEST_CHECK(!dense::supports_inline_small_k_q8_split(w_packed, 4));
 
-        const std::vector<int> ms =
-            (rows == 2048) ? std::vector<int>{1, 2, 3, 4, 5, 6, 7, 8} : std::vector<int>{1, 3, 7, 8};
-        for (int m : ms) {
-            SEPPIA_TEST_CHECK(dense::supports_inline_k512_q8_split(wd, m));
-            const std::vector<float> x = randn_bf16(rng, static_cast<std::size_t>(m) * 512, 1.0);
-            DeviceArray<uint16_t> dx(to_bf16(x));
-            DeviceArray<uint16_t> out_bf16(static_cast<std::size_t>(m) * rows);
-            DeviceArray<float> out_f32(static_cast<std::size_t>(m) * rows);
+            const std::vector<int> ms = (rows == 2048)
+                                            ? std::vector<int>{1, 2, 3, 4, 5, 6, 7, 8, 12}
+                                            : std::vector<int>{1, 2, 3, 7, 8, 11};
+            for (int m : ms) {
+                SEPPIA_TEST_CHECK(dense::supports_inline_small_k_q8_split(wd, m));
+                const std::vector<float> x =
+                    randn_bf16(rng, static_cast<std::size_t>(m) * cols, 1.0);
+                DeviceArray<uint16_t> dx(to_bf16(x));
+                DeviceArray<uint16_t> out_bf16(static_cast<std::size_t>(m) * rows);
+                DeviceArray<float> out_f32(static_cast<std::size_t>(m) * rows);
 
-            dense::gemv_bf16(dx.get(), m, 512, wd, out_bf16.get(), ctx.facts, ctx.paths,
-                             ctx.stream.get());
-            dense::gemv_bf16(dx.get(), m, 512, wd, out_bf16.get(), ctx.facts, ctx.paths,
-                             ctx.stream.get());
-            dense::gemv(dx.get(), m, 512, wd, out_f32.get(), ctx.facts, ctx.paths,
-                        ctx.stream.get());
-            ctx.sync();
+                dense::gemv_bf16(dx.get(), m, cols, wd, out_bf16.get(), ctx.facts, ctx.paths,
+                                 ctx.stream.get());
+                dense::gemv_bf16(dx.get(), m, cols, wd, out_bf16.get(), ctx.facts, ctx.paths,
+                                 ctx.stream.get());
+                dense::gemv(dx.get(), m, cols, wd, out_f32.get(), ctx.facts, ctx.paths,
+                            ctx.stream.get());
+                ctx.sync();
 
-            const auto got_bf16 = bf16_download(out_bf16);
-            const auto got_f32 = out_f32.download();
-            ok &= (got_bf16 == got_f32);
+                const auto got_bf16 = bf16_download(out_bf16);
+                const auto got_f32 = out_f32.download();
+                ok &= (got_bf16 == got_f32);
 
-            std::vector<double> ref_f64(got_bf16.size());
-            for (int i = 0; i < m; ++i) {
-                for (int r = 0; r < rows; ++r) {
-                    ref_f64[static_cast<std::size_t>(i) * rows + r] =
-                        w.dot(r, &x[static_cast<std::size_t>(i) * 512]);
+                std::vector<double> ref_f64(got_bf16.size());
+                for (int i = 0; i < m; ++i) {
+                    for (int r = 0; r < rows; ++r) {
+                        ref_f64[static_cast<std::size_t>(i) * rows + r] =
+                            w.dot(r, &x[static_cast<std::size_t>(i) * cols]);
+                    }
                 }
+                const auto ref_q8 = ref_q8_split_small_k(w_qs, w_ds, rows, cols, x, m);
+
+                char what[96];
+                std::snprintf(what, sizeof(what), "q8_split_small_k_inline M=%d [%d,%d] f64", m,
+                              rows, cols);
+                ok &= check_dp4a_parity(what, got_bf16, ref_f64);
+                std::snprintf(what, sizeof(what), "q8_split_small_k_inline M=%d [%d,%d] q8", m,
+                              rows, cols);
+                ok &= check_q8_exact_parity(what, got_bf16, ref_q8);
             }
-            const auto ref_q8 = ref_q8_split_k512(w_qs, w_ds, rows, x, m);
 
-            char what[96];
-            std::snprintf(what, sizeof(what), "q8_split_k512_inline M=%d [%d,512] f64", m, rows);
-            ok &= check_dp4a_parity(what, got_bf16, ref_f64);
-            std::snprintf(what, sizeof(what), "q8_split_k512_inline M=%d [%d,512] q8", m, rows);
-            ok &= check_q8_exact_parity(what, got_bf16, ref_q8);
-        }
-
-        if (rows == 2048) {
-            constexpr int k_zm = 5;
-            const std::vector<float> xz(static_cast<std::size_t>(k_zm) * 512, 0.0f);
-            DeviceArray<uint16_t> dxz(to_bf16(xz));
-            DeviceArray<uint16_t> outz(static_cast<std::size_t>(k_zm) * rows);
-            dense::gemv_bf16(dxz.get(), k_zm, 512, wd, outz.get(), ctx.facts, ctx.paths,
-                             ctx.stream.get());
-            ctx.sync();
-            const auto gotz = bf16_download(outz);
-            for (float v : gotz) ok &= (v == 0.0f);
+            if (rows == 2048) {
+                constexpr int k_zm = 5;
+                const std::vector<float> xz(static_cast<std::size_t>(k_zm) * cols, 0.0f);
+                DeviceArray<uint16_t> dxz(to_bf16(xz));
+                DeviceArray<uint16_t> outz(static_cast<std::size_t>(k_zm) * rows);
+                dense::gemv_bf16(dxz.get(), k_zm, cols, wd, outz.get(), ctx.facts, ctx.paths,
+                                 ctx.stream.get());
+                ctx.sync();
+                const auto gotz = bf16_download(outz);
+                for (float v : gotz) ok &= (v == 0.0f);
+            }
         }
     }
 
@@ -1183,7 +1193,7 @@ bool test_q8_split_k512_inline(const GpuContext& ctx, Rng& rng) {
     const bool scratch_untouched =
         (std::memcmp(qs_after.data(), qs_before.data(), qs_before.size() * sizeof(int32_t)) == 0) &&
         (std::memcmp(ds_after.data(), ds_before.data(), ds_before.size() * sizeof(float)) == 0);
-    std::printf("%s q8_split_k512_inline q8_scratch untouched\n",
+    std::printf("%s q8_split_small_k_inline q8_scratch untouched\n",
                 scratch_untouched ? "PASS" : "FAIL");
     ok &= scratch_untouched;
 
@@ -1850,7 +1860,7 @@ int main() {
             ok &= test_q8_split_plane(ctx, rng, m, 1, 2048);
             ok &= test_gemv_bf16_prepared(ctx, rng, m, 2048);
         }
-        ok &= test_q8_split_k512_inline(ctx, rng);
+        ok &= test_q8_split_small_k_inline(ctx, rng);
         ok &= test_q8_split_mma_pipelined(ctx, rng);
         for (auto fmt : {weights::DenseFormat::q8_0, weights::DenseFormat::q4_k,
                          weights::DenseFormat::q5_k, weights::DenseFormat::q6_k,

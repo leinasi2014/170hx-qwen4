@@ -1798,13 +1798,13 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const StageState& st, const L
         if (can_swiglu) {
             gate_buf = c.alloc<__nv_bfloat16>(tokens, lw.moe.shared_gate.rows);
             const bool sh_down_inline_smem =
-                kernels::dense::supports_inline_k512_q8_split(lw.moe.shared_down, tokens);
+                kernels::dense::supports_inline_small_k_q8_split(lw.moe.shared_down, tokens);
             const bool router_fused_safe =
                 st.router_counters != nullptr && st.router_counter_bytes >= sizeof(uint32_t) &&
                 ((reinterpret_cast<std::uintptr_t>(x.data) & 15u) == 0u) &&
                 ((reinterpret_cast<std::uintptr_t>(lw.moe.router_w) & 15u) == 0u) &&
                 ((reinterpret_cast<std::uintptr_t>(lw.moe.shared_gate_inp.data) & 15u) == 0u);
-            defer_shared_to_aux = !c.is_measuring() && !is_prefill && !use_tp && piggyback_gate &&
+            defer_shared_to_aux = !c.is_measuring() && !is_prefill && piggyback_gate &&
                                   tokens >= 1 &&
                                   tokens <= kernels::dense::k_max_batched_decode_m &&
                                   sh_down_inline_smem && router_fused_safe && st.aux_stream &&
@@ -1890,8 +1890,11 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const StageState& st, const L
         auto wts = c.alloc<float>(tokens, shape.top_k);
         auto act = c.alloc<__nv_bfloat16>(tokens * shape.top_k, shape.inter);
         auto moe_f32 = c.alloc<float>(tokens, hidden);
+        const bool fuse_ar_hc = use_tp && ar_.is_p2p() && tokens >= 1 && tokens <= 8 &&
+                                tokens <= ar_.max_rows() && hidden == 2048 &&
+                                ar_.hidden() == 2048 && hc_count == 4;
         nn::Tensor<__nv_bfloat16> mlp_partial{};
-        if (use_tp) mlp_partial = c.alloc<__nv_bfloat16>(tokens, hidden);
+        if (use_tp && !fuse_ar_hc) mlp_partial = c.alloc<__nv_bfloat16>(tokens, hidden);
 
         if (!c.is_measuring()) {
             launch_deferred_shared_aux();
@@ -1935,7 +1938,13 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const StageState& st, const L
                                  hc_norm_out.data != nullptr;
             const kernels::dense::Q8Scratch q8 =
                 emit_q8 ? kernels::dense::q8_1_scratch(c.stream) : kernels::dense::Q8Scratch{};
-            if (use_tp) {
+            if (fuse_ar_hc) {
+                next_hc_q8_ready = kernels_q4::allreduce2_hc_post_combine(
+                    ar_.rank_view(st.spec.rank), hc_state.data, moe_f32.data, nullptr,
+                    shared_out.data, shared_gate.data, inject_w, next_norm_w, hc_norm_out.data,
+                    tokens, hidden, hc_count, model_.rms_norm_eps, c.stream,
+                    emit_q8 ? q8.qs : nullptr, emit_q8 ? q8.ds : nullptr);
+            } else if (use_tp) {
                 kernels_q4::add_gated_shared_bf16(moe_f32.data, nullptr, shared_out.data,
                                                   shared_gate.data, mlp_partial.data, tokens,
                                                   hidden, c.stream);
@@ -2143,17 +2152,28 @@ void Qwen4Runtime::run_layer(nn::Ctx& c, const StageState& st, int layer_idx,
                                 record_snapshots, b_bucket, m_stride, slot);
         hc_q8_valid = false;
         if (!c.is_measuring()) {
-            if (is_tp()) {
-                ar_.enqueue(st.spec.rank, reinterpret_cast<const uint16_t*>(attn_out.data),
-                            reinterpret_cast<uint16_t*>(attn_out.data), tokens, c.stream);
-            }
             const bool emit_mlp_q8 = !is_prefill && hc_down_is_dp4a(lw.hc_mlp, tokens);
             const kernels::dense::Q8Scratch q8 =
                 emit_mlp_q8 ? kernels::dense::q8_1_scratch(c.stream) : kernels::dense::Q8Scratch{};
-            hc_q8_valid = kernels_q4::hc_post_combine(
-                hc_state.data, nullptr, attn_out.data, nullptr, nullptr, inj.data, lw.hc_mlp.norm,
-                hc_norm.data, tokens, hidden, hc_count, model_.rms_norm_eps, c.stream,
-                emit_mlp_q8 ? q8.qs : nullptr, emit_mlp_q8 ? q8.ds : nullptr);
+            const bool fuse_ar_hc = is_tp() && !is_prefill && ar_.is_p2p() && tokens >= 1 &&
+                                    tokens <= 8 && tokens <= ar_.max_rows() && hidden == 2048 &&
+                                    ar_.hidden() == 2048 && hc_count == 4;
+            if (fuse_ar_hc) {
+                hc_q8_valid = kernels_q4::allreduce2_hc_post_combine(
+                    ar_.rank_view(st.spec.rank), hc_state.data, nullptr, attn_out.data, nullptr,
+                    nullptr, inj.data, lw.hc_mlp.norm, hc_norm.data, tokens, hidden, hc_count,
+                    model_.rms_norm_eps, c.stream, emit_mlp_q8 ? q8.qs : nullptr,
+                    emit_mlp_q8 ? q8.ds : nullptr);
+            } else {
+                if (is_tp()) {
+                    ar_.enqueue(st.spec.rank, reinterpret_cast<const uint16_t*>(attn_out.data),
+                                reinterpret_cast<uint16_t*>(attn_out.data), tokens, c.stream);
+                }
+                hc_q8_valid = kernels_q4::hc_post_combine(
+                    hc_state.data, nullptr, attn_out.data, nullptr, nullptr, inj.data,
+                    lw.hc_mlp.norm, hc_norm.data, tokens, hidden, hc_count, model_.rms_norm_eps,
+                    c.stream, emit_mlp_q8 ? q8.qs : nullptr, emit_mlp_q8 ? q8.ds : nullptr);
+            }
         }
         hc_norm_valid = true;
     }

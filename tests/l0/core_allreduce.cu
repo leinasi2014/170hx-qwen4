@@ -1,4 +1,5 @@
 #include "core/cuda/allreduce.h"
+#include "core/cuda/allreduce_device.cuh"
 #include "core/cuda/check.h"
 #include "core/cuda/graph.h"
 #include "core/cuda/memory.h"
@@ -99,6 +100,34 @@ __global__ void verify_kernel(const uint16_t* out, uint32_t n, uint32_t* state, 
 }
 
 __global__ void bump_kernel(uint32_t* state) { state[0] += 1u; }
+
+template <bool k_volatile_recv>
+__global__ void fused_device_allreduce_test_kernel(const cu::AllReduce2RankView v,
+                                                   const uint4* __restrict__ in, uint4* out,
+                                                   uint32_t rows) {
+    __shared__ uint32_t s_code;
+    const uint32_t block = blockIdx.x;
+    const uint32_t t = threadIdx.x;
+    auto* local = cu::allreduce2_local(v);
+    if (t == 0) s_code = cu::ar_ld_volatile_u32(&local->status);
+    __syncthreads();
+    if (s_code != 0u) return;
+
+    const uint32_t seq = local->ctr[block][0] + 1u;
+    const uint32_t slot = seq & 1u;
+    const std::size_t idx =
+        static_cast<std::size_t>(block) * cu::k_allreduce_threads + static_cast<std::size_t>(t);
+    const uint4 me = in[idx];
+    cu::allreduce2_push_u4(v, slot, idx, me);
+    __syncthreads();
+    if (t == 0) s_code = cu::allreduce2_signal_and_wait(v, block, slot, seq, rows);
+    __syncthreads();
+    if (s_code != 0u) return;
+
+    const uint4 peer = cu::allreduce2_pull_u4<k_volatile_recv>(v, slot, idx);
+    out[idx] = cu::ar_add_bf16x8(me, peer);
+    if (t == 0) local->ctr[block][0] = seq;
+}
 
 struct Rank {
     int dev = 0;
@@ -258,6 +287,66 @@ void run_correct(const Args& a, cu::AllReduceBackend backend) {
     }
     std::printf("  correct backend=%s: %d rounds exact vs CPU FP32-accumulate reference\n",
                 cu::name(backend), round);
+}
+
+void run_device_view_interleave(const Args& a, cu::AllReduceBackend backend) {
+    constexpr int k_max_rows = 32;
+    cu::AllReduce2 ar = make_ar(a, backend, k_max_rows);
+    SEPPIA_TEST_EQ(ar.is_p2p(), backend == cu::AllReduceBackend::direct_p2p);
+    const cu::AllReduce2RankView v0 = ar.rank_view(0);
+    const cu::AllReduce2RankView v1 = ar.rank_view(1);
+    SEPPIA_TEST_EQ(v0.rank, 0u);
+    SEPPIA_TEST_EQ(v1.rank, 1u);
+    SEPPIA_TEST_CHECK(v0.data_me != nullptr && v0.data_peer != nullptr && v0.local != nullptr);
+    SEPPIA_TEST_CHECK(v1.data_me != nullptr && v1.data_peer != nullptr && v1.local != nullptr);
+
+    Rank r0, r1;
+    r0.init(a.dev_a, 0, k_max_rows);
+    r1.init(a.dev_b, 1, k_max_rows);
+    std::mt19937_64 rng(0x1234abcdull);
+    const bool use_volatile = !ar.is_p2p();
+    const int plan[] = {1, 4, 8, 2, 7, 1, 8, 3};
+    int step = 0;
+    for (const int rows : plan) {
+        const std::size_t n = static_cast<std::size_t>(rows) * k_hidden;
+        const std::vector<uint16_t> ha = random_bf16(rng, n);
+        const std::vector<uint16_t> hb = random_bf16(rng, n);
+        r0.upload(ha);
+        r1.upload(hb);
+        const bool use_fused = (step & 1) == 0;
+        if (use_fused) {
+            auto launch = [&](int rank, const cu::AllReduce2RankView& v, Rank& r) {
+                (void)rank;
+                DeviceScope s(r.dev);
+                if (use_volatile) {
+                    fused_device_allreduce_test_kernel<true>
+                        <<<static_cast<unsigned>(rows), cu::k_allreduce_threads, 0,
+                           r.stream.get()>>>(v, reinterpret_cast<const uint4*>(r.in_ptr()),
+                                             reinterpret_cast<uint4*>(r.out_ptr()),
+                                             static_cast<uint32_t>(rows));
+                } else {
+                    fused_device_allreduce_test_kernel<false>
+                        <<<static_cast<unsigned>(rows), cu::k_allreduce_threads, 0,
+                           r.stream.get()>>>(v, reinterpret_cast<const uint4*>(r.in_ptr()),
+                                             reinterpret_cast<uint4*>(r.out_ptr()),
+                                             static_cast<uint32_t>(rows));
+                }
+                CUDA_CHECK(cudaGetLastError());
+            };
+            launch(0, v0, r0);
+            launch(1, v1, r1);
+        } else {
+            launch_pair(ar, r0, r1, rows, rows, false);
+        }
+        r0.sync();
+        r1.sync();
+        ar.check();
+        const std::vector<uint16_t> want = reference_sum(ha, hb);
+        SEPPIA_TEST_EQ(count_mismatch(r0.download(n, false), want), std::size_t{0});
+        SEPPIA_TEST_EQ(count_mismatch(r1.download(n, false), want), std::size_t{0});
+        ++step;
+    }
+    std::printf("  device_view_interleave backend=%s: %d rounds exact\n", cu::name(backend), step);
 }
 
 void run_jitter(const Args& a, cu::AllReduceBackend backend) {
@@ -602,6 +691,7 @@ int main(int argc, char** argv) {
                 run_validation(a);
                 run_notes();
                 run_correct(a, backend);
+                run_device_view_interleave(a, backend);
                 run_jitter(a, backend);
             } else if (a.mode == "timeout") {
                 run_timeout(a, backend);

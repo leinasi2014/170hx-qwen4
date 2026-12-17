@@ -1,5 +1,6 @@
 #include "core/cuda/allreduce.h"
 
+#include "core/cuda/allreduce_device.cuh"
 #include "core/cuda/check.h"
 #include "core/cuda/memory.h"
 #include "core/host/perf.h"
@@ -18,173 +19,50 @@
 namespace seppia::cuda {
 namespace {
 
-constexpr int k_threads = 256;
-constexpr int k_max_blocks = 32;
-constexpr uint32_t k_flag_stride_u64 = 16;
-constexpr std::size_t k_flags_bytes =
-    std::size_t{2} * k_max_blocks * k_flag_stride_u64 * sizeof(uint64_t);
-constexpr std::size_t k_abort_offset_bytes = k_flags_bytes;
-constexpr std::size_t k_data_offset_bytes = 16384;
 constexpr std::size_t k_max_slot_bytes = std::size_t{1} << 30;
 constexpr std::size_t k_host_headroom_bytes = std::size_t{256} << 20;
-constexpr uint32_t k_chunk_u4 = k_threads;
-constexpr uint32_t k_stride_u4 = k_max_blocks * k_threads;
+constexpr uint32_t k_chunk_u4 = k_allreduce_threads;
+constexpr uint32_t k_stride_u4 = k_allreduce_max_blocks * k_allreduce_threads;
 
-struct alignas(128) Local {
-    uint32_t ctr[k_max_blocks][32];
-    uint32_t status;
-    uint32_t pad[31];
-};
-
-struct alignas(128) HostFault {
-    uint32_t code;
-    uint32_t block;
-    uint32_t want;
-    uint32_t seen;
-    uint32_t rows;
-    uint32_t pad[27];
-};
-
-static_assert(sizeof(HostFault) == 128 && sizeof(Local) == sizeof(uint32_t) * k_max_blocks * 32 + 128);
-static_assert(k_data_offset_bytes > k_abort_offset_bytes + 128);
-
-struct RankView {
-    uint64_t* flags_me;
-    uint64_t* flags_peer;
-    uint4* data_me;
-    uint4* data_peer;
-    uint32_t* abort_me;
-    uint32_t* abort_peer;
-    Local* local;
-    HostFault* host;
-    uint64_t timeout_ns;
-    uint32_t slot_u4;
-    uint32_t rank;
-};
-
-__host__ __device__ constexpr uint32_t code_of(AllReduceFault f) noexcept { return static_cast<uint32_t>(f); }
-
-__device__ __forceinline__ uint64_t gtimer() {
-    uint64_t t;
-    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
-    return t;
-}
-
-__device__ __forceinline__ uint64_t ld_acquire_u64(const uint64_t* p) {
-    uint64_t v;
-    asm volatile("ld.acquire.sys.global.u64 %0, [%1];" : "=l"(v) : "l"(p) : "memory");
-    return v;
-}
-
-__device__ __forceinline__ void st_release_u64(uint64_t* p, uint64_t v) {
-    asm volatile("st.release.sys.global.u64 [%0], %1;" ::"l"(p), "l"(v) : "memory");
-}
-
-__device__ __forceinline__ void st_release_u32(uint32_t* p, uint32_t v) {
-    asm volatile("st.release.sys.global.u32 [%0], %1;" ::"l"(p), "r"(v) : "memory");
-}
-
-__device__ __forceinline__ uint32_t ld_volatile_u32(const uint32_t* p) {
-    return *static_cast<const volatile uint32_t*>(p);
-}
-
-__device__ __forceinline__ uint4 ld_volatile_u4(const uint4* p) {
-    uint4 v;
-    asm volatile("ld.volatile.global.v4.u32 {%0, %1, %2, %3}, [%4];"
-                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
-                 : "l"(p)
-                 : "memory");
-    return v;
-}
-
-__device__ __forceinline__ uint32_t add_bf16x2(uint32_t x, uint32_t y) {
-    const float lo = __uint_as_float(x << 16) + __uint_as_float(y << 16);
-    const float hi = __uint_as_float(x & 0xFFFF0000u) + __uint_as_float(y & 0xFFFF0000u);
-    const __nv_bfloat162 r = __floats2bfloat162_rn(lo, hi);
-    return *reinterpret_cast<const uint32_t*>(&r);
-}
-
-__device__ __forceinline__ uint4 add_bf16x8(uint4 a, uint4 b) {
-    return make_uint4(add_bf16x2(a.x, b.x), add_bf16x2(a.y, b.y), add_bf16x2(a.z, b.z),
-                      add_bf16x2(a.w, b.w));
-}
-
-__device__ __forceinline__ void raise_fault(const RankView& v, uint32_t block, uint32_t code,
-                                            uint32_t want, uint32_t seen, uint32_t rows) {
-    if (atomicCAS(&v.local->status, 0u, code) != 0u) return;
-    HostFault* h = v.host + v.rank;
-    h->block = block;
-    h->want = want;
-    h->seen = seen;
-    h->rows = rows;
-    __threadfence_system();
-    st_release_u32(&h->code, code);
-    if (code != code_of(AllReduceFault::peer_abort)) st_release_u32(v.abort_peer, code);
-}
-
-__device__ __forceinline__ uint32_t wait_peer(const RankView& v, uint32_t block, uint32_t slot,
-                                              uint32_t seq, uint32_t rows, uint32_t& seen) {
-    const uint64_t* flag =
-        v.flags_me + (static_cast<std::size_t>(slot) * k_max_blocks + block) * k_flag_stride_u64;
-    uint64_t t0 = 0;
-    uint32_t spins = 0;
-    for (;;) {
-        const uint64_t word = ld_acquire_u64(flag);
-        const uint32_t lo = static_cast<uint32_t>(word);
-        seen = lo;
-        if (static_cast<int32_t>(lo - seq) >= 0) {
-            if (lo != seq) return code_of(AllReduceFault::desync);
-            const uint32_t peer_rows = static_cast<uint32_t>(word >> 32);
-            if (peer_rows == rows) return 0u;
-            seen = peer_rows;
-            return code_of(AllReduceFault::shape_mismatch);
-        }
-        if ((++spins & 63u) == 0u) {
-            const uint64_t now = gtimer();
-            if (t0 == 0) {
-                t0 = now;
-            } else if (now - t0 > v.timeout_ns) {
-                return code_of(AllReduceFault::timeout);
-            }
-            if (ld_volatile_u32(v.abort_me) != 0u || ld_volatile_u32(&v.local->status) != 0u) {
-                return code_of(AllReduceFault::peer_abort);
-            }
-        }
-    }
-}
 template <bool k_volatile_recv>
-__global__ void __launch_bounds__(k_threads, 1)
-allreduce2_kernel(const RankView v, const uint4* __restrict__ in, uint4* out, uint32_t n_u4,
-                  uint32_t rows) {
+__global__ void __launch_bounds__(k_allreduce_threads, 1)
+allreduce2_kernel(const AllReduce2RankView v, const uint4* __restrict__ in, uint4* out,
+                  uint32_t n_u4, uint32_t rows) {
     __shared__ uint32_t s_code;
     const uint32_t block = blockIdx.x;
     const uint32_t t = threadIdx.x;
-    if (t == 0) s_code = ld_volatile_u32(&v.local->status);
+    auto* local = allreduce2_local(v);
+    if (t == 0) s_code = ar_ld_volatile_u32(&local->status);
     __syncthreads();
     if (s_code != 0u) return;
 
-    const uint32_t seq = v.local->ctr[block][0] + 1u;
+    const uint32_t seq = local->ctr[block][0] + 1u;
     const uint32_t slot = seq & 1u;
-    uint4* dst = v.data_peer + static_cast<std::size_t>(slot) * v.slot_u4;
-    const uint4* src = v.data_me + static_cast<std::size_t>(slot) * v.slot_u4;
 
-    for (uint32_t i = block * k_chunk_u4 + t; i < n_u4; i += k_stride_u4) dst[i] = in[i];
-    __syncthreads();
-    if (t == 0) {
-        uint64_t* flag = v.flags_peer + (static_cast<std::size_t>(slot) * k_max_blocks + block) * k_flag_stride_u64;
-        st_release_u64(flag, (static_cast<uint64_t>(rows) << 32) | seq);
-        uint32_t seen = 0;
-        s_code = wait_peer(v, block, slot, seq, rows, seen);
-        if (s_code != 0u) raise_fault(v, block, s_code, seq, seen, rows);
+    const uint32_t i0 = block * k_chunk_u4 + t;
+    const bool has0 = i0 < n_u4;
+    uint4 me0 = make_uint4(0u, 0u, 0u, 0u);
+    if (has0) {
+        me0 = in[i0];
+        allreduce2_push_u4(v, slot, i0, me0);
+        for (uint32_t i = i0 + k_stride_u4; i < n_u4; i += k_stride_u4) {
+            allreduce2_push_u4(v, slot, i, in[i]);
+        }
     }
+    __syncthreads();
+    if (t == 0) s_code = allreduce2_signal_and_wait(v, block, slot, seq, rows);
     __syncthreads();
     if (s_code != 0u) return;
 
-    for (uint32_t i = block * k_chunk_u4 + t; i < n_u4; i += k_stride_u4) {
-        const uint4 peer = k_volatile_recv ? ld_volatile_u4(src + i) : __ldcg(src + i);
-        out[i] = add_bf16x8(in[i], peer);
+    if (has0) {
+        const uint4 peer0 = allreduce2_pull_u4<k_volatile_recv>(v, slot, i0);
+        out[i0] = ar_add_bf16x8(me0, peer0);
+        for (uint32_t i = i0 + k_stride_u4; i < n_u4; i += k_stride_u4) {
+            const uint4 peer = allreduce2_pull_u4<k_volatile_recv>(v, slot, i);
+            out[i] = ar_add_bf16x8(in[i], peer);
+        }
     }
-    if (t == 0) v.local->ctr[block][0] = seq;
+    if (t == 0) local->ctr[block][0] = seq;
 }
 
 class DeviceGuard {
@@ -255,9 +133,11 @@ struct AllReduce2::Impl {
     std::optional<MappedHost> inbox_host[2];
     DeviceBuffer local[2];
     std::optional<MappedHost> host_fault;
-    RankView view[2]{};
+    AllReduce2RankView view[2]{};
 
-    HostFault* faults() const noexcept { return static_cast<HostFault*>(host_fault->data()); }
+    AllReduce2HostFault* faults() const noexcept {
+        return static_cast<AllReduce2HostFault*>(host_fault->data());
+    }
     std::byte* inbox_base(int r) const noexcept {
         return backend == AllReduceBackend::direct_p2p
                    ? static_cast<std::byte*>(inbox_dev[r].data())
@@ -271,7 +151,7 @@ struct AllReduce2::Impl {
 void AllReduce2::Impl::allocate() {
     for (int r = 0; r < 2; ++r) {
         DeviceGuard guard(dev[r]);
-        local[r] = DeviceBuffer(sizeof(Local));
+        local[r] = DeviceBuffer(sizeof(AllReduce2Local));
         if (backend == AllReduceBackend::direct_p2p) inbox_dev[r] = DeviceBuffer(inbox_bytes);
     }
     if (backend == AllReduceBackend::host_bounce) {
@@ -282,7 +162,7 @@ void AllReduce2::Impl::allocate() {
             }
         }
     }
-    host_fault = try_map(sizeof(HostFault) * 2, k_host_headroom_bytes);
+    host_fault = try_map(sizeof(AllReduce2HostFault) * 2, k_host_headroom_bytes);
     if (!host_fault) throw std::runtime_error("cuda::AllReduce2::create: fault page exceeds pin budget");
     if (backend == AllReduceBackend::direct_p2p) {
         enable_peer(dev[0], dev[1]);
@@ -294,11 +174,11 @@ void AllReduce2::Impl::allocate() {
 void AllReduce2::Impl::zero() {
     for (int r = 0; r < 2; ++r) {
         DeviceGuard guard(dev[r]);
-        CUDA_CHECK(cudaMemset(local[r].data(), 0, sizeof(Local)));
+        CUDA_CHECK(cudaMemset(local[r].data(), 0, sizeof(AllReduce2Local)));
         if (backend == AllReduceBackend::direct_p2p) {
-            CUDA_CHECK(cudaMemset(inbox_dev[r].data(), 0, k_data_offset_bytes));
+            CUDA_CHECK(cudaMemset(inbox_dev[r].data(), 0, k_allreduce_data_offset_bytes));
         } else {
-            std::memset(inbox_host[r]->data(), 0, k_data_offset_bytes);
+            std::memset(inbox_host[r]->data(), 0, k_allreduce_data_offset_bytes);
         }
     }
     std::memset(host_fault->data(), 0, host_fault->bytes());
@@ -315,15 +195,15 @@ void AllReduce2::Impl::bind(uint64_t timeout_ns) {
     for (int r = 0; r < 2; ++r) {
         std::byte* me = inbox_base(r);
         std::byte* peer = inbox_base(1 - r);
-        view[r] = RankView{
+        view[r] = AllReduce2RankView{
             .flags_me = reinterpret_cast<uint64_t*>(me),
             .flags_peer = reinterpret_cast<uint64_t*>(peer),
-            .data_me = reinterpret_cast<uint4*>(me + k_data_offset_bytes),
-            .data_peer = reinterpret_cast<uint4*>(peer + k_data_offset_bytes),
-            .abort_me = reinterpret_cast<uint32_t*>(me + k_abort_offset_bytes),
-            .abort_peer = reinterpret_cast<uint32_t*>(peer + k_abort_offset_bytes),
-            .local = static_cast<Local*>(local[r].data()),
-            .host = static_cast<HostFault*>(host_fault->device_ptr()),
+            .data_me = me + k_allreduce_data_offset_bytes,
+            .data_peer = peer + k_allreduce_data_offset_bytes,
+            .abort_me = reinterpret_cast<uint32_t*>(me + k_allreduce_abort_offset_bytes),
+            .abort_peer = reinterpret_cast<uint32_t*>(peer + k_allreduce_abort_offset_bytes),
+            .local = local[r].data(),
+            .host = host_fault->device_ptr(),
             .timeout_ns = timeout_ns,
             .slot_u4 = slot_u4,
             .rank = static_cast<uint32_t>(r),
@@ -370,7 +250,7 @@ AllReduce2 AllReduce2::create(int dev_a, int dev_b, const AllReduceOptions& opti
     impl.dev[1] = dev_b;
     impl.max_rows = options.max_rows;
     impl.hidden = options.hidden;
-    impl.inbox_bytes = k_data_offset_bytes + 2 * slot_bytes;
+    impl.inbox_bytes = k_allreduce_data_offset_bytes + 2 * slot_bytes;
     impl.allocate();
     impl.bind(options.timeout_ns);
     return out;
@@ -392,16 +272,17 @@ void AllReduce2::enqueue(int rank, const uint16_t* in_bf16, uint16_t* out_bf16, 
     }
     const uint32_t n_u4 = static_cast<uint32_t>(
         static_cast<std::size_t>(rows) * static_cast<std::size_t>(impl.hidden) * 2 / sizeof(uint4));
-    const uint32_t blocks = std::min<uint32_t>(k_max_blocks, (n_u4 + k_chunk_u4 - 1) / k_chunk_u4);
+    const uint32_t blocks =
+        std::min<uint32_t>(k_allreduce_max_blocks, (n_u4 + k_chunk_u4 - 1) / k_chunk_u4);
     DeviceGuard guard(impl.dev[rank]);
     const auto* in = reinterpret_cast<const uint4*>(in_bf16);
     auto* out = reinterpret_cast<uint4*>(out_bf16);
     if (impl.backend == AllReduceBackend::direct_p2p) {
-        allreduce2_kernel<false><<<blocks, k_threads, 0, stream>>>(impl.view[rank], in, out, n_u4,
-                                                                   static_cast<uint32_t>(rows));
+        allreduce2_kernel<false><<<blocks, k_allreduce_threads, 0, stream>>>(
+            impl.view[rank], in, out, n_u4, static_cast<uint32_t>(rows));
     } else {
-        allreduce2_kernel<true><<<blocks, k_threads, 0, stream>>>(impl.view[rank], in, out, n_u4,
-                                                                  static_cast<uint32_t>(rows));
+        allreduce2_kernel<true><<<blocks, k_allreduce_threads, 0, stream>>>(
+            impl.view[rank], in, out, n_u4, static_cast<uint32_t>(rows));
     }
     CUDA_CHECK(cudaGetLastError());
 }
@@ -409,13 +290,13 @@ void AllReduce2::enqueue(int rank, const uint16_t* in_bf16, uint16_t* out_bf16, 
 AllReduceReport AllReduce2::poll() const noexcept {
     AllReduceReport report;
     if (impl_ == nullptr) return report;
-    const HostFault* faults = impl_->faults();
+    const AllReduce2HostFault* faults = impl_->faults();
     for (int pass = 0; pass < 2; ++pass) {
         for (int r = 0; r < 2; ++r) {
             const volatile uint32_t* code_ptr = &faults[r].code;
             const uint32_t code = *code_ptr;
             if (code == 0u) continue;
-            const bool is_abort = code == code_of(AllReduceFault::peer_abort);
+            const bool is_abort = code == allreduce_code_of(AllReduceFault::peer_abort);
             if (pass == 0 && is_abort) continue;
             std::atomic_thread_fence(std::memory_order_acquire);
             report.code = static_cast<AllReduceFault>(code);
@@ -442,6 +323,13 @@ void AllReduce2::check() const {
 void AllReduce2::recover() {
     if (impl_ == nullptr) throw std::logic_error("cuda::AllReduce2::recover: empty instance");
     impl_->zero();
+}
+
+AllReduce2RankView AllReduce2::rank_view(int rank) const {
+    if (impl_ == nullptr || rank < 0 || rank > 1) {
+        throw std::out_of_range("cuda::AllReduce2::rank_view");
+    }
+    return impl_->view[rank];
 }
 
 int AllReduce2::device(int rank) const {

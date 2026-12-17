@@ -73,7 +73,7 @@ Q8Scratch q8_1_scratch(Stream stream);
 
 bool can_prepare_q8_1(const weights::Dense& w, int m) noexcept;
 
-bool supports_inline_k512_q8_split(const weights::Dense& w, int m) noexcept;
+bool supports_inline_small_k_q8_split(const weights::Dense& w, int m) noexcept;
 
 void prepare_q8_1(const void* x_bf16, int m, int cols, bool needs_sum, Stream stream);
 
