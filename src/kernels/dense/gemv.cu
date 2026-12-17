@@ -4875,9 +4875,10 @@ bool supports_gemv(const weights::Dense& w, int rows) noexcept {
                         w.format == weights::DenseFormat::fp8 ||
                         w.format == weights::DenseFormat::int8;
     if (!native) return true;
-    return w.cols == 256 || w.cols == 512 || w.cols == 2048 || w.cols == 2304 ||
-           w.cols == 3072 || w.cols == 4096 || w.cols == 6144 || w.cols == 6912 ||
-           w.cols == 8192 || w.cols == 9216 || w.cols == 10240;
+    return w.cols == 128 || w.cols == 256 || w.cols == 512 || w.cols == 1024 ||
+           w.cols == 2048 || w.cols == 2304 || w.cols == 3072 || w.cols == 4096 ||
+           w.cols == 6144 || w.cols == 6912 || w.cols == 8192 || w.cols == 9216 ||
+           w.cols == 10240;
 }
 
 namespace {
@@ -4941,10 +4942,14 @@ void run_gemv(const void* x_bf16, int m, int k, const weights::Dense& w, float* 
         constexpr int MM = std::decay_t<decltype(mc)>::value;
         return GemvEpi<MM>{static_cast<const __nv_bfloat16*>(x_bf16), w.rows, out_f32, out_bf16};
     };
-    if (k == 256) {
+    if (k == 128) {
+        dispatch_gemv<128, 0, 2, 1, GemvEpi, false>(w, m, facts, paths, stream, make);
+    } else if (k == 256) {
         dispatch_gemv<256, 256, 2, 2, GemvEpi, false>(w, m, facts, paths, stream, make);
     } else if (k == 512) {
         dispatch_gemv<512, 256, 2, 4, GemvEpi, false>(w, m, facts, paths, stream, make);
+    } else if (k == 1024) {
+        dispatch_gemv<1024, 256, 4, 4, GemvEpi, false>(w, m, facts, paths, stream, make);
     } else if (k == 2048) {
         dispatch_gemv<2048, 256, 4, 4, GemvEpi, false>(w, m, facts, paths, stream, make);
     } else if (k == 2304) {

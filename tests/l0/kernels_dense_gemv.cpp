@@ -1835,6 +1835,18 @@ int main() {
             }
             ok &= test_gemv(ctx, rng, 1, 260, 8192, fmt);
             ok &= test_gemv(ctx, rng, 8, 260, 8192, fmt);
+            for (int k : {128, 1024}) {
+                for (int m : {1, 4, 8, 16}) {
+                    weights::Dense probe{};
+                    probe.rows = 2048;
+                    probe.cols = k;
+                    probe.format = fmt;
+                    SEPPIA_TEST_CHECK(dense::supports_gemv(probe, m));
+                    ok &= test_gemv_bf16(ctx, rng, m, 2048, k, fmt);
+                }
+            }
+            ok &= test_gemv(ctx, rng, 1, 2048, 128, fmt);
+            ok &= test_gemv(ctx, rng, 1, 2048, 1024, fmt);
         }
         for (int m : {1, 2, 4, 8}) ok &= test_router_softmax(ctx, rng, m, 2048, 256, 8, false);
         ok &= test_router_softmax(ctx, rng, 2, 2048, 256, 8, true);
