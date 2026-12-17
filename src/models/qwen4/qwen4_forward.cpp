@@ -1948,7 +1948,7 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const StageState& st, const L
             const kernels::dense::Q8Scratch q8 =
                 emit_q8 ? kernels::dense::q8_1_scratch(c.stream) : kernels::dense::Q8Scratch{};
             if (fuse_ar_hc) {
-                next_hc_q8_ready = kernels_q4::allreduce2_hc_post_combine(
+                next_hc_q8_ready = kernels_q4::allreduce_hc_post_combine(
                     ar_.rank_view(st.spec.rank), hc_state.data, moe_f32.data, nullptr,
                     shared_out.data, shared_gate.data, inject_w, next_norm_w, hc_norm_out.data,
                     tokens, hidden, hc_count, model_.rms_norm_eps, c.stream,
@@ -2168,7 +2168,7 @@ void Qwen4Runtime::run_layer(nn::Ctx& c, const StageState& st, int layer_idx,
                                     tokens <= 8 && tokens <= ar_.max_rows() && hidden == 2048 &&
                                     ar_.hidden() == 2048 && hc_count == 4;
             if (fuse_ar_hc) {
-                hc_q8_valid = kernels_q4::allreduce2_hc_post_combine(
+                hc_q8_valid = kernels_q4::allreduce_hc_post_combine(
                     ar_.rank_view(st.spec.rank), hc_state.data, nullptr, attn_out.data, nullptr,
                     nullptr, inj.data, lw.hc_mlp.norm, hc_norm.data, tokens, hidden, hc_count,
                     model_.rms_norm_eps, c.stream, emit_mlp_q8 ? q8.qs : nullptr,

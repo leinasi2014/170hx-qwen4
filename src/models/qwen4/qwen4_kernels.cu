@@ -703,26 +703,27 @@ hc_post_combine_hc4_vec8_kernel(Bf16x8* __restrict__ hc_state, const float4* __r
         pol);
 }
 
-template <bool WithGatedShared, bool WithNorm>
+template <int Ranks, bool WithGatedShared, bool WithNorm>
 __global__ void __launch_bounds__(k_threads)
-allreduce2_hc_post_combine_hc4_vec8_kernel(const cuda::AllReduce2RankView ar_view,
-                                           Bf16x8* __restrict__ hc_state,
-                                           const float4* __restrict__ block_f32,
-                                           const Bf16x8* __restrict__ block_bf16,
-                                           const Bf16x8* __restrict__ shared_out,
-                                           const __nv_bfloat16* __restrict__ shared_gate_logit,
-                                           const float* __restrict__ inject_w,
-                                           const float4* __restrict__ next_norm_w,
-                                           Bf16x8* __restrict__ hc_norm_out, uint32_t rows,
-                                           int hidden, float eps, int32_t* __restrict__ q8_qs,
-                                           float2* __restrict__ q8_ds) {
+allreduce_hc_post_combine_hc4_vec8_kernel(const cuda::AllReduceRankView ar_view,
+                                          Bf16x8* __restrict__ hc_state,
+                                          const float4* __restrict__ block_f32,
+                                          const Bf16x8* __restrict__ block_bf16,
+                                          const Bf16x8* __restrict__ shared_out,
+                                          const __nv_bfloat16* __restrict__ shared_gate_logit,
+                                          const float* __restrict__ inject_w,
+                                          const float4* __restrict__ next_norm_w,
+                                          Bf16x8* __restrict__ hc_norm_out, uint32_t rows,
+                                          int hidden, float eps, int32_t* __restrict__ q8_qs,
+                                          float2* __restrict__ q8_ds) {
     static_assert(k_threads == cuda::k_allreduce_threads);
+    static_assert(Ranks == 2 || Ranks == 4);
     __shared__ uint32_t s_code;
 
     const uint32_t block = blockIdx.x;
     const int t = static_cast<int>(block);
     const int tid = static_cast<int>(threadIdx.x);
-    auto* local = cuda::allreduce2_local(ar_view);
+    auto* local = cuda::allreduce_local(ar_view);
     if (tid == 0) s_code = cuda::ar_ld_volatile_u32(&local->status);
     __syncthreads();
     if (s_code != 0u) return;
@@ -757,15 +758,15 @@ allreduce2_hc_post_combine_hc4_vec8_kernel(const cuda::AllReduce2RankView ar_vie
     }
 
     const uint4 me = bf16x8_to_u4(me_bf16);
-    cuda::allreduce2_push_u4(ar_view, slot, idx, me);
+    cuda::allreduce_push_u4<Ranks>(ar_view, slot, idx, me);
     __syncthreads();
-    if (tid == 0) s_code = cuda::allreduce2_signal_and_wait(ar_view, block, slot, seq, rows);
+    if (tid == 0) s_code = cuda::allreduce_signal_and_wait<Ranks>(ar_view, block, slot, seq, rows);
     __syncthreads();
     if (s_code != 0u) return;
 
-    const uint4 peer = cuda::allreduce2_pull_u4<false>(ar_view, slot, idx);
+    const uint4 sum_u4 = cuda::allreduce_pull_and_sum_u4<Ranks, false>(ar_view, slot, idx, me);
     if (tid == 0) local->ctr[block][0] = seq;
-    const Bf16x8 blk = u4_to_bf16x8(cuda::ar_add_bf16x8(me, peer));
+    const Bf16x8 blk = u4_to_bf16x8(sum_u4);
 
     hc_post_combine_hc4_vec8_finish<WithNorm, seppia::kernels::l2::Evict::none>(
         hc_state, blk, inject_w, next_norm_w, hc_norm_out, t, tid, n_vec, hidden, eps, q8_qs, q8_ds,
@@ -3115,35 +3116,74 @@ bool hc_post_combine(__nv_bfloat16* hc_state, const float* block_f32,
         next_norm_w, hc_norm_out, tokens, hidden, hc_count, eps, stream, q8_qs, q8_ds);
 }
 
-bool allreduce2_hc_post_combine(const cuda::AllReduce2RankView& ar_view, __nv_bfloat16* hc_state,
-                                const float* block_f32, const __nv_bfloat16* block_bf16,
-                                const __nv_bfloat16* shared_out,
-                                const __nv_bfloat16* shared_gate_logit, const float* inject_w,
-                                const float* next_norm_w, __nv_bfloat16* hc_norm_out, int tokens,
-                                int hidden, int hc_count, float eps, cudaStream_t stream,
-                                int32_t* q8_qs, float* q8_ds) {
+template <int Ranks>
+void launch_allreduce_hc_post_combine(const cuda::AllReduceRankView& ar_view, Bf16x8* hc_v,
+                                      const float4* bf32_v, const Bf16x8* b16_v,
+                                      const Bf16x8* sh_v, const __nv_bfloat16* shared_gate_logit,
+                                      const float* inject_w, const float4* nw_v, Bf16x8* hn_v,
+                                      uint32_t rows_u32, int hidden, float eps, int32_t* qs_p,
+                                      float2* ds_p, bool has_shared, bool with_norm,
+                                      cudaStream_t stream) {
+    const unsigned grid = rows_u32;
+    if (has_shared) {
+        if (with_norm) {
+            allreduce_hc_post_combine_hc4_vec8_kernel<Ranks, true, true>
+                <<<grid, k_threads, 0, stream>>>(ar_view, hc_v, bf32_v, b16_v, sh_v,
+                                                 shared_gate_logit, inject_w, nw_v, hn_v, rows_u32,
+                                                 hidden, eps, qs_p, ds_p);
+        } else {
+            allreduce_hc_post_combine_hc4_vec8_kernel<Ranks, true, false>
+                <<<grid, k_threads, 0, stream>>>(ar_view, hc_v, bf32_v, b16_v, sh_v,
+                                                 shared_gate_logit, inject_w, nw_v, hn_v, rows_u32,
+                                                 hidden, eps, qs_p, ds_p);
+        }
+    } else if (with_norm) {
+        allreduce_hc_post_combine_hc4_vec8_kernel<Ranks, false, true>
+            <<<grid, k_threads, 0, stream>>>(ar_view, hc_v, bf32_v, b16_v, sh_v, shared_gate_logit,
+                                             inject_w, nw_v, hn_v, rows_u32, hidden, eps, qs_p,
+                                             ds_p);
+    } else {
+        allreduce_hc_post_combine_hc4_vec8_kernel<Ranks, false, false>
+            <<<grid, k_threads, 0, stream>>>(ar_view, hc_v, bf32_v, b16_v, sh_v, shared_gate_logit,
+                                             inject_w, nw_v, hn_v, rows_u32, hidden, eps, qs_p,
+                                             ds_p);
+    }
+}
+
+bool allreduce_hc_post_combine(const cuda::AllReduceRankView& ar_view, __nv_bfloat16* hc_state,
+                               const float* block_f32, const __nv_bfloat16* block_bf16,
+                               const __nv_bfloat16* shared_out,
+                               const __nv_bfloat16* shared_gate_logit, const float* inject_w,
+                               const float* next_norm_w, __nv_bfloat16* hc_norm_out, int tokens,
+                               int hidden, int hc_count, float eps, cudaStream_t stream,
+                               int32_t* q8_qs, float* q8_ds) {
     if (tokens <= 0) return false;
     const bool has_shared = (shared_out != nullptr);
     const bool block_is_f32 = (block_f32 != nullptr);
     const bool with_norm = (next_norm_w != nullptr && hc_norm_out != nullptr);
-    SEPPIA_CHECK(ar_view.data_me != nullptr && ar_view.data_peer != nullptr &&
-                     ar_view.local != nullptr,
-                 "qwen4::allreduce2_hc_post_combine: invalid AllReduce2RankView");
+    SEPPIA_CHECK(ar_view.num_ranks == 2u || ar_view.num_ranks == 4u,
+                 "qwen4::allreduce_hc_post_combine: unsupported rank count");
+    SEPPIA_CHECK(ar_view.local != nullptr,
+                 "qwen4::allreduce_hc_post_combine: invalid AllReduceRankView");
+    for (uint32_t p = 0; p + 1u < ar_view.num_ranks; ++p) {
+        SEPPIA_CHECK(ar_view.data_me[p] != nullptr && ar_view.data_peer[p] != nullptr,
+                     "qwen4::allreduce_hc_post_combine: missing peer data in AllReduceRankView");
+    }
     SEPPIA_CHECK(tokens <= 8 && tokens <= cuda::k_allreduce_max_blocks,
-                 "qwen4::allreduce2_hc_post_combine: tokens out of range");
+                 "qwen4::allreduce_hc_post_combine: tokens out of range");
     SEPPIA_CHECK(hidden == 8 * k_threads && hc_count == 4,
-                 "qwen4::allreduce2_hc_post_combine: requires hidden=2048 hc_count=4");
+                 "qwen4::allreduce_hc_post_combine: requires hidden=2048 hc_count=4");
     SEPPIA_CHECK(static_cast<std::size_t>(tokens) * static_cast<std::size_t>(k_threads) <=
                      ar_view.slot_u4,
-                 "qwen4::allreduce2_hc_post_combine: tokens exceed allreduce slot capacity");
+                 "qwen4::allreduce_hc_post_combine: tokens exceed allreduce slot capacity");
     SEPPIA_CHECK(has_shared ? (block_is_f32 && shared_gate_logit != nullptr)
                             : (!block_is_f32 && block_bf16 != nullptr),
-                 "qwen4::allreduce2_hc_post_combine: invalid block/shared inputs");
+                 "qwen4::allreduce_hc_post_combine: invalid block/shared inputs");
     SEPPIA_CHECK(is_aligned_16(hc_state) &&
                      (has_shared ? (is_aligned_16(block_f32) && is_aligned_16(shared_out))
                                  : is_aligned_16(block_bf16)) &&
                      (!with_norm || (is_aligned_16(next_norm_w) && is_aligned_16(hc_norm_out))),
-                 "qwen4::allreduce2_hc_post_combine: unaligned pointer");
+                 "qwen4::allreduce_hc_post_combine: unaligned pointer");
 
     const bool emit_q8 = with_norm && (q8_qs != nullptr) && (q8_ds != nullptr);
     auto* hc_v = reinterpret_cast<Bf16x8*>(hc_state);
@@ -3154,31 +3194,16 @@ bool allreduce2_hc_post_combine(const cuda::AllReduce2RankView& ar_view, __nv_bf
     auto* hn_v = reinterpret_cast<Bf16x8*>(hc_norm_out);
     int32_t* qs_p = emit_q8 ? q8_qs : nullptr;
     auto* ds_p = emit_q8 ? reinterpret_cast<float2*>(q8_ds) : nullptr;
-    const unsigned grid = static_cast<unsigned>(tokens);
     const uint32_t rows_u32 = static_cast<uint32_t>(tokens);
 
-    if (has_shared) {
-        if (with_norm) {
-            allreduce2_hc_post_combine_hc4_vec8_kernel<true, true>
-                <<<grid, k_threads, 0, stream>>>(ar_view, hc_v, bf32_v, b16_v, sh_v,
-                                                 shared_gate_logit, inject_w, nw_v, hn_v, rows_u32,
-                                                 hidden, eps, qs_p, ds_p);
-        } else {
-            allreduce2_hc_post_combine_hc4_vec8_kernel<true, false>
-                <<<grid, k_threads, 0, stream>>>(ar_view, hc_v, bf32_v, b16_v, sh_v,
-                                                 shared_gate_logit, inject_w, nw_v, hn_v, rows_u32,
-                                                 hidden, eps, qs_p, ds_p);
-        }
-    } else if (with_norm) {
-        allreduce2_hc_post_combine_hc4_vec8_kernel<false, true>
-            <<<grid, k_threads, 0, stream>>>(ar_view, hc_v, bf32_v, b16_v, sh_v,
-                                             shared_gate_logit, inject_w, nw_v, hn_v, rows_u32,
-                                             hidden, eps, qs_p, ds_p);
+    if (ar_view.num_ranks == 4u) {
+        launch_allreduce_hc_post_combine<4>(ar_view, hc_v, bf32_v, b16_v, sh_v, shared_gate_logit,
+                                            inject_w, nw_v, hn_v, rows_u32, hidden, eps, qs_p, ds_p,
+                                            has_shared, with_norm, stream);
     } else {
-        allreduce2_hc_post_combine_hc4_vec8_kernel<false, false>
-            <<<grid, k_threads, 0, stream>>>(ar_view, hc_v, bf32_v, b16_v, sh_v,
-                                             shared_gate_logit, inject_w, nw_v, hn_v, rows_u32,
-                                             hidden, eps, qs_p, ds_p);
+        launch_allreduce_hc_post_combine<2>(ar_view, hc_v, bf32_v, b16_v, sh_v, shared_gate_logit,
+                                            inject_w, nw_v, hn_v, rows_u32, hidden, eps, qs_p, ds_p,
+                                            has_shared, with_norm, stream);
     }
     CUDA_CHECK(cudaGetLastError());
     return emit_q8;

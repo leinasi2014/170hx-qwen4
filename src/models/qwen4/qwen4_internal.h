@@ -939,7 +939,7 @@ class Qwen4Runtime final : public ModelRuntime {
     std::vector<cuda::PeerLink> links_;
     std::optional<cuda::PeerLink> vision_link_;
     mutable std::optional<cuda::PeerLink> tp_logit_link_;
-    cuda::AllReduce2 ar_;
+    cuda::AllReduce ar_;
     mutable ShardedUnembedState sharded_unembed_;
     mutable TpWorker tp_worker_;
     bool graphs_enabled_ = true;

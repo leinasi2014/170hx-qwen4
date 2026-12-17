@@ -5,9 +5,13 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <type_traits>
 
 namespace seppia::cuda {
+
+inline constexpr int k_max_tp_ranks = 4;
+inline constexpr int k_max_tp_peers = k_max_tp_ranks - 1;
 
 enum class AllReduceBackend : uint8_t {
     direct_p2p,
@@ -44,50 +48,51 @@ struct AllReduceReport {
     bool ok() const noexcept { return code == AllReduceFault::none; }
 };
 
-struct AllReduce2RankView {
-    uint64_t* flags_me = nullptr;
-    uint64_t* flags_peer = nullptr;
-    void* data_me = nullptr;
-    void* data_peer = nullptr;
+struct AllReduceRankView {
+    uint64_t* flags_me[k_max_tp_peers]{};
+    uint64_t* flags_peer[k_max_tp_peers]{};
+    void* data_me[k_max_tp_peers]{};
+    void* data_peer[k_max_tp_peers]{};
     uint32_t* abort_me = nullptr;
-    uint32_t* abort_peer = nullptr;
-    uint64_t* small_flags_me = nullptr;
-    uint64_t* small_flags_peer = nullptr;
-    void* small_data_me = nullptr;
-    void* small_data_peer = nullptr;
-    uint32_t* small_ack_me = nullptr;
-    uint32_t* small_ack_peer = nullptr;
+    uint32_t* abort_peer[k_max_tp_peers]{};
+    uint64_t* small_flags_me[k_max_tp_peers]{};
+    uint64_t* small_flags_peer[k_max_tp_peers]{};
+    void* small_data_me[k_max_tp_peers]{};
+    void* small_data_peer[k_max_tp_peers]{};
+    uint32_t* small_ack_me[k_max_tp_peers]{};
+    uint32_t* small_ack_peer[k_max_tp_peers]{};
     void* local = nullptr;
     void* host = nullptr;
     uint64_t timeout_ns = 0;
     uint32_t slot_u4 = 0;
     uint32_t rank = 0;
+    uint32_t num_ranks = 0;
 };
 
-static_assert(std::is_trivially_copyable_v<AllReduce2RankView>);
-static_assert(!std::is_polymorphic_v<AllReduce2RankView>);
+static_assert(std::is_trivially_copyable_v<AllReduceRankView>);
+static_assert(!std::is_polymorphic_v<AllReduceRankView>);
 
 const char* name(AllReduceFault fault) noexcept;
 const char* name(AllReduceBackend backend) noexcept;
 
-class AllReduce2 {
+class AllReduce {
   public:
-    AllReduce2() noexcept;
-    ~AllReduce2() noexcept;
+    AllReduce() noexcept;
+    ~AllReduce() noexcept;
 
-    AllReduce2(const AllReduce2&) = delete;
-    AllReduce2& operator=(const AllReduce2&) = delete;
-    AllReduce2(AllReduce2&&) noexcept;
-    AllReduce2& operator=(AllReduce2&&) noexcept;
+    AllReduce(const AllReduce&) = delete;
+    AllReduce& operator=(const AllReduce&) = delete;
+    AllReduce(AllReduce&&) noexcept;
+    AllReduce& operator=(AllReduce&&) noexcept;
 
-    static AllReduce2 create(int dev_a, int dev_b, const AllReduceOptions& options);
+    static AllReduce create(std::span<const int> devices, const AllReduceOptions& options);
 
     void enqueue(int rank, const uint16_t* in_bf16, uint16_t* out_bf16, int rows,
                  Stream stream) const;
-    void broadcast_from_rank0(int rank, const void* src_rank0, void* dst_rank1, std::size_t bytes,
+    void broadcast_from_rank0(int rank, const void* src_rank0, void* dst_peer, std::size_t bytes,
                               Stream stream) const;
-    void gather_to_rank0(int rank, const void* src_rank1, void* dst_rank0, std::size_t bytes,
-                         Stream stream) const;
+    void gather_to_rank0(int rank, const void* src_peer, void* dst_rank0,
+                         std::size_t bytes_per_rank, Stream stream) const;
 
     AllReduceReport poll() const noexcept;
     void check() const;
@@ -97,7 +102,8 @@ class AllReduce2 {
     bool is_p2p() const noexcept {
         return impl_ != nullptr && backend() == AllReduceBackend::direct_p2p;
     }
-    AllReduce2RankView rank_view(int rank) const;
+    AllReduceRankView rank_view(int rank) const;
+    int num_ranks() const noexcept;
     int device(int rank) const;
     int max_rows() const noexcept;
     int hidden() const noexcept;

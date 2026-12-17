@@ -215,7 +215,10 @@ Qwen4Runtime::Qwen4Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
             aro.backend = cuda::AllReduceBackend::direct_p2p;
             aro.allow_fallback = true;
         }
-        ar_ = cuda::AllReduce2::create(specs[0].device, specs[1].device, aro);
+        std::vector<int> tp_devs;
+        tp_devs.reserve(specs.size());
+        for (const StageSpec& sp : specs) tp_devs.push_back(sp.device);
+        ar_ = cuda::AllReduce::create(tp_devs, aro);
         tp_worker_.start();
     } else {
         for (std::size_t s = 0; s + 1 < specs.size(); ++s) {
