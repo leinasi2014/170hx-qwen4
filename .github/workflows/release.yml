@@ -10,8 +10,45 @@ permissions:
   contents: write
 
 jobs:
+  router:
+    name: Build Router (Linux + Windows)
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go toolchain
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: tools/seppia-router/go.mod
+          cache: false
+
+      - name: Test and cross-compile seppia-router
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd tools/seppia-router
+          go vet ./...
+          go test -race ./...
+          mkdir -p ../../dist/router-linux/bin ../../dist/router-win/bin
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o ../../dist/router-linux/bin/seppia-router .
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o ../../dist/router-win/bin/seppia-router.exe .
+          cd ../../dist
+          tar -czf seppia-router-linux-x86_64.tar.gz -C router-linux bin
+          (cd router-win && zip -q -r ../seppia-router-windows-x86_64.zip bin)
+          ls -lh seppia-router-linux-x86_64.tar.gz seppia-router-windows-x86_64.zip
+
+      - name: Upload router artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-router
+          path: |
+            dist/seppia-router-linux-x86_64.tar.gz
+            dist/seppia-router-windows-x86_64.zip
+          if-no-files-found: error
+
   build:
-    name: Build (${{ matrix.os_label }})
+    name: Build Engine (${{ matrix.os_label }})
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -25,6 +62,14 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Free disk space on Linux runner
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h
 
       - name: Run static perf-lint (--strict)
         if: runner.os == 'Linux'
@@ -53,6 +98,7 @@ jobs:
           echo "CXX=g++-13" >> "$GITHUB_ENV"
           echo "CUDAHOSTCXX=g++-13" >> "$GITHUB_ENV"
           echo "CUDACXX=/usr/local/cuda-12.8/bin/nvcc" >> "$GITHUB_ENV"
+          echo "CMAKE_GENERATOR=Ninja" >> "$GITHUB_ENV"
 
       - name: Install Windows CUDA 12.8.1 Toolkit
         if: runner.os == 'Windows'
@@ -76,7 +122,22 @@ jobs:
         with:
           arch: x64
 
-      - name: Configure CMake (fatbin sm_80;sm_86;sm_89;sm_120)
+      - name: Configure Windows CMake environment
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          "CC=cl" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "CXX=cl" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "CMAKE_GENERATOR=Ninja" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Run CPU unit test workflow
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake --workflow --preset cpu-tests
+          rm -rf build-cpu
+
+      - name: Configure CMake (fatbin sm_80;sm_86;sm_89;sm_120, CLI only)
         shell: bash
         run: |
           set -euo pipefail
@@ -95,21 +156,15 @@ jobs:
           cmake -S . -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_CUDA_ARCHITECTURES="80;86;89;120" \
-            -DSEPPIA_BUILD_TESTS=ON \
+            -DSEPPIA_BUILD_TESTS=OFF \
             -DSEPPIA_BUILD_CLI=ON \
             ${EXTRA_FLAGS[@]+"${EXTRA_FLAGS[@]}"}
 
-      - name: Build CLI and test binaries
+      - name: Build seppia CLI binary
         shell: bash
         run: |
           set -euo pipefail
-          cmake --build build --parallel
-
-      - name: Run CPU unit tests
-        shell: bash
-        run: |
-          set -euo pipefail
-          ctest --test-dir build --output-on-failure -L cpu
+          cmake --build build --target seppia --parallel
 
       - name: Install and verify portable Linux artifacts
         if: runner.os == 'Linux'
@@ -117,9 +172,10 @@ jobs:
         run: |
           set -euo pipefail
           cmake --install build --prefix stage
-          mkdir -p stage/lib
+          mkdir -p stage/lib stage/configs
           cp -L /usr/local/cuda-12.8/targets/x86_64-linux/lib/libcudart.so.12 stage/lib/
           cp -L /usr/local/cuda-12.8/targets/x86_64-linux/lib/libcublasLt.so.12 stage/lib/
+          cp configs/qwen4-cognitive-patch.txt stage/configs/
           env -u LD_LIBRARY_PATH ./stage/bin/seppia --help 2>&1 | grep -qi "usage:"
           ldd ./stage/bin/seppia
           if ldd ./stage/bin/seppia | grep -E "not found|/usr/local/cuda|libcuda\.so"; then
@@ -131,7 +187,7 @@ jobs:
             exit 1
           fi
           mkdir -p dist
-          tar -czf dist/seppia-linux-x86_64.tar.gz -C stage bin lib
+          tar -czf dist/seppia-linux-x86_64.tar.gz -C stage bin lib configs
 
       - name: Install and verify portable Windows artifacts
         if: runner.os == 'Windows'
@@ -139,14 +195,16 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           cmake --install build --prefix stage
+          New-Item -ItemType Directory -Force -Path stage\configs | Out-Null
           Copy-Item "$env:CUDA_PATH\bin\cudart64_12.dll" stage\bin\
           Copy-Item "$env:CUDA_PATH\bin\cublasLt64_12.dll" stage\bin\
+          Copy-Item configs\qwen4-cognitive-patch.txt stage\configs\
           $helpOut = (& .\stage\bin\seppia.exe --help 2>&1 | Out-String)
           if ($LASTEXITCODE -ne 0 -or $helpOut -notmatch "usage:") {
             throw "seppia.exe --help failed (exit $LASTEXITCODE): $helpOut"
           }
           New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Compress-Archive -Path stage\bin -DestinationPath dist\seppia-windows-x86_64.zip -Force
+          Compress-Archive -Path stage\bin,stage\configs -DestinationPath dist\seppia-windows-x86_64.zip -Force
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
@@ -157,7 +215,7 @@ jobs:
 
   release:
     name: Package SHA256SUMS & Publish Release
-    needs: build
+    needs: [build, router]
     runs-on: ubuntu-22.04
     steps:
       - name: Download all artifacts

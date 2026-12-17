@@ -7,14 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Fixed
-- Sized Qwen4 INT8 Hyper-Connection split accumulators and counters for all 64 rows supported by the kernel. Since `245cab5`, a single decode slot reserved only eight rows. Short prefills and the last chunk of a long prompt could overwrite adjacent GPU memory and trigger repeated output. The fix preserves prefix reuse.
-- Corrected the lifetime of a recorded request in the Anthropic protocol test.
+## [0.4.0] - 2026-12-17
 
 ### Added
-- Added a [four-turn GPU regression check](scripts/check_qwen4_short_prefill.py) for single-slot Qwen4 workers. It checks the answer, finish reason and number of newly prefilled tokens.
-- Added `--decode-idle-timeout` to limit silence after the first generated token independently of the total request deadline. Both limits default to zero.
-- Exposed reasoning token counts in Chat Completions usage and added repetition diagnostics. A request fails with `reasoning_loop` only when all output so far is reasoning and the same token occurs 4,352 times consecutively. Longer repeating patterns only trigger a warning.
+- **Wave-3A & Wave-3B Lossless Engine and SM80 Kernel Upgrades (`714db4c`):**
+  - Exact `{1, 2, 3, 4, 8}` static CUDA Graph batch buckets (`bucket_batch_size`, `batch_draft_cap`: `B=1->7, B=2->3, B=3->2, B=4->1, B=8->0`), eliminating 25% wasted slot padding on 64 GiB `1M seal4` `--max-batch 3` deployments (`+20.1%` single-GPU `B=3` ABBA aggregate throughput: `399.0 -> 479.1 tok/s`, post-cleanup confirm `483.1 tok/s`).
+  - Graphed batched `DFlash2` commit and draft-wave execution backed by `model::GraphCache` and `model::capture_or_replay` with `draft_cap` threading, causal `eff_blk` shrinking, device-side per-slot `slot_cap` clamping, `drain_desc_rings()` lifecycle cleanup, and `draft_topk_fallback` telemetry alerts.
+  - `M=2..8` fused `Q8_0_split` MoE `up -> act_q8 -> down` (`moe_up_q8_split_multi_preq_kernel` / `down.cu`) eliminating BF16 intermediate round-trips during speculative verify and batched decode (`0 B` stack/local, `0` SASS `STL`/`LDL` on `sm_80`).
+  - `TP=1` greedy `HeadMode::fused_argmax` (`kernels_q4::reduce_topk1_argmax`) with inline `GemvTopkPenalty` support and full-logits fallback for non-greedy sampling or forced tokens.
+  - Cross-platform `TCP_NODELAY` on HTTP/SSE serve sockets (`src/serve/http.cpp`).
+- **Wave-2 `SealKV (seal4)` Default, `TP=2`/`TP=4` Direct-P2P & `< 2 KB` Distributed Sampling:**
+  - Switched `Qwen4` default KV format to lossless 4-bit K / 4-bit V `seal4` (`5.89 GiB` per `1M` slot) with verified `0.0%` forgetting (`19/19` across `14.8K -> 832.4K`) and `100%` cross-file multi-hop reasoning IQ (`15/15` across `66.6K -> 681.8K`, thinking ON; combined `34/34`).
+  - 1-shot Direct-P2P `TP=2`/`TP=4` AllReduce with `< 2 KB` sharded Top-K / Gumbel-max distributed sampling (`sharded_topk_from_logits`, `sharded_topk_sample_step1`, `sharded_topk_verify_decide`), `SharedAuxMode` dual-stream MoE overlap, `H4 + H6` cooperative shared-prefix forking (`8-9x` aggregate speedup, `36x` TTFT reduction on `C=8` 16K forks), and `H5` deferred fused GDN commit.
+- **`tools/seppia-router` Multi-Slot Overhaul (`0ac4f77`):**
+  - Full `max_batch` / `running_slots` slot awareness, multi-slot `vramSlots` LRU tracking (`leafHash`, `persisted`), `inflightPrefixes` concurrent `H4 + H6` shared-prefix coalescing, bounded keep-alive connection pool with 2-strike health hysteresis, `< 250 ms` stale-retry guard, per-host `ssdRestoreSems`, `toolsCanonCache` v1 SHA-256 canonicalization, zero-alloc streaming JSON unescaper (`6.58x` faster 120 KB prompt fingerprinting, `170x` fewer allocations), and compact `affinity.json` (`1.84x` faster persistence).
+  - Verified live on a 5-GPU all-`TP=1` (`CMP 170HX 64GB`, `1M seal4`, `--max-batch 3`) cluster at **`2,141.8 tok/s`** across 15 simultaneous agents (`152.8 tok/s` median/agent, `20 ms` median TTFT, `15/15 vram_hot`).
+- **Operational Controls, Cognitive Patch & Bilingual Docs:**
+  - Added `--decode-idle-timeout`, reasoning token counts in Chat Completions usage, `reasoning_loop` guardrails, updated `configs/qwen4-cognitive-patch.txt` for `Swift-Qwen4-35B-A3B`, renamed repository to `170hx-qwen4`, and published English (default) and Simplified Chinese (`README.zh-CN.md`) documentation with before-vs-after benchmark posters.
+  - Added a [four-turn GPU regression check](scripts/check_qwen4_short_prefill.py) for single-slot Qwen4 workers.
+
+### Fixed
+- Sized Qwen4 INT8 Hyper-Connection split accumulators and counters for all 64 rows supported by the kernel, preventing short-prefill overwrites while preserving prefix reuse.
+- Corrected the lifetime of a recorded request in the Anthropic protocol test.
+- Removed 6 dead legacy non-`_dev` batched `DFlash2` wrappers and zeroed `dequant_fallback` (`4,432 -> 0` on `TP=4`).
 
 ## [0.3.0] - 2026-12-08
 
@@ -64,7 +79,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Native `DFlash2`, `DSpark`, and zero-VRAM suffix-tree speculative decoding with CUDA Graph decode/verify replay.
 - Built-in OpenAI-compatible HTTP server, web chat UI, `[seppia:perf]` fast-path telemetry, and zero-exemption `scripts/perf_lint.py --strict` CI gate.
 
-[Unreleased]: https://github.com/leinasi2014/170hx-seppia-mflashkv-qwen4/compare/v0.3.0...main
-[0.3.0]: https://github.com/leinasi2014/170hx-seppia-mflashkv-qwen4/compare/v0.2.0...v0.3.0
-[0.2.0]: https://github.com/leinasi2014/170hx-seppia-mflashkv-qwen4/compare/v0.1.0...v0.2.0
-[0.1.0]: https://github.com/leinasi2014/170hx-seppia-mflashkv-qwen4/releases/tag/v0.1.0
+[Unreleased]: https://github.com/leinasi2014/170hx-qwen4/compare/v0.4.0...main
+[0.4.0]: https://github.com/leinasi2014/170hx-qwen4/compare/v0.3.0...v0.4.0
+[0.3.0]: https://github.com/leinasi2014/170hx-qwen4/compare/v0.2.0...v0.3.0
+[0.2.0]: https://github.com/leinasi2014/170hx-qwen4/compare/v0.1.0...v0.2.0
+[0.1.0]: https://github.com/leinasi2014/170hx-qwen4/releases/tag/v0.1.0
