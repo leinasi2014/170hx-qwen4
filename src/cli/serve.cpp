@@ -234,10 +234,14 @@ int serve(int argc, char** argv) {
         srv_opts.decode_idle_timeout_s = decode_idle_timeout_s;
         srv_opts.reasoning_loop_policy = *parsed_loop_policy;
         srv_opts.loop_recovery_bridge = *parsed_loop_bridge;
+        const auto close_ids = fmt.close_thinking_ids();
         log::info("serve: on_reasoning_loop=" +
                   std::string(serve::name_of(srv_opts.reasoning_loop_policy)) +
                   " loop_recovery_bridge=" +
-                  std::string(serve::name_of(srv_opts.loop_recovery_bridge)));
+                  std::string(serve::name_of(srv_opts.loop_recovery_bridge)) +
+                  " close_thinking_tokens=" + std::to_string(close_ids.size()) +
+                  " close_thinking_source=" +
+                  (fmt.close_thinking_from_template() ? "template" : "fallback"));
         srv_opts.model_id = model_id;
         srv_opts.append_system_prompt = std::move(append_system_prompt);
         serve::SamplingDefaults sampling_defaults =

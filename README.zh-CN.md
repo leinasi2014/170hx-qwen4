@@ -437,7 +437,7 @@ fast = client.chat.completions.create(
 
 长任务用量与防护说明：
 - Chat Completions 在 `usage.completion_tokens_details.reasoning_tokens` 返回推理 token 计数（已含于 `completion_tokens`）；流式请求需传 `stream_options.include_usage=true`。
-- 服务端采用 `2048`-token 滑动环形检测器，每 `64` 个 token 检查周期 `1..256` 的精确复读：思考区连续精确复读达 `1024` token（周期 `1..128`）或 `1536` token（周期 `129..256`）即触发处理；默认 `--on-reasoning-loop=recover` 会在同一 Job 与同一槽位上执行单次原子回退，回滚至干净思考边界并注入原生思考结束序列转入正文/工具调用，同时保留原始提示词检查点不破坏下轮 KV 命中（非流式响应附加 `X-Seppia-Loop-Recovered: 1` 响应头，统计计数见 `/v1/stats`）。使用 `--on-reasoning-loop=abort` 或恢复后发生复发（重入思考、空答或 `512`-token 正文复读）时立即中止并返回 `reasoning_loop` / `repetition_loop`；普通正文区多词短语/句子复读（周期 `8..256` 且单周期含 `>= 4` 个不同 token）达 `2048` token 时自动中止并返回 `repetition_loop`。
+- 服务端采用 `2048`-token 滑动环形检测器，每 `64` 个 token 检查周期 `1..256` 的精确复读：思考区连续精确复读达 `1024` token（周期 `1..128`）或 `1536` token（周期 `129..256`）即触发处理；默认 `--on-reasoning-loop=recover` 会在同一 Job 与同一槽位上执行单次原子回退，回滚至干净思考边界并注入原生思考结束序列转入正文/工具调用，同时保留原始提示词检查点不破坏下轮 KV 命中（非流式响应附加 `X-Seppia-Loop-Recovered: 1` 响应头，统计计数见 `/v1/stats`；Responses SSE 流中的 `reasoning_text.done`、`output_item.done`、`response.completed` 与 `ResponsesStore` 均写入清洗后的思考前缀）。使用 `--on-reasoning-loop=abort` 或恢复后发生复发（重入思考、空答或 `512`-token 正文复读）时立即中止并返回 `reasoning_loop` / `repetition_loop`；普通正文区多词短语/句子复读（周期 `8..256` 且单周期含 `>= 4` 个不同 token）达 `2048` token 时自动中止并返回 `repetition_loop`。
 
 ---
 

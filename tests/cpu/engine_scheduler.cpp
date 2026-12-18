@@ -898,6 +898,40 @@ void test_sequential_run_job_rebase_parity() {
     SEPPIA_TEST_EQ(calls.size(), std::size_t{2});
     SEPPIA_TEST_EQ(calls[0].stable_prefix_tokens, 0);
     SEPPIA_TEST_EQ(calls[1].stable_prefix_tokens, 2);
+
+    {
+        FakeConfig stop_cfg;
+        stop_cfg.max_batch = 1;
+        stop_cfg.continuous_batch = false;
+        stop_cfg.chunk_tokens = 1;
+        stop_cfg.token_delay_s = 0.005;
+        stop_cfg.default_tokens = {31, 32, 999};
+
+        std::atomic<int> stop_finished_cb{0};
+        FakeEngine stop_engine(std::move(stop_cfg));
+        Scheduler stop_sched(
+            stop_engine, {999}, 1,
+            [&](const Job&, const GenerateStats&, std::span<const int32_t>) {
+                stop_finished_cb.fetch_add(1, std::memory_order_relaxed);
+            });
+
+        auto stop_job = std::make_shared<Job>(std::vector<int32_t>{8, 9}, 16, Sampling{},
+                                              std::vector<PromptImage>{}, "seq-stop-prompt");
+        SEPPIA_TEST_CHECK(stop_sched.submit(stop_job));
+
+        std::vector<int32_t> seen;
+        for (;;) {
+            const JobBatch b = stop_job->take(std::chrono::seconds(2));
+            for (const int32_t tok : b.tokens) {
+                seen.push_back(tok);
+                if (tok == 999) stop_job->stop();
+            }
+            if (b.end) break;
+        }
+        SEPPIA_TEST_EQ(seen.size(), std::size_t{3});
+        SEPPIA_TEST_EQ(seen.back(), 999);
+        SEPPIA_TEST_EQ(stop_finished_cb.load(), 1);
+    }
 }
 
 }

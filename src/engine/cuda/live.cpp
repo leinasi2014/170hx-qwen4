@@ -348,11 +348,7 @@ class LiveEngine final : public Engine {
 
         const auto t_req = std::chrono::steady_clock::now();
         const SlotPool::AcquiredSlot acq = slot_pool_->acquire(prompt.ids);
-        if (prompt.stable_prefix_tokens > 0 && acq.reused_tokens < prompt.stable_prefix_tokens) {
-            perf::state().note(
-                "loop_recovery_cold",
-                "loop recovery checkpoint shorter than stable prompt prefix; re-prefilling delta");
-        }
+        SlotPool::note_stable_reuse(prompt, acq.reused_tokens);
         const int slot = acq.slot;
         if (reused_tokens_out != nullptr) {
             reused_tokens_out->store(acq.reused_tokens, std::memory_order_release);

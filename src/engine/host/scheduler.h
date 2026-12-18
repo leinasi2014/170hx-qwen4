@@ -74,7 +74,8 @@ class Job {
     std::optional<Rebase> take_rebase();
     bool try_commit_retire();
     void mark_retiring();
-    void record_stats(const GenerateStats& stats, bool update_reused = true);
+    void record_stats(const GenerateStats& stats);
+    void record_rebased_stats(const GenerateStats& stats);
     void fail(std::string message);
     void finish();
 
@@ -90,7 +91,6 @@ class Job {
     std::optional<Clock::time_point> started_at_;
     std::optional<GenerateStats> stats_;
     bool retiring_ = false;
-    bool retired_ = false;
     bool end_ = false;
 };
 
@@ -123,6 +123,7 @@ class Scheduler {
     struct ActiveJob {
         std::shared_ptr<Job> job;
         int slot_handle = -1;
+        int prompt_tokens = 0;
         int emitted = 0;
         int budget = 0;
         bool rebased = false;
@@ -135,6 +136,8 @@ class Scheduler {
     void run_continuous_loop();
     void run_job(Job& job);
     void remove_active_job(const std::shared_ptr<Job>& job);
+    void commit_finish(Job& job, const GenerateStats& st, bool rebased,
+                       std::span<const int32_t> generated, bool cancelled) const;
     void notify_finished(const Job& job, const GenerateStats& st,
                          std::span<const int32_t> generated) const;
     static void emit_request_log(const Job& job, const GenerateStats& st);

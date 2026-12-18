@@ -76,6 +76,7 @@ struct FormatData {
   std::unordered_map<int32_t, int> content_kind;
   std::vector<int32_t> close_thinking_ids;
   int32_t close_thinking_token = -1;
+  bool close_thinking_from_template = false;
   std::unique_ptr<RenderCache> cache = std::make_unique<RenderCache>();
   std::unique_ptr<DriftMap> drift = std::make_unique<DriftMap>();
   std::array<std::vector<std::size_t>, 256> added_candidates{};
@@ -1021,8 +1022,15 @@ std::vector<int32_t> encode_prompt(const detail::FormatData& fmt, const std::str
   return ids;
 }
 
-std::vector<int32_t> derive_chatml_close_thinking(const detail::FormatData& data) {
-  if (data.think_end < 0) return {};
+struct CloseThinkingProbe {
+  std::vector<int32_t> ids;
+  bool from_template = false;
+};
+
+CloseThinkingProbe derive_close_thinking(const detail::FormatData& data,
+                                         std::string_view required_marker,
+                                         std::vector<int32_t> fallback) {
+  if (fallback.empty()) return {};
   if (data.has_template) {
     constexpr std::string_view k_probe_r = "SEPPIA_PROBE_REASON_X";
     constexpr std::string_view k_probe_c = "SEPPIA_PROBE_CONTENT_Y";
@@ -1044,19 +1052,19 @@ std::vector<int32_t> derive_chatml_close_thinking(const detail::FormatData& data
       if (p1 != std::string::npos) {
         const std::size_t sep_start = p1 + k_probe_r.size();
         const std::size_t p2 = rendered.find(k_probe_c, sep_start);
-        if (p2 != std::string::npos && p2 > sep_start && (p2 - sep_start) <= 32) {
+        if (p2 != std::string::npos && p2 > sep_start && (p2 - sep_start) <= 64) {
           const std::string_view sep(rendered.data() + sep_start, p2 - sep_start);
-          if (sep.find(k_think_close) != std::string_view::npos) {
+          if (sep.find(required_marker) != std::string_view::npos) {
             std::vector<int32_t> ids;
             data.tokenizer.encode_special(sep, ids, nullptr, 0);
-            if (!ids.empty()) return ids;
+            if (!ids.empty()) return CloseThinkingProbe{std::move(ids), true};
           }
         }
       }
     } catch (const std::exception&) {
     }
   }
-  return {data.think_end};
+  return CloseThinkingProbe{std::move(fallback), false};
 }
 
 }  // namespace
@@ -1187,7 +1195,11 @@ ChatFormat ChatFormat::from_parts(Tokenizer tokenizer, const std::string& chat_t
     if (data->think_start >= 0) data->content_kind[data->think_start] = 1;
     if (data->think_end >= 0) data->content_kind[data->think_end] = 2;
     data->close_thinking_token = data->think_end;
-    data->close_thinking_ids = derive_chatml_close_thinking(*data);
+    std::vector<int32_t> chatml_fallback;
+    if (data->think_end >= 0) chatml_fallback.push_back(data->think_end);
+    CloseThinkingProbe probe = derive_close_thinking(*data, k_think_close, std::move(chatml_fallback));
+    data->close_thinking_ids = std::move(probe.ids);
+    data->close_thinking_from_template = probe.from_template;
     return ChatFormat(std::move(data));
   }
   data->message_model = require_id(tok, k_message_model);
@@ -1206,7 +1218,10 @@ ChatFormat ChatFormat::from_parts(Tokenizer tokenizer, const std::string& chat_t
                         {require_id(tok, k_content_invoke_tool_text), 2},
                         {require_id(tok, k_content_invoke_tool_json), 3}};
   data->close_thinking_token = data->content_text;
-  data->close_thinking_ids = {data->content_text};
+  CloseThinkingProbe ink_probe = derive_close_thinking(
+      *data, k_content_text, {data->end_message, data->message_model, data->content_text});
+  data->close_thinking_ids = std::move(ink_probe.ids);
+  data->close_thinking_from_template = ink_probe.from_template;
   return ChatFormat(std::move(data));
 }
 
@@ -1431,6 +1446,10 @@ std::vector<int32_t> ChatFormat::close_thinking_ids() const { return data_->clos
 std::optional<int32_t> ChatFormat::close_thinking_token() const noexcept {
   if (data_->close_thinking_token < 0) return std::nullopt;
   return data_->close_thinking_token;
+}
+
+bool ChatFormat::close_thinking_from_template() const noexcept {
+  return data_->close_thinking_from_template;
 }
 
 std::string ChatFormat::decode(std::span<const int32_t> ids) const { return data_->tokenizer.decode_lossy(ids); }

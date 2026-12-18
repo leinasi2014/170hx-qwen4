@@ -8,7 +8,9 @@
 
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -45,7 +47,22 @@ struct LoopRecoveryCounters {
     std::atomic<uint64_t> attempted{0};
     std::atomic<uint64_t> recovered{0};
     std::atomic<uint64_t> relapsed{0};
+    std::atomic<uint64_t> abandoned{0};
     std::atomic<uint64_t> skipped{0};
+};
+
+struct RecoveryContext {
+    const text::ChatFormat& fmt;
+    ReasoningLoopPolicy policy = ReasoningLoopPolicy::recover;
+    LoopRecoveryBridge bridge = LoopRecoveryBridge::adaptive;
+    std::span<const int32_t> close_thinking_ids;
+    std::optional<int32_t> close_thinking_token;
+    std::span<const int32_t> bridge_en_ids;
+    std::span<const int32_t> bridge_zh_ids;
+    int max_ctx_tokens = 0;
+    int max_replay_tokens = 16384;
+    LoopRecoveryCounters& counters;
+    std::function<void(const std::string&)> on_rebase_reasoning;
 };
 
 struct ServerOptions {
@@ -93,6 +110,7 @@ class ChatService {
     void close();
 
   private:
+    RecoveryContext recovery_context(std::function<void(const std::string&)> on_rebase = {});
     std::string_view effective_system_patch(const httplib::Request& req) const;
     void complete(const httplib::Request& req, httplib::Response& res, ChatRequest request);
     void complete_anthropic(const httplib::Request& req, httplib::Response& res,

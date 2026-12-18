@@ -105,6 +105,7 @@ class SlotPool {
     void note_decoded(int slot, std::span<const int32_t> materialized_tokens, bool drafter_synced);
     void release_slot(int slot, bool cancelled);
     void forget_slot(int slot) noexcept;
+    static void note_stable_reuse(const Prompt& prompt, int reused_tokens);
 
     PrefillOutcome prepare_and_prefill(const Prompt& prompt, CancelToken cancel);
 

@@ -224,6 +224,7 @@ class ChatFormat {
   std::vector<int32_t> no_thinking_prefill() const;
   std::vector<int32_t> close_thinking_ids() const;
   std::optional<int32_t> close_thinking_token() const noexcept;
+  bool close_thinking_from_template() const noexcept;
   std::string decode(std::span<const int32_t> ids) const;
   const Tokenizer& tokenizer() const;
   void note_generation(std::string_view prompt_text, std::span<const int32_t> prompt_ids,

@@ -304,6 +304,8 @@ GenerateStats FakeEngine::generate(
     st.prompt_tokens = prompt_tokens;
     st.reused_tokens = reused;
     st.generated_tokens = yielded;
+    st.materialized_tokens = cancelled ? 0 : yielded;
+    st.drafter_synced = !cancelled;
     st.prefill_s = std::chrono::duration<double>(t_prefill_end - t0).count();
     st.decode_s = std::chrono::duration<double>(t_end - t_prefill_end).count();
     st.ttft_s = ttft_s > 0.0 ? ttft_s : st.prefill_s;

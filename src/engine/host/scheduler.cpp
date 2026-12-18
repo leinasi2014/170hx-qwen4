@@ -60,7 +60,7 @@ JobBatch Job::take(Clock::duration timeout) {
 bool Job::request_rebase(Rebase rebase) {
     {
         std::lock_guard lock(mu_);
-        if (retiring_ || retired_ || failure_.has_value() || is_cancelled() || is_stopped()) {
+        if (retiring_ || failure_.has_value() || is_cancelled() || is_stopped()) {
             return false;
         }
         tokens_.clear();
@@ -113,10 +113,13 @@ void Job::mark_retiring() {
     retiring_ = true;
 }
 
-void Job::record_stats(const GenerateStats& stats, bool update_reused) {
-    if (update_reused) {
-        reused_tokens_.store(stats.reused_tokens, std::memory_order_release);
-    }
+void Job::record_stats(const GenerateStats& stats) {
+    reused_tokens_.store(stats.reused_tokens, std::memory_order_release);
+    std::lock_guard lock(mu_);
+    stats_ = stats;
+}
+
+void Job::record_rebased_stats(const GenerateStats& stats) {
     std::lock_guard lock(mu_);
     stats_ = stats;
 }
@@ -138,7 +141,6 @@ void Job::finish() {
         pending_rebase_.reset();
         rebase_pending_.store(false, std::memory_order_release);
         retiring_ = true;
-        retired_ = true;
         end_ = true;
     }
     cv_.notify_all();
@@ -225,6 +227,17 @@ void Scheduler::remove_active_job(const std::shared_ptr<Job>& job) {
     if (it != active_batch_.end()) active_batch_.erase(it);
 }
 
+void Scheduler::commit_finish(Job& job, const GenerateStats& st, bool rebased,
+                              std::span<const int32_t> generated, bool cancelled) const {
+    if (rebased) {
+        job.record_rebased_stats(st);
+    } else {
+        job.record_stats(st);
+        if (!cancelled) notify_finished(job, st, generated);
+    }
+    emit_request_log(job, st);
+}
+
 void Scheduler::notify_finished(const Job& job, const GenerateStats& st,
                                 std::span<const int32_t> generated) const {
     if (on_finished_ && !job.prompt_text.empty() && st.finish == FinishReason::stop &&
@@ -291,13 +304,23 @@ void Scheduler::run_continuous_loop() {
     std::vector<EngineSlotStep> steps;
     std::vector<int32_t> batch;
 
+    const auto fail_and_drop = [&](std::shared_ptr<Job> failed_job, const std::string& log_msg,
+                                   const std::string& job_msg) {
+        log::error(log_msg);
+        failed_job->fail(job_msg);
+        remove_active_job(failed_job);
+        failed_job->finish();
+    };
+
     const auto retire_pre_step = [&](ActiveJob& aj) {
         aj.job->mark_retiring();
         const bool cancelled = aj.job->is_cancelled();
         GenerateStats st = aj.last_stats;
         if (!aj.has_stats) {
-            st.prompt_tokens = static_cast<int>(aj.job->prompt_ids.size());
-            st.reused_tokens = aj.job->reused_tokens();
+            st.prompt_tokens = aj.prompt_tokens > 0
+                                   ? aj.prompt_tokens
+                                   : static_cast<int>(aj.job->prompt_ids.size());
+            st.reused_tokens = aj.rebased ? 0 : aj.job->reused_tokens();
             st.max_batch = std::max(1, engine_.max_batch());
         }
         st.generated_tokens = aj.emitted;
@@ -309,9 +332,7 @@ void Scheduler::run_continuous_loop() {
             st.materialized_tokens = aj.emitted;
         }
         engine_.release_request(aj.slot_handle, cancelled);
-        aj.job->record_stats(st, !aj.rebased);
-        if (!cancelled && !aj.rebased) notify_finished(*aj.job, st, aj.generated);
-        emit_request_log(*aj.job, st);
+        commit_finish(*aj.job, st, aj.rebased, aj.generated, cancelled);
         std::shared_ptr<Job> finished_job = std::move(aj.job);
         remove_active_job(finished_job);
         finished_job->finish();
@@ -345,25 +366,21 @@ void Scheduler::run_continuous_loop() {
                                                        nullptr);
                 } catch (const std::exception& e) {
                     const std::string err = std::string("generation failed: ") + e.what();
-                    log::error(err);
-                    aj.job->fail(r->fallback_error.empty() ? err : r->fallback_error);
                     std::shared_ptr<Job> failed_job = std::move(aj.job);
                     active_jobs.erase(active_jobs.begin() + static_cast<std::ptrdiff_t>(i));
-                    remove_active_job(failed_job);
-                    failed_job->finish();
+                    fail_and_drop(std::move(failed_job), err,
+                                  r->fallback_error.empty() ? err : r->fallback_error);
                     continue;
                 } catch (...) {
-                    log::error("generation failed: unknown exception");
-                    aj.job->fail(r->fallback_error.empty()
-                                     ? std::string("generation failed: unknown exception")
-                                     : r->fallback_error);
+                    const std::string err = "generation failed: unknown exception";
                     std::shared_ptr<Job> failed_job = std::move(aj.job);
                     active_jobs.erase(active_jobs.begin() + static_cast<std::ptrdiff_t>(i));
-                    remove_active_job(failed_job);
-                    failed_job->finish();
+                    fail_and_drop(std::move(failed_job), err,
+                                  r->fallback_error.empty() ? err : r->fallback_error);
                     continue;
                 }
                 aj.slot_handle = new_handle;
+                aj.prompt_tokens = static_cast<int>(r->prompt_ids.size());
                 aj.emitted = 0;
                 aj.budget = r->max_new_tokens;
                 aj.rebased = true;
@@ -431,22 +448,18 @@ void Scheduler::run_continuous_loop() {
                                                &job->reused_tokens_);
             } catch (const std::exception& e) {
                 const std::string msg = std::string("generation failed: ") + e.what();
-                log::error(msg);
-                job->fail(msg);
-                remove_active_job(job);
-                job->finish();
+                fail_and_drop(std::move(job), msg, msg);
                 continue;
             } catch (...) {
-                log::error("generation failed: unknown exception");
-                job->fail("generation failed: unknown exception");
-                remove_active_job(job);
-                job->finish();
+                const std::string msg = "generation failed: unknown exception";
+                fail_and_drop(std::move(job), msg, msg);
                 continue;
             }
 
             ActiveJob aj;
             aj.job = std::move(job);
             aj.slot_handle = handle;
+            aj.prompt_tokens = static_cast<int>(aj.job->prompt_ids.size());
             aj.budget = aj.job->max_new_tokens;
             if (on_finished_ && !aj.job->prompt_text.empty() && aj.job->max_new_tokens > 0) {
                 aj.generated.reserve(
@@ -581,9 +594,7 @@ void Scheduler::run_continuous_loop() {
             }
 
             engine_.release_request(aj.slot_handle, job_cancelled);
-            aj.job->record_stats(st, !aj.rebased);
-            if (!job_cancelled && !aj.rebased) notify_finished(*aj.job, st, aj.generated);
-            emit_request_log(*aj.job, st);
+            commit_finish(*aj.job, st, aj.rebased, aj.generated, job_cancelled);
             std::shared_ptr<Job> done_job = std::move(aj.job);
             active_jobs.erase(it);
             remove_active_job(done_job);
@@ -643,10 +654,9 @@ void Scheduler::run_job(Job& job) {
             const GenerateStats st = engine_.generate(
                 prompt, cur_budget, cur_sampling, stop_list_, on_tokens, job.cancel_token(),
                 reused_out);
-            if (job.is_cancelled() || job.is_stopped()) {
+            if (job.is_cancelled()) {
                 job.mark_retiring();
-                job.record_stats(st, !rebased);
-                emit_request_log(job, st);
+                commit_finish(job, st, rebased, generated, true);
                 return;
             }
             auto apply_rebase = [&](Job::Rebase& r) {
@@ -661,6 +671,11 @@ void Scheduler::run_job(Job& job) {
                 cur_fallback_error = std::move(r.fallback_error);
                 rebased = true;
             };
+            if (job.is_stopped()) {
+                job.mark_retiring();
+                commit_finish(job, st, rebased, generated, false);
+                return;
+            }
             if (auto r = job.take_rebase(); r.has_value()) {
                 apply_rebase(*r);
                 continue;
@@ -671,9 +686,7 @@ void Scheduler::run_job(Job& job) {
                     continue;
                 }
             }
-            job.record_stats(st, !rebased);
-            if (!rebased) notify_finished(job, st, generated);
-            emit_request_log(job, st);
+            commit_finish(job, st, rebased, generated, false);
             return;
         } catch (const std::exception& e) {
             const std::string msg = std::string("generation failed: ") + e.what();

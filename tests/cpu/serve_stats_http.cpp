@@ -2260,6 +2260,7 @@ void test_surgical_loop_recovery_and_protocols() {
                 SEPPIA_TEST_CHECK(streamed_reasoning.size() < 450);
                 SEPPIA_TEST_CHECK(!final_usage.is_null());
                 SEPPIA_TEST_CHECK(final_usage.at("completion_tokens").get<int>() >= prev_x_comp);
+                SEPPIA_TEST_CHECK(engine.calls().back().sampling.seed.has_value());
             }
 
             {
@@ -2350,6 +2351,15 @@ void test_surgical_loop_recovery_and_protocols() {
                 const auto r_s = cli.Post("/v1/responses", resp_s.dump(), "application/json");
                 SEPPIA_TEST_CHECK(r_s != nullptr && r_s->status == 200);
                 SEPPIA_TEST_CHECK(r_s->body.find("event: response.completed") != std::string::npos);
+
+                const std::size_t rdone_pos = r_s->body.find("event: response.reasoning_text.done\ndata: ");
+                SEPPIA_TEST_CHECK(rdone_pos != std::string::npos);
+                const std::size_t rdone_start = rdone_pos + 42;
+                const std::size_t rdone_end = r_s->body.find('\n', rdone_start);
+                const Json rdone_json =
+                    Json::parse(r_s->body.substr(rdone_start, rdone_end - rdone_start));
+                SEPPIA_TEST_EQ(rdone_json.at("text").get<std::string>(),
+                               std::string("Step one verified.\n"));
 
                 const std::size_t comp_pos = r_s->body.find("event: response.completed\ndata: ");
                 SEPPIA_TEST_CHECK(comp_pos != std::string::npos);
@@ -2444,6 +2454,8 @@ void test_surgical_loop_recovery_and_protocols() {
         const std::vector<int32_t> loop_62_ids = enc(repeat_to(unit_62, 3000));
         const std::vector<SnapCase> snap_cases{
             {"ZERO", enc(std::string(3000, 'a')), "", false},
+            {"ZH_ZERO_\xE4\xB8\xAD\xE6\x96\x87\xE6\x8F\x90\xE9\x97\xAE", enc(std::string(3000, 'a')), "",
+             true},
             {"P256", enc("Clean line.\n" + repeat_to(unit_256, 3000)), "Clean line.\n", false},
             {"UTF8ZH_SENT", concat_ids(zh_split_sentence, loop_62_ids),
              "\xE6\xB5\x8B\xE8\xAF\x95\xE5\xAE\x8C\xE6\x88\x90\xE3\x80\x82", true},
@@ -2509,7 +2521,9 @@ void test_surgical_loop_recovery_and_protocols() {
                     SEPPIA_TEST_CHECK(rebase_dec.find("\xE8\x80\x83\xE8\x99\x91\xE5\x88\xB0") ==
                                       std::string::npos);
                 } else if (sc.expect_zh_bridge) {
-                    SEPPIA_TEST_CHECK(rebase_dec.find("\xE8\x80\x83\xE8\x99\x91\xE5\x88\xB0") !=
+                    SEPPIA_TEST_CHECK(rebase_dec.find("\xE8\x80\x83\xE8\x99\x91\xE5\x88\xB0\xE5\xBD\x93\xE5\x89\x8D\xE4\xBF\xA1\xE6\x81\xAF") !=
+                                      std::string::npos);
+                    SEPPIA_TEST_CHECK(rebase_dec.find("\xE4\xB8\x8D\xE5\x86\x8D\xE9\x87\x8D\xE5\xA4\x8D") ==
                                       std::string::npos);
                 } else {
                     SEPPIA_TEST_CHECK(rebase_dec.find("Considering") != std::string::npos);
@@ -2603,7 +2617,123 @@ void test_surgical_loop_recovery_and_protocols() {
         SEPPIA_TEST_EQ(lr.at("attempted").get<uint64_t>(), uint64_t{3});
         SEPPIA_TEST_EQ(lr.at("recovered").get<uint64_t>(), uint64_t{0});
         SEPPIA_TEST_EQ(lr.at("relapsed").get<uint64_t>(), uint64_t{3});
+        SEPPIA_TEST_EQ(lr.at("abandoned").get<uint64_t>(), uint64_t{0});
         SEPPIA_TEST_EQ(lr.at("skipped").get<uint64_t>(), uint64_t{2});
+        server.stop();
+    }
+
+    {
+        std::string large_prefix;
+        large_prefix.reserve(65536);
+        for (int i = 0; i < 65500; ++i) {
+            const uint32_t h = static_cast<uint32_t>(i) * 2654435761u;
+            large_prefix.push_back(static_cast<char>('a' + ((h >> 24) % 10u)));
+        }
+        large_prefix += ".\n";
+        const std::vector<int32_t> large_loop =
+            fmt.tokenizer().encode(large_prefix + repeat_to(unit_62, 32768), true);
+
+        for (const bool allow_64k : {true, false}) {
+            FakeConfig cfg;
+            cfg.model_id = "qwen4-snap-64k";
+            cfg.max_ctx_tokens = 131072;
+            cfg.max_batch = 1;
+            cfg.continuous_batch = true;
+            cfg.chunk_tokens = 2048;
+            cfg.token_delay_s = 0.002;
+            cfg.responder = [&](const Prompt& p) -> std::vector<int32_t> {
+                if (p.stable_prefix_tokens > 0) {
+                    return fmt.tokenizer().encode("Fast 64K snap OK.<|im_end|>", true);
+                }
+                return large_loop;
+            };
+            FakeEngine engine(std::move(cfg));
+            serve::ServerOptions opts;
+            opts.model_id = "qwen4-snap-64k";
+            opts.reasoning_loop_policy = serve::ReasoningLoopPolicy::recover;
+            opts.max_loop_recovery_replay_tokens = allow_64k ? 131072 : 16384;
+            serve::Server server(engine, fmt, opts);
+            SEPPIA_TEST_CHECK(server.bind("127.0.0.1", 0));
+            server.start();
+            httplib::Client cli("127.0.0.1", server.port());
+            cli.set_read_timeout(10, 0);
+
+            const Json req = {
+                {"model", "qwen4-snap-64k"},
+                {"messages", Json::array({{{"role", "user"}, {"content", "64k test"}}})},
+                {"max_tokens", 110000},
+                {"stream", false},
+            };
+            const auto t0 = Clock::now();
+            const auto res = cli.Post("/v1/chat/completions", req.dump(), "application/json");
+            const double wall_ms =
+                std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+            SEPPIA_TEST_CHECK(res != nullptr);
+            SEPPIA_TEST_CHECK(wall_ms < 500.0);
+            if (allow_64k) {
+                SEPPIA_TEST_EQ(res->status, 200);
+                SEPPIA_TEST_EQ(res->get_header_value("X-Seppia-Loop-Recovered"), std::string("1"));
+                const Json j = Json::parse(res->body);
+                SEPPIA_TEST_EQ(j.at("choices")[0].at("message").at("content").get<std::string>(),
+                               std::string("Fast 64K snap OK."));
+                SEPPIA_TEST_EQ(
+                    j.at("choices")[0].at("message").at("reasoning_content").get<std::string>().size(),
+                    large_prefix.size());
+            } else {
+                SEPPIA_TEST_EQ(res->status, 500);
+                SEPPIA_TEST_CHECK(res->body.find("reasoning_loop") != std::string::npos);
+                wait_until_idle(cli);
+                const auto st = cli.Get("/v1/stats");
+                SEPPIA_TEST_CHECK(st != nullptr && st->status == 200);
+                SEPPIA_TEST_EQ(Json::parse(st->body).at("loop_recovery").at("skipped").get<uint64_t>(),
+                               uint64_t{1});
+            }
+            server.stop();
+        }
+    }
+
+    {
+        FakeConfig cfg;
+        cfg.model_id = "qwen4-abandon";
+        cfg.max_batch = 1;
+        cfg.continuous_batch = true;
+        cfg.chunk_tokens = 128;
+        cfg.token_delay_s = 0.002;
+        cfg.responder = [&](const Prompt& p) -> std::vector<int32_t> {
+            if (p.stable_prefix_tokens > 0) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(250));
+                return fmt.tokenizer().encode("Too late.<|im_end|>", true);
+            }
+            return fmt.tokenizer().encode("Prefix.\n" + repeat_to(unit_62, 4096), true);
+        };
+        FakeEngine engine(std::move(cfg));
+        serve::ServerOptions opts;
+        opts.model_id = "qwen4-abandon";
+        opts.request_timeout_s = 0.12;
+        opts.reasoning_loop_policy = serve::ReasoningLoopPolicy::recover;
+        serve::Server server(engine, fmt, opts);
+        SEPPIA_TEST_CHECK(server.bind("127.0.0.1", 0));
+        server.start();
+        httplib::Client cli("127.0.0.1", server.port());
+        cli.set_read_timeout(5, 0);
+
+        const Json req = {
+            {"model", "qwen4-abandon"},
+            {"messages", Json::array({{{"role", "user"}, {"content", "timeout after rebase"}}})},
+            {"max_tokens", 4096},
+            {"stream", false},
+        };
+        const auto res = cli.Post("/v1/chat/completions", req.dump(), "application/json");
+        SEPPIA_TEST_CHECK(res != nullptr);
+        SEPPIA_TEST_EQ(res->status, 504);
+        wait_until_idle(cli);
+        const auto st = cli.Get("/v1/stats");
+        SEPPIA_TEST_CHECK(st != nullptr && st->status == 200);
+        const Json lr = Json::parse(st->body).at("loop_recovery");
+        SEPPIA_TEST_EQ(lr.at("attempted").get<uint64_t>(), uint64_t{1});
+        SEPPIA_TEST_EQ(lr.at("recovered").get<uint64_t>(), uint64_t{0});
+        SEPPIA_TEST_EQ(lr.at("relapsed").get<uint64_t>(), uint64_t{0});
+        SEPPIA_TEST_EQ(lr.at("abandoned").get<uint64_t>(), uint64_t{1});
         server.stop();
     }
 }

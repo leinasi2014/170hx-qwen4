@@ -1221,10 +1221,32 @@ void test_close_thinking_ids_derivation(const ChatFormat& ink_fmt) {
   {
     const auto ink_close = ink_fmt.close_thinking_ids();
     const auto ink_tok = ink_fmt.close_thinking_token();
+    const int32_t end_msg = *ink_fmt.tokenizer().token_id(k_end_message);
+    const int32_t msg_model = *ink_fmt.tokenizer().token_id(k_message_model);
     const int32_t content_text = *ink_fmt.tokenizer().token_id(k_content_text);
-    SEPPIA_TEST_EQ(ink_close.size(), std::size_t{1});
-    SEPPIA_TEST_EQ(ink_close[0], content_text);
+    SEPPIA_TEST_EQ(ink_close.size(), std::size_t{3});
+    SEPPIA_TEST_EQ(ink_close[0], end_msg);
+    SEPPIA_TEST_EQ(ink_close[1], msg_model);
+    SEPPIA_TEST_EQ(ink_close[2], content_text);
     SEPPIA_TEST_CHECK(ink_tok.has_value() && *ink_tok == content_text);
+    SEPPIA_TEST_CHECK(!ink_fmt.close_thinking_from_template());
+
+    const std::string ink_tmpl =
+        "{%- for m in messages -%}"
+        "{%- if m.role == 'assistant' -%}"
+        "{%- if m.reasoning_content -%}<|message_model|><|content_thinking|>{{ m.reasoning_content }}<|end_message|>{%- endif -%}"
+        "<|message_model|><|content_text|>{{ m.content }}<|end_message|><|content_model_end_sampling|>"
+        "{%- else -%}"
+        "<|message_user|><|content_text|>{{ m.content }}<|end_message|>"
+        "{%- endif -%}"
+        "{%- endfor -%}";
+    const ChatFormat ink_real = ChatFormat::from_parts(ink_fmt.tokenizer(), ink_tmpl);
+    const auto ink_real_close = ink_real.close_thinking_ids();
+    SEPPIA_TEST_CHECK(ink_real.close_thinking_from_template());
+    SEPPIA_TEST_EQ(ink_real_close.size(), std::size_t{3});
+    SEPPIA_TEST_EQ(ink_real_close[0], end_msg);
+    SEPPIA_TEST_EQ(ink_real_close[1], msg_model);
+    SEPPIA_TEST_EQ(ink_real_close[2], content_text);
   }
 
   {
@@ -1232,6 +1254,7 @@ void test_close_thinking_ids_derivation(const ChatFormat& ink_fmt) {
     const int32_t think_end = *qwen_fmt.tokenizer().token_id("</think>");
     const auto close_ids = qwen_fmt.close_thinking_ids();
     const auto close_tok = qwen_fmt.close_thinking_token();
+    SEPPIA_TEST_CHECK(qwen_fmt.close_thinking_from_template());
     SEPPIA_TEST_EQ(close_ids.size(), std::size_t{1});
     SEPPIA_TEST_EQ(close_ids[0], think_end);
     SEPPIA_TEST_CHECK(close_tok.has_value() && *close_tok == think_end);
@@ -1251,6 +1274,7 @@ void test_close_thinking_ids_derivation(const ChatFormat& ink_fmt) {
         "{%- endfor -%}";
     const ChatFormat nl_fmt = ChatFormat::from_parts(qwen_base.tokenizer(), nl_tmpl);
     const auto close_ids = nl_fmt.close_thinking_ids();
+    SEPPIA_TEST_CHECK(nl_fmt.close_thinking_from_template());
     SEPPIA_TEST_EQ(nl_fmt.tokenizer().decode(close_ids), std::string("\n</think>\n\n"));
     SEPPIA_TEST_CHECK(nl_fmt.close_thinking_token().has_value());
     SEPPIA_TEST_EQ(*nl_fmt.close_thinking_token(), *nl_fmt.tokenizer().token_id("</think>"));
@@ -1261,6 +1285,7 @@ void test_close_thinking_ids_derivation(const ChatFormat& ink_fmt) {
     const ChatFormat fallback_fmt = ChatFormat::from_parts(qwen_base.tokenizer(), {});
     const int32_t think_end = *fallback_fmt.tokenizer().token_id("</think>");
     const auto close_ids = fallback_fmt.close_thinking_ids();
+    SEPPIA_TEST_CHECK(!fallback_fmt.close_thinking_from_template());
     SEPPIA_TEST_EQ(close_ids.size(), std::size_t{1});
     SEPPIA_TEST_EQ(close_ids[0], think_end);
   }

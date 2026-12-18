@@ -750,15 +750,19 @@ void SlotPool::forget_slot(int slot) noexcept {
     }
 }
 
-SlotPool::PrefillOutcome SlotPool::prepare_and_prefill(const Prompt& prompt, CancelToken cancel) {
-    const std::span<const int32_t> ids = prompt.ids;
-    SEPPIA_CHECK(!ids.empty(), "SlotPool::prepare_and_prefill: prompt is empty");
-    const AcquiredSlot acq = acquire(ids);
-    if (prompt.stable_prefix_tokens > 0 && acq.reused_tokens < prompt.stable_prefix_tokens) {
+void SlotPool::note_stable_reuse(const Prompt& prompt, int reused_tokens) {
+    if (prompt.stable_prefix_tokens > 0 && reused_tokens < prompt.stable_prefix_tokens) {
         perf::state().note(
             "loop_recovery_cold",
             "loop recovery checkpoint shorter than stable prompt prefix; re-prefilling delta");
     }
+}
+
+SlotPool::PrefillOutcome SlotPool::prepare_and_prefill(const Prompt& prompt, CancelToken cancel) {
+    const std::span<const int32_t> ids = prompt.ids;
+    SEPPIA_CHECK(!ids.empty(), "SlotPool::prepare_and_prefill: prompt is empty");
+    const AcquiredSlot acq = acquire(ids);
+    note_stable_reuse(prompt, acq.reused_tokens);
     const float* last_logits_dev = acq.last_logits_dev;
 
     if (static_cast<std::size_t>(acq.reused_tokens) < ids.size()) {

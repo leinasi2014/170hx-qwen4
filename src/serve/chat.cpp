@@ -1,6 +1,7 @@
 #include "serve/chat.h"
 
 #include "core/host/log.h"
+#include "core/host/math.h"
 #include "core/host/parse.h"
 #include "serve/anthropic.h"
 #include "serve/responses.h"
@@ -12,6 +13,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cstring>
 #include <ctime>
 #include <exception>
 #include <functional>
@@ -33,10 +35,11 @@ constexpr std::string_view k_heartbeat_comment = ": keep-alive\n\n";
 constexpr std::string_view k_anthropic_heartbeat = "event: ping\ndata: {\"type\":\"ping\"}\n\n";
 constexpr int k_min_recovery_answer_tokens = 256;
 constexpr std::size_t k_max_snap_back_tokens = 256;
+constexpr uint64_t k_recovery_seed_salt = 0x9E3779B97F4A7C15ULL;
 constexpr std::string_view k_bridge_en =
     "\nConsidering the current verified facts, I will stop deliberating and provide the direct answer or tool call now.\n";
 constexpr std::string_view k_bridge_zh =
-    "\n考虑到篇幅与当前信息，不再重复纠结，下面直接基于已核实事实给出最终结论或调用工具。\n";
+    "\n考虑到当前信息与篇幅，下面直接基于已核实事实给出最终结论或调用工具。\n";
 
 struct ClientDisconnected final : std::exception {
     const char* what() const noexcept override { return "client disconnected"; }
@@ -119,7 +122,7 @@ struct RecoveryRecord {
     std::size_t cut = 0;
     std::size_t retained = 0;
     std::string_view bridge = "none";
-    bool relapse_logged = false;
+    bool terminal_logged = false;
 };
 
 struct Exchange {
@@ -185,20 +188,6 @@ struct HeldReasoningDelta {
     text::Delta delta;
 };
 
-struct RecoveryContext {
-    const text::ChatFormat& fmt;
-    ReasoningLoopPolicy policy = ReasoningLoopPolicy::recover;
-    LoopRecoveryBridge bridge = LoopRecoveryBridge::adaptive;
-    std::span<const int32_t> close_thinking_ids;
-    std::optional<int32_t> close_thinking_token;
-    std::span<const int32_t> bridge_en_ids;
-    std::span<const int32_t> bridge_zh_ids;
-    int max_ctx_tokens = 0;
-    int max_replay_tokens = 16384;
-    LoopRecoveryCounters& counters;
-    std::function<void(const std::string&)> on_rebase_reasoning;
-};
-
 bool has_non_ws(std::string_view text) noexcept {
     for (const char c : text) {
         if (c != ' ' && c != '\t' && c != '\n' && c != '\r') return true;
@@ -225,6 +214,18 @@ bool has_cjk_tail(std::string_view text) noexcept {
     return false;
 }
 
+std::string_view strip_generation_tail(std::string_view prompt_text) noexcept {
+    const std::size_t chatml_pos = prompt_text.rfind("<|im_start|>assistant");
+    if (chatml_pos != std::string_view::npos) {
+        return prompt_text.substr(0, chatml_pos);
+    }
+    const std::size_t ink_pos = prompt_text.rfind(text::k_message_model);
+    if (ink_pos != std::string_view::npos) {
+        return prompt_text.substr(0, ink_pos);
+    }
+    return prompt_text;
+}
+
 bool ends_with_sentence_or_newline(std::string_view text) noexcept {
     while (!text.empty() && (text.back() == ' ' || text.back() == '\t' || text.back() == '\r')) {
         text.remove_suffix(1);
@@ -236,22 +237,42 @@ bool ends_with_sentence_or_newline(std::string_view text) noexcept {
            text.ends_with("\xEF\xBC\x9F");
 }
 
-bool has_unmatched_or_partial_tool_call(std::string_view text) noexcept {
-    constexpr std::string_view k_open = "<tool_call>";
-    constexpr std::string_view k_close = "</tool_call>";
-    const std::size_t last_open = text.rfind(k_open);
-    if (last_open != std::string_view::npos) {
-        const std::size_t last_close = text.rfind(k_close);
-        if (last_close == std::string_view::npos || last_close < last_open) return true;
-    }
-    for (const std::string_view tag : {k_open, k_close}) {
-        const std::size_t max_len = std::min(text.size(), tag.size() - 1);
-        for (std::size_t len = 1; len <= max_len; ++len) {
-            if (text.compare(text.size() - len, len, tag.data(), len) == 0) return true;
+struct ToolTagTracker {
+    static constexpr std::string_view k_open = "<tool_call>";
+    static constexpr std::string_view k_close = "</tool_call>";
+    std::array<char, 12> buf{};
+    std::size_t len = 0;
+    int open_depth = 0;
+
+    void feed(std::string_view text) noexcept {
+        for (const char c : text) {
+            if (len < buf.size()) {
+                buf[len++] = c;
+            } else {
+                std::memmove(buf.data(), buf.data() + 1, buf.size() - 1);
+                buf[buf.size() - 1] = c;
+            }
+            const std::string_view sv(buf.data(), len);
+            if (sv.ends_with(k_open)) {
+                ++open_depth;
+            } else if (sv.ends_with(k_close)) {
+                if (open_depth > 0) --open_depth;
+            }
         }
     }
-    return false;
-}
+
+    bool has_unmatched_or_partial() const noexcept {
+        if (open_depth > 0) return true;
+        const std::string_view sv(buf.data(), len);
+        for (const std::string_view tag : {k_open, k_close}) {
+            const std::size_t max_len = std::min(sv.size(), tag.size() - 1);
+            for (std::size_t k = 1; k <= max_len; ++k) {
+                if (sv.compare(sv.size() - k, k, tag.data(), k) == 0) return true;
+            }
+        }
+        return false;
+    }
+};
 
 struct SnapResult {
     std::size_t cut = 0;
@@ -273,6 +294,8 @@ SnapResult snap_clean_thinking_prefix(const text::ChatFormat& fmt,
     text::StreamParser probe = fmt.parser(orig_prefill_ids, std::move(probe_opts));
     std::vector<text::Delta> tok_deltas;
     std::string acc_reasoning;
+    acc_reasoning.reserve(loop_start * 4);
+    ToolTagTracker tool_tags;
     std::size_t best_valid_cut = reasoning_run_begin;
     std::size_t best_valid_len = 0;
     std::optional<std::size_t> best_sentence_cut;
@@ -281,7 +304,7 @@ SnapResult snap_clean_thinking_prefix(const text::ChatFormat& fmt,
     for (std::size_t idx = 0; idx <= loop_start; ++idx) {
         if (idx >= reasoning_run_begin) {
             const bool clean = probe.pending_utf8_bytes() == 0 && probe.pending_tag_bytes() == 0 &&
-                               !has_unmatched_or_partial_tool_call(acc_reasoning);
+                               !tool_tags.has_unmatched_or_partial();
             if (clean) {
                 best_valid_cut = idx;
                 best_valid_len = acc_reasoning.size();
@@ -296,7 +319,10 @@ SnapResult snap_clean_thinking_prefix(const text::ChatFormat& fmt,
             tok_deltas.clear();
             probe.feed(pre_content_tokens[idx], tok_deltas);
             for (const text::Delta& d : tok_deltas) {
-                if (!d.reasoning_content.empty()) acc_reasoning.append(d.reasoning_content);
+                if (!d.reasoning_content.empty()) {
+                    acc_reasoning.append(d.reasoning_content);
+                    tool_tags.feed(d.reasoning_content);
+                }
             }
         }
     }
@@ -484,93 +510,129 @@ void flush_held_reasoning(std::vector<HeldReasoningDelta>& held, std::vector<tex
     held.clear();
 }
 
-void record_relapse(Exchange& x, RecoveryContext& ctx, std::string_view detail) {
-    if (!x.recovered || x.recovery.relapse_logged) return;
-    x.recovery.relapse_logged = true;
-    ctx.counters.relapsed.fetch_add(1, std::memory_order_relaxed);
-    std::string outcome("relapsed");
-    if (!detail.empty()) {
-        outcome.append("(").append(detail).append(")");
-    }
+void record_terminal_outcome(Exchange& x, std::atomic<uint64_t>& counter, std::string_view outcome) {
+    if (!x.recovered || x.recovery.terminal_logged) return;
+    x.recovery.terminal_logged = true;
+    counter.fetch_add(1, std::memory_order_relaxed);
     emit_loop_log(x, x.recovery.period, x.recovery.loop_start, x.recovery.cut, x.recovery.retained,
                   x.recovery.bridge, outcome);
 }
 
-bool attempt_reasoning_recovery(Exchange& x, const LoopHit& hit, RecoveryContext& ctx,
-                                bool saw_end, std::vector<HeldReasoningDelta>& held_reasoning,
-                                std::vector<text::Delta>& deltas, LoopMonitor& monitor,
-                                Clock::time_point& idle_deadline) {
-    auto skip = [&](std::size_t loop_start, std::size_t cut, std::string_view bridge,
-                    std::string_view reason) -> bool {
-        ctx.counters.skipped.fetch_add(1, std::memory_order_relaxed);
-        const std::size_t retained = cut >= x.reasoning_run_begin ? (cut - x.reasoning_run_begin) : 0;
-        std::string outcome("skipped(");
-        outcome.append(reason).append(")");
-        emit_loop_log(x, hit.period, loop_start, cut, retained, bridge, outcome);
-        return false;
+void record_relapse(Exchange& x, RecoveryContext& ctx, std::string_view detail) {
+    std::string outcome("relapsed");
+    if (!detail.empty()) outcome.append("(").append(detail).append(")");
+    record_terminal_outcome(x, ctx.counters.relapsed, outcome);
+}
+
+struct RecoveryPlan {
+    std::size_t loop_start = 0;
+    std::size_t cut = 0;
+    std::size_t retained = 0;
+    std::vector<int32_t> prompt;
+    int budget = 0;
+    Sampling sampling{};
+    std::string clean_reasoning;
+    std::string_view bridge = "none";
+};
+
+struct RecoveryPlanResult {
+    std::optional<RecoveryPlan> plan;
+    std::string_view skip_reason;
+    std::size_t loop_start = 0;
+    std::size_t cut = 0;
+    std::string_view bridge = "none";
+};
+
+std::pair<std::span<const int32_t>, std::string_view> select_recovery_bridge(
+    const Exchange& x, std::string_view clean_reasoning, const RecoveryContext& ctx) {
+    if (ctx.bridge != LoopRecoveryBridge::adaptive) return {{}, "none"};
+    bool cjk = false;
+    if (!clean_reasoning.empty()) {
+        cjk = has_cjk_tail(clean_reasoning);
+    } else {
+        const std::size_t probe_len =
+            std::min<std::size_t>(x.pre_content_tokens.size() - x.reasoning_run_begin, 512);
+        if (probe_len > 0) {
+            const std::span<const int32_t> head(x.pre_content_tokens.data() + x.reasoning_run_begin,
+                                                probe_len);
+            cjk = has_cjk_tail(ctx.fmt.decode(head));
+        }
+        if (!cjk) {
+            cjk = has_cjk_tail(strip_generation_tail(x.job->prompt_text));
+        }
+    }
+    return cjk ? std::pair{ctx.bridge_zh_ids, std::string_view{"adaptive_zh"}}
+               : std::pair{ctx.bridge_en_ids, std::string_view{"adaptive_en"}};
+}
+
+Sampling make_recovery_sampling(const Exchange& x) noexcept {
+    static std::atomic<uint64_t> seed_seq{1};
+    Sampling out = x.job->sampling;
+    out.forced = {};
+    if (out.seed.has_value()) {
+        *out.seed += 1;
+    } else {
+        const uint64_t seq = seed_seq.fetch_add(1, std::memory_order_relaxed);
+        out.seed = math::splitmix64(seq ^ math::fnv1a64(x.job->id) ^ k_recovery_seed_salt);
+    }
+    return out;
+}
+
+RecoveryPlanResult plan_recovery(const Exchange& x, const LoopHit& hit, const RecoveryContext& ctx,
+                                 bool saw_end) {
+    auto skip = [&](std::string_view reason, std::size_t ls = 0, std::size_t c = 0,
+                    std::string_view br = "none") {
+        return RecoveryPlanResult{std::nullopt, reason, ls, c, br};
     };
 
-    if (ctx.policy != ReasoningLoopPolicy::recover) return false;
-    if (x.recovered) return false;
+    if (ctx.policy != ReasoningLoopPolicy::recover || x.recovered) return {};
     if (ctx.close_thinking_ids.empty() || !ctx.close_thinking_token.has_value()) {
-        return skip(0, 0, "none", "no_close_sequence");
+        return skip("no_close_sequence");
     }
     if (x.saw_pre_recovery_output || x.parser.content_emitted() || x.parser.tool_call_count() > 0) {
-        return skip(0, 0, "none", "content_started");
+        return skip("content_started");
     }
-    if (saw_end) {
-        return skip(0, 0, "none", "job_ended");
-    }
+    if (saw_end) return skip("job_ended");
 
     const std::size_t end = x.pre_content_tokens.size();
     const std::size_t win = static_cast<std::size_t>(hit.window);
     const std::size_t per = static_cast<std::size_t>(hit.period);
-    if (end < win || x.reasoning_run_begin > end - win) {
-        return skip(0, 0, "none", "window_mismatch");
-    }
+    if (end < win || x.reasoning_run_begin > end - win) return skip("window_mismatch");
+
     std::size_t loop_start = end - win;
     while (loop_start > x.reasoning_run_begin &&
            x.pre_content_tokens[loop_start - 1] == x.pre_content_tokens[loop_start - 1 + per]) {
         --loop_start;
     }
 
-    const SnapResult snapped = snap_clean_thinking_prefix(
+    const int64_t delivered = static_cast<int64_t>(x.total_completion_tokens());
+    const int64_t remaining_by_req = static_cast<int64_t>(x.job->max_new_tokens) - delivered;
+    if (remaining_by_req < k_min_recovery_answer_tokens) {
+        return skip("budget_limit", loop_start, loop_start);
+    }
+    const std::size_t max_replay = static_cast<std::size_t>(std::max(0, ctx.max_replay_tokens));
+    if (x.reasoning_run_begin > max_replay ||
+        loop_start > max_replay + k_max_snap_back_tokens) {
+        return skip("replay_limit", loop_start, loop_start);
+    }
+
+    SnapResult snapped = snap_clean_thinking_prefix(
         ctx.fmt, x.orig_prefill_ids, x.pre_content_tokens, x.reasoning_run_begin, loop_start);
     const std::size_t cut = snapped.cut;
-    const std::size_t retained = cut >= x.reasoning_run_begin ? (cut - x.reasoning_run_begin) : 0;
-
-    std::span<const int32_t> bridge_ids;
-    std::string_view bridge_name = "none";
-    if (ctx.bridge == LoopRecoveryBridge::adaptive) {
-        const std::string_view lang_probe =
-            snapped.clean_reasoning.empty() ? std::string_view(x.job->prompt_text)
-                                            : std::string_view(snapped.clean_reasoning);
-        if (has_cjk_tail(lang_probe)) {
-            bridge_ids = ctx.bridge_zh_ids;
-            bridge_name = "adaptive_zh";
-        } else {
-            bridge_ids = ctx.bridge_en_ids;
-            bridge_name = "adaptive_en";
-        }
-    }
+    const auto [bridge_ids, bridge_name] = select_recovery_bridge(x, snapped.clean_reasoning, ctx);
 
     const int64_t orig_prompt_len = static_cast<int64_t>(x.job->prompt_ids.size());
     const int64_t replay_tokens = static_cast<int64_t>(cut) +
                                   static_cast<int64_t>(bridge_ids.size()) +
                                   static_cast<int64_t>(ctx.close_thinking_ids.size());
     if (replay_tokens > ctx.max_replay_tokens) {
-        return skip(loop_start, cut, bridge_name, "replay_limit");
+        return skip("replay_limit", loop_start, cut, bridge_name);
     }
-    if (orig_prompt_len + replay_tokens + k_min_recovery_answer_tokens > ctx.max_ctx_tokens) {
-        return skip(loop_start, cut, bridge_name, "ctx_limit");
-    }
-    const int64_t delivered = static_cast<int64_t>(x.total_completion_tokens());
-    const int64_t remaining_by_req = static_cast<int64_t>(x.job->max_new_tokens) - delivered;
     const int64_t remaining_by_ctx =
         static_cast<int64_t>(ctx.max_ctx_tokens) - (orig_prompt_len + replay_tokens);
     const int64_t remaining_budget = std::min(remaining_by_req, remaining_by_ctx);
     if (remaining_budget < k_min_recovery_answer_tokens) {
-        return skip(loop_start, cut, bridge_name, "budget_limit");
+        return skip("budget_limit", loop_start, cut, bridge_name);
     }
 
     std::vector<int32_t> rebase_prompt;
@@ -582,38 +644,52 @@ bool attempt_reasoning_recovery(Exchange& x, const LoopHit& hit, RecoveryContext
     rebase_prompt.insert(rebase_prompt.end(), ctx.close_thinking_ids.begin(),
                          ctx.close_thinking_ids.end());
 
-    Sampling recovery_sampling = x.job->sampling;
-    recovery_sampling.forced = {};
-    if (recovery_sampling.seed.has_value()) {
-        *recovery_sampling.seed += 1;
-    }
+    RecoveryPlan plan{
+        .loop_start = loop_start,
+        .cut = cut,
+        .retained = cut >= x.reasoning_run_begin ? (cut - x.reasoning_run_begin) : 0,
+        .prompt = std::move(rebase_prompt),
+        .budget = static_cast<int>(remaining_budget),
+        .sampling = make_recovery_sampling(x),
+        .clean_reasoning = std::move(snapped.clean_reasoning),
+        .bridge = bridge_name,
+    };
+    return RecoveryPlanResult{std::move(plan), {}, loop_start, cut, bridge_name};
+}
 
+bool apply_recovery(Exchange& x, const LoopHit& hit, RecoveryPlan&& plan, RecoveryContext& ctx,
+                    std::vector<HeldReasoningDelta>& held_reasoning,
+                    std::vector<text::Delta>& deltas, LoopMonitor& monitor,
+                    Clock::time_point& idle_deadline) {
     Job::Rebase rebase{
-        .prompt_ids = std::move(rebase_prompt),
-        .stable_prefix_tokens = static_cast<int>(orig_prompt_len),
-        .max_new_tokens = static_cast<int>(remaining_budget),
-        .sampling = recovery_sampling,
+        .prompt_ids = std::move(plan.prompt),
+        .stable_prefix_tokens = static_cast<int>(x.job->prompt_ids.size()),
+        .max_new_tokens = plan.budget,
+        .sampling = plan.sampling,
         .fallback_error = "reasoning_loop",
     };
     if (!x.job->request_rebase(std::move(rebase))) {
-        return skip(loop_start, cut, bridge_name, "job_retired");
+        ctx.counters.skipped.fetch_add(1, std::memory_order_relaxed);
+        emit_loop_log(x, hit.period, plan.loop_start, plan.cut, plan.retained, plan.bridge,
+                      "skipped(job_retired)");
+        return false;
     }
 
-    flush_held_reasoning(held_reasoning, deltas, cut);
+    flush_held_reasoning(held_reasoning, deltas, plan.cut);
     x.usage_base_completion += x.parser.num_tokens();
     x.usage_base_reasoning += x.parser.reasoning_tokens();
 
     std::vector<int32_t> parser_prefill;
-    parser_prefill.reserve(x.orig_prefill_ids.size() + cut + 1);
+    parser_prefill.reserve(x.orig_prefill_ids.size() + plan.cut + 1);
     parser_prefill.insert(parser_prefill.end(), x.orig_prefill_ids.begin(),
                           x.orig_prefill_ids.end());
     parser_prefill.insert(parser_prefill.end(), x.pre_content_tokens.begin(),
-                          x.pre_content_tokens.begin() + static_cast<std::ptrdiff_t>(cut));
+                          x.pre_content_tokens.begin() + static_cast<std::ptrdiff_t>(plan.cut));
     parser_prefill.push_back(*ctx.close_thinking_token);
     x.parser = ctx.fmt.parser(parser_prefill, x.stream_opts);
 
     if (ctx.on_rebase_reasoning) {
-        ctx.on_rebase_reasoning(snapped.clean_reasoning);
+        ctx.on_rebase_reasoning(plan.clean_reasoning);
     }
 
     idle_deadline = Clock::time_point::max();
@@ -622,19 +698,49 @@ bool attempt_reasoning_recovery(Exchange& x, const LoopHit& hit, RecoveryContext
     x.pre_content_tokens.clear();
     x.recovery = RecoveryRecord{
         .period = hit.period,
-        .loop_start = loop_start,
-        .cut = cut,
-        .retained = retained,
-        .bridge = bridge_name,
-        .relapse_logged = false,
+        .loop_start = plan.loop_start,
+        .cut = plan.cut,
+        .retained = plan.retained,
+        .bridge = plan.bridge,
+        .terminal_logged = false,
     };
     ctx.counters.attempted.fetch_add(1, std::memory_order_relaxed);
     return true;
 }
 
+bool attempt_reasoning_recovery(Exchange& x, const LoopHit& hit, RecoveryContext& ctx,
+                                bool saw_end, std::vector<HeldReasoningDelta>& held_reasoning,
+                                std::vector<text::Delta>& deltas, LoopMonitor& monitor,
+                                Clock::time_point& idle_deadline) {
+    RecoveryPlanResult res = plan_recovery(x, hit, ctx, saw_end);
+    if (!res.plan.has_value()) {
+        if (!res.skip_reason.empty()) {
+            ctx.counters.skipped.fetch_add(1, std::memory_order_relaxed);
+            const std::size_t retained =
+                res.cut >= x.reasoning_run_begin ? (res.cut - x.reasoning_run_begin) : 0;
+            std::string outcome("skipped(");
+            outcome.append(res.skip_reason).append(")");
+            emit_loop_log(x, hit.period, res.loop_start, res.cut, retained, res.bridge, outcome);
+        }
+        return false;
+    }
+    return apply_recovery(x, hit, std::move(*res.plan), ctx, held_reasoning, deltas, monitor,
+                          idle_deadline);
+}
+
 void pump(Exchange& x, const std::function<bool()>& is_gone,
           const std::function<void(std::vector<text::Delta>&)>& emit,
           double request_timeout_s, double decode_idle_timeout_s, RecoveryContext& recovery) {
+    struct AbandonGuard {
+        Exchange& ex;
+        RecoveryContext& ctx;
+        ~AbandonGuard() {
+            if (ex.recovered && !ex.recovery.terminal_logged) {
+                record_terminal_outcome(ex, ctx.counters.abandoned, "abandoned");
+            }
+        }
+    } abandon_guard{x, recovery};
+
     const auto timer = [](Clock::time_point start, double seconds) {
         if (!(seconds > 0.0 && seconds < elapsed_s(Clock::time_point::max() - start)))
             return Clock::time_point::max();
@@ -788,6 +894,7 @@ void pump(Exchange& x, const std::function<bool()>& is_gone,
                 }
                 if (!x.failure.has_value() && !x.post_recovery_has_output &&
                     x.parser.tool_call_count() == 0) {
+                    x.job->cancel();
                     x.failure = "reasoning_loop";
                     record_relapse(x, recovery, "empty_answer");
                     break;
@@ -814,9 +921,7 @@ void pump(Exchange& x, const std::function<bool()>& is_gone,
     }
     if (x.recovered) {
         if (!x.failure.has_value()) {
-            recovery.counters.recovered.fetch_add(1, std::memory_order_relaxed);
-            emit_loop_log(x, x.recovery.period, x.recovery.loop_start, x.recovery.cut,
-                          x.recovery.retained, x.recovery.bridge, "recovered");
+            record_terminal_outcome(x, recovery.counters.recovered, "recovered");
         } else {
             record_relapse(x, recovery, "failure");
         }
@@ -928,6 +1033,22 @@ ChatService::~ChatService() { close(); }
 
 void ChatService::close() { scheduler_.close(); }
 
+RecoveryContext ChatService::recovery_context(std::function<void(const std::string&)> on_rebase) {
+    return RecoveryContext{
+        .fmt = fmt_,
+        .policy = loop_policy_,
+        .bridge = loop_bridge_,
+        .close_thinking_ids = close_thinking_ids_,
+        .close_thinking_token = close_thinking_token_,
+        .bridge_en_ids = bridge_en_ids_,
+        .bridge_zh_ids = bridge_zh_ids_,
+        .max_ctx_tokens = max_model_len_,
+        .max_replay_tokens = max_loop_recovery_replay_tokens_,
+        .counters = loop_stats_,
+        .on_rebase_reasoning = std::move(on_rebase),
+    };
+}
+
 std::string_view ChatService::effective_system_patch(const httplib::Request& req) const {
     if (append_system_prompt_.empty() || should_skip_system_patch(req)) return {};
     return append_system_prompt_;
@@ -1002,6 +1123,7 @@ Json ChatService::live_stats_json() const {
         {"attempted", loop_stats_.attempted.load(std::memory_order_relaxed)},
         {"recovered", loop_stats_.recovered.load(std::memory_order_relaxed)},
         {"relapsed", loop_stats_.relapsed.load(std::memory_order_relaxed)},
+        {"abandoned", loop_stats_.abandoned.load(std::memory_order_relaxed)},
         {"skipped", loop_stats_.skipped.load(std::memory_order_relaxed)},
     };
     return out;
@@ -1065,24 +1187,8 @@ void ChatService::complete(const httplib::Request& req, httplib::Response& res, 
                                         std::move(request.prefill_ids), std::move(stream_opts),
                                         request.stream, request.include_usage);
 
-    auto make_recovery = [this](std::function<void(const std::string&)> on_rebase = {}) {
-        return RecoveryContext{
-            .fmt = fmt_,
-            .policy = loop_policy_,
-            .bridge = loop_bridge_,
-            .close_thinking_ids = close_thinking_ids_,
-            .close_thinking_token = close_thinking_token_,
-            .bridge_en_ids = bridge_en_ids_,
-            .bridge_zh_ids = bridge_zh_ids_,
-            .max_ctx_tokens = max_model_len_,
-            .max_replay_tokens = max_loop_recovery_replay_tokens_,
-            .counters = loop_stats_,
-            .on_rebase_reasoning = std::move(on_rebase),
-        };
-    };
-
     if (!x->stream) {
-        RecoveryContext rec = make_recovery();
+        RecoveryContext rec = recovery_context();
         try {
             pump(*x, [&req] { return req.is_connection_closed(); }, [](std::vector<text::Delta>&) {},
                  request_timeout_s_, decode_idle_timeout_s_, rec);
@@ -1120,7 +1226,7 @@ void ChatService::complete(const httplib::Request& req, httplib::Response& res, 
     res.set_header("Cache-Control", "no-cache");
     res.set_chunked_content_provider(
         "text/event-stream",
-        [this, state, make_recovery](std::size_t, httplib::DataSink& sink) -> bool {
+        [this, state](std::size_t, httplib::DataSink& sink) -> bool {
             try {
                 if (state->started.exchange(true, std::memory_order_acq_rel)) {
                     sink.done();
@@ -1128,7 +1234,7 @@ void ChatService::complete(const httplib::Request& req, httplib::Response& res, 
                 }
                 Exchange& ex = *state->x;
                 SseTransport transport(sink, state->cancelled);
-                RecoveryContext rec = make_recovery();
+                RecoveryContext rec = recovery_context();
                 try {
                     transport.write(sse_frame(dump(chunk_json(
                         ex.job->id, ex.created, model_id_, Json{{"role", "assistant"}, {"content", ""}},
@@ -1287,24 +1393,8 @@ void ChatService::complete_anthropic(const httplib::Request& req, httplib::Respo
                                         std::move(request.prefill_ids), std::move(stream_opts),
                                         request.stream, false);
 
-    auto make_recovery = [this](std::function<void(const std::string&)> on_rebase = {}) {
-        return RecoveryContext{
-            .fmt = fmt_,
-            .policy = loop_policy_,
-            .bridge = loop_bridge_,
-            .close_thinking_ids = close_thinking_ids_,
-            .close_thinking_token = close_thinking_token_,
-            .bridge_en_ids = bridge_en_ids_,
-            .bridge_zh_ids = bridge_zh_ids_,
-            .max_ctx_tokens = max_model_len_,
-            .max_replay_tokens = max_loop_recovery_replay_tokens_,
-            .counters = loop_stats_,
-            .on_rebase_reasoning = std::move(on_rebase),
-        };
-    };
-
     if (!x->stream) {
-        RecoveryContext rec = make_recovery();
+        RecoveryContext rec = recovery_context();
         try {
             pump(*x, [&req] { return req.is_connection_closed(); }, [](std::vector<text::Delta>&) {},
                  request_timeout_s_, decode_idle_timeout_s_, rec);
@@ -1341,7 +1431,7 @@ void ChatService::complete_anthropic(const httplib::Request& req, httplib::Respo
     res.set_header("Cache-Control", "no-cache");
     res.set_chunked_content_provider(
         "text/event-stream",
-        [this, state, msg_id, make_recovery](std::size_t, httplib::DataSink& sink) -> bool {
+        [this, state, msg_id](std::size_t, httplib::DataSink& sink) -> bool {
             try {
                 if (state->started.exchange(true, std::memory_order_acq_rel)) {
                     sink.done();
@@ -1351,7 +1441,7 @@ void ChatService::complete_anthropic(const httplib::Request& req, httplib::Respo
                 SseTransport transport(sink, state->cancelled, k_anthropic_heartbeat);
                 AnthropicStreamWriter writer(
                     msg_id, model_id_, [&](std::string_view frame) { transport.write(frame); });
-                RecoveryContext rec = make_recovery();
+                RecoveryContext rec = recovery_context();
                 try {
                     writer.start(static_cast<int>(ex.job->prompt_ids.size()));
                     pump(ex, [&] { return transport.poll(); },
@@ -1520,24 +1610,8 @@ void ChatService::complete_responses(const httplib::Request& req, httplib::Respo
                                         std::move(request.prefill_ids), std::move(stream_opts),
                                         request.stream, false);
 
-    auto make_recovery = [this](std::function<void(const std::string&)> on_rebase = {}) {
-        return RecoveryContext{
-            .fmt = fmt_,
-            .policy = loop_policy_,
-            .bridge = loop_bridge_,
-            .close_thinking_ids = close_thinking_ids_,
-            .close_thinking_token = close_thinking_token_,
-            .bridge_en_ids = bridge_en_ids_,
-            .bridge_zh_ids = bridge_zh_ids_,
-            .max_ctx_tokens = max_model_len_,
-            .max_replay_tokens = max_loop_recovery_replay_tokens_,
-            .counters = loop_stats_,
-            .on_rebase_reasoning = std::move(on_rebase),
-        };
-    };
-
     if (!x->stream) {
-        RecoveryContext rec = make_recovery();
+        RecoveryContext rec = recovery_context();
         try {
             pump(*x, [&req] { return req.is_connection_closed(); }, [](std::vector<text::Delta>&) {},
                  request_timeout_s_, decode_idle_timeout_s_, rec);
@@ -1576,7 +1650,7 @@ void ChatService::complete_responses(const httplib::Request& req, httplib::Respo
     res.set_header("Cache-Control", "no-cache");
     res.set_chunked_content_provider(
         "text/event-stream",
-        [this, state, shared_tr, resp_id, make_recovery](std::size_t, httplib::DataSink& sink) -> bool {
+        [this, state, shared_tr, resp_id](std::size_t, httplib::DataSink& sink) -> bool {
             try {
                 if (state->started.exchange(true, std::memory_order_acq_rel)) {
                     sink.done();
@@ -1586,7 +1660,7 @@ void ChatService::complete_responses(const httplib::Request& req, httplib::Respo
                 SseTransport transport(sink, state->cancelled);
                 ResponsesReply reply(resp_id, model_id_, ex.created, *shared_tr, true,
                                      [&](std::string_view frame) { transport.write(frame); });
-                RecoveryContext rec = make_recovery(
+                RecoveryContext rec = recovery_context(
                     [&](const std::string& clean) { reply.replace_reasoning(clean); });
                 try {
                     reply.start();
