@@ -223,14 +223,11 @@ enum class FinishWriters : uint8_t { all_threads, thread0 };
 template <FinishWriters k_writers = FinishWriters::all_threads>
 __device__ __forceinline__ bool finish_nparts(uint32_t* done, int parts, FastReduce& r) {
     if constexpr (k_writers == FinishWriters::all_threads) {
-        // Every CTA writer flushes global bin updates and hits CTA barrier before thread 0 signals
-        // done; removing either allows the last CTA to read and zero incomplete bins.
         __threadfence();
         __syncthreads();
     }
     if (threadIdx.x == 0) {
         uint32_t prev = 0u;
-        // GPU-scope acq_rel atomic publishes prior writes and acquires all prior CTAs' updates.
         asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;"
                      : "=r"(prev)
                      : "l"(done)
