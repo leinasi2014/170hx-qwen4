@@ -58,6 +58,7 @@ struct PromptImage {
 struct Prompt {
     std::span<const int32_t> ids;
     std::span<const PromptImage> images;
+    int stable_prefix_tokens = 0;
 };
 
 enum class ReuseMode : uint8_t {

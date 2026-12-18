@@ -116,6 +116,12 @@ class StreamParser {
   std::vector<Delta> finish();
 
   bool finished() const noexcept { return saw_stop_token_ || stopped_by_string_ || finish_reason_.has_value(); }
+  bool in_reasoning() const noexcept {
+    return state_ == State::Body &&
+           (kind_ == Kind::Thinking || (kind_ == Kind::Text && parse_think_tags_ && in_think_tag_));
+  }
+  bool content_emitted() const noexcept { return content_emitted_; }
+  int tool_call_count() const noexcept { return tool_call_count_; }
   Completion result() const;
   int num_tokens() const noexcept { return num_tokens_; }
   int reasoning_tokens() const noexcept { return reasoning_tokens_; }
@@ -216,6 +222,8 @@ class ChatFormat {
                    StreamOptions options) const;
   std::vector<int32_t> stop_ids() const;
   std::vector<int32_t> no_thinking_prefill() const;
+  std::vector<int32_t> close_thinking_ids() const;
+  std::optional<int32_t> close_thinking_token() const noexcept;
   std::string decode(std::span<const int32_t> ids) const;
   const Tokenizer& tokenizer() const;
   void note_generation(std::string_view prompt_text, std::span<const int32_t> prompt_ids,

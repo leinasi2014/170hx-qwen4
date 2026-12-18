@@ -375,6 +375,8 @@ curl -s http://127.0.0.1:8099/v1/stats | jq '{router: .router}'
 | `--append-system-file PATH` | `SEPPIA_APPEND_SYSTEM_FILE` | - | 服务端统一追加的 UTF-8 系统提示词文件 |
 | `--request-timeout SEC` | - | `0` (无限制) | 请求总时长上限（含排队与预填充） |
 | `--decode-idle-timeout SEC` | - | `0` (无限制) | 首个生成 token 后相邻 token 之间的最大静音秒数 |
+| `--on-reasoning-loop MODE` | `SEPPIA_ON_REASONING_LOOP` | `recover` | 思考复读处理策略：`recover`（同槽位检查点外科恢复）或 `abort`（立即中止） |
+| `--loop-recovery-bridge MODE` | `SEPPIA_LOOP_RECOVERY_BRIDGE` | `adaptive` | 恢复收束桥接模式：`adaptive`（按语言自适应）或 `none`（仅原生关闭思考标签） |
 | *(环境变量控制)* | `SEPPIA_ALLREDUCE` | `auto` | 强制指定 AllReduce 后端：`auto` / `direct` / `bounce` |
 
 ---
@@ -435,7 +437,7 @@ fast = client.chat.completions.create(
 
 长任务用量与防护说明：
 - Chat Completions 在 `usage.completion_tokens_details.reasoning_tokens` 返回推理 token 计数（已含于 `completion_tokens`）；流式请求需传 `stream_options.include_usage=true`。
-- 服务端采用 `2048`-token 滑动环形检测器，每 `64` 个 token 检查周期 `1..256` 的精确复读：思考区连续精确复读达 `1024` token（周期 `1..128`）或 `1536` token（周期 `129..256`）即自动取消并返回 `reasoning_loop`；正文区针对多词短语/句子复读（周期 `8..256` 且单周期含 `>= 4` 个不同 token）达 `2048` token 时自动取消并返回 `repetition_loop`。
+- 服务端采用 `2048`-token 滑动环形检测器，每 `64` 个 token 检查周期 `1..256` 的精确复读：思考区连续精确复读达 `1024` token（周期 `1..128`）或 `1536` token（周期 `129..256`）即触发处理；默认 `--on-reasoning-loop=recover` 会在同一 Job 与同一槽位上执行单次原子回退，回滚至干净思考边界并注入原生思考结束序列转入正文/工具调用，同时保留原始提示词检查点不破坏下轮 KV 命中（非流式响应附加 `X-Seppia-Loop-Recovered: 1` 响应头，统计计数见 `/v1/stats`）。使用 `--on-reasoning-loop=abort` 或恢复后发生复发（重入思考、空答或 `512`-token 正文复读）时立即中止并返回 `reasoning_loop` / `repetition_loop`；普通正文区多词短语/句子复读（周期 `8..256` 且单周期含 `>= 4` 个不同 token）达 `2048` token 时自动中止并返回 `repetition_loop`。
 
 ---
 

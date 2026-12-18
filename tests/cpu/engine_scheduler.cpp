@@ -629,6 +629,277 @@ void test_continuous_batch_mid_run_withdraw_and_failure_isolation() {
     SEPPIA_TEST_EQ(engine.release_contract_violations(), 0);
 }
 
+void test_rebase_epoch_fence_full_queue_cancel_and_budget() {
+    {
+        std::mutex step_mu;
+        std::condition_variable step_cv;
+        int steps_seen = 0;
+        bool release_step2 = false;
+        std::vector<int32_t> start_tags;
+
+        FakeConfig cfg;
+        cfg.max_batch = 1;
+        cfg.continuous_batch = true;
+        cfg.chunk_tokens = 2;
+        cfg.responder = [&](const Prompt& p) -> std::vector<int32_t> {
+            {
+                std::lock_guard lk(step_mu);
+                start_tags.push_back(p.ids[0]);
+            }
+            if (p.ids[0] == 1 && p.stable_prefix_tokens == 0) {
+                return {101, 102, 103, 104, 105, 106, 107, 108, 999};
+            }
+            if (p.ids[0] == 1 && p.stable_prefix_tokens > 0) {
+                return {201, 202, 203, 204, 205, 206, 999};
+            }
+            return {301, 302, 999};
+        };
+        cfg.on_step = [&](std::span<const int>) {
+            std::unique_lock lk(step_mu);
+            ++steps_seen;
+            step_cv.notify_all();
+            if (steps_seen == 2) {
+                step_cv.wait(lk, [&] { return release_step2; });
+            }
+        };
+
+        std::atomic<int> finished_cb_count{0};
+        FakeEngine engine(std::move(cfg));
+        Scheduler sched(
+            engine, {999}, 1,
+            [&](const Job&, const GenerateStats&, std::span<const int32_t>) {
+                finished_cb_count.fetch_add(1, std::memory_order_relaxed);
+            });
+
+        auto j1 = std::make_shared<Job>(std::vector<int32_t>{1, 10}, 32, Sampling{},
+                                        std::vector<PromptImage>{}, "prompt-1");
+        auto j2 = std::make_shared<Job>(std::vector<int32_t>{2, 20}, 32, Sampling{},
+                                        std::vector<PromptImage>{}, "prompt-2");
+        const std::string orig_id = j1->id;
+        SEPPIA_TEST_CHECK(sched.submit(j1));
+        SEPPIA_TEST_CHECK(sched.submit(j2));
+        SEPPIA_TEST_CHECK(!sched.submit(std::make_shared<Job>(std::vector<int32_t>{3}, 8, Sampling{})));
+
+        {
+            std::unique_lock lk(step_mu);
+            step_cv.wait(lk, [&] { return steps_seen >= 2; });
+        }
+
+        const JobBatch first = j1->take(std::chrono::seconds(2));
+        SEPPIA_TEST_EQ(first.tokens.size(), std::size_t{2});
+        SEPPIA_TEST_EQ(first.tokens[0], 101);
+        SEPPIA_TEST_EQ(first.tokens[1], 102);
+
+        Sampling s_rec{};
+        s_rec.seed = 42;
+        SEPPIA_TEST_CHECK(j1->request_rebase(Job::Rebase{
+            .prompt_ids = {1, 10, 101, 777},
+            .stable_prefix_tokens = 2,
+            .max_new_tokens = 4,
+            .sampling = s_rec,
+            .fallback_error = "reasoning_loop",
+        }));
+
+        {
+            std::lock_guard lk(step_mu);
+            release_step2 = true;
+        }
+        step_cv.notify_all();
+
+        std::optional<std::string> err1;
+        const auto post_rebase = drain_job(*j1, &err1);
+        SEPPIA_TEST_CHECK(!err1.has_value());
+        SEPPIA_TEST_EQ(j1->id, orig_id);
+        SEPPIA_TEST_EQ(post_rebase.size(), std::size_t{4});
+        SEPPIA_TEST_EQ(post_rebase[0], 201);
+        SEPPIA_TEST_EQ(post_rebase[1], 202);
+        SEPPIA_TEST_EQ(post_rebase[2], 203);
+        SEPPIA_TEST_EQ(post_rebase[3], 204);
+        SEPPIA_TEST_CHECK(j1->stats().has_value());
+        SEPPIA_TEST_CHECK(j1->stats()->finish == FinishReason::length);
+        SEPPIA_TEST_EQ(j1->reused_tokens(), 0);
+
+        const auto out2 = drain_job(*j2);
+        SEPPIA_TEST_EQ(out2.size(), std::size_t{3});
+        SEPPIA_TEST_EQ(out2[0], 301);
+        SEPPIA_TEST_EQ(finished_cb_count.load(), 1);
+
+        const auto calls = engine.calls();
+        SEPPIA_TEST_EQ(calls.size(), std::size_t{3});
+        SEPPIA_TEST_EQ(calls[0].prompt_ids[0], 1);
+        SEPPIA_TEST_EQ(calls[0].stable_prefix_tokens, 0);
+        SEPPIA_TEST_EQ(calls[1].prompt_ids[0], 1);
+        SEPPIA_TEST_EQ(calls[1].stable_prefix_tokens, 2);
+        SEPPIA_TEST_EQ(calls[1].max_new_tokens, 4);
+        SEPPIA_TEST_EQ(calls[2].prompt_ids[0], 2);
+        SEPPIA_TEST_EQ(engine.release_contract_violations(), 0);
+    }
+
+    {
+        std::mutex step_mu;
+        std::condition_variable step_cv;
+        bool in_step1 = false;
+        bool release_step1 = false;
+
+        FakeConfig cfg;
+        cfg.max_batch = 1;
+        cfg.continuous_batch = true;
+        cfg.chunk_tokens = 1;
+        cfg.default_tokens = {10, 11, 12, 13, 14, 999};
+        cfg.on_step = [&](std::span<const int>) {
+            std::unique_lock lk(step_mu);
+            in_step1 = true;
+            step_cv.notify_all();
+            step_cv.wait(lk, [&] { return release_step1; });
+        };
+
+        FakeEngine engine(std::move(cfg));
+        Scheduler sched(engine, {999}, 0);
+        auto j = std::make_shared<Job>(std::vector<int32_t>{5, 6}, 16, Sampling{});
+        SEPPIA_TEST_CHECK(sched.submit(j));
+
+        {
+            std::unique_lock lk(step_mu);
+            step_cv.wait(lk, [&] { return in_step1; });
+        }
+
+        SEPPIA_TEST_CHECK(j->request_rebase(Job::Rebase{
+            .prompt_ids = {5, 6, 7},
+            .stable_prefix_tokens = 2,
+            .max_new_tokens = 8,
+            .sampling = Sampling{},
+            .fallback_error = "reasoning_loop",
+        }));
+        sched.withdraw(j);
+
+        {
+            std::lock_guard lk(step_mu);
+            release_step1 = true;
+        }
+        step_cv.notify_all();
+
+        (void)drain_job(*j);
+        SEPPIA_TEST_EQ(engine.calls().size(), std::size_t{1});
+        SEPPIA_TEST_CHECK(j->stats().has_value());
+        SEPPIA_TEST_CHECK(j->stats()->finish == FinishReason::cancelled);
+    }
+
+    {
+        std::mutex step_mu;
+        std::condition_variable step_cv;
+        bool in_step1 = false;
+        bool release_step1 = false;
+
+        FakeConfig cfg;
+        cfg.max_batch = 1;
+        cfg.continuous_batch = true;
+        cfg.chunk_tokens = 1;
+        cfg.responder = [](const Prompt& p) -> std::vector<int32_t> {
+            if (p.stable_prefix_tokens > 0) throw std::runtime_error("forced rebase engine error");
+            return {10, 11, 12, 999};
+        };
+        cfg.on_step = [&](std::span<const int>) {
+            std::unique_lock lk(step_mu);
+            in_step1 = true;
+            step_cv.notify_all();
+            step_cv.wait(lk, [&] { return release_step1; });
+        };
+
+        FakeEngine engine(std::move(cfg));
+        Scheduler sched(engine, {999}, 0);
+        auto j = std::make_shared<Job>(std::vector<int32_t>{7, 8}, 16, Sampling{});
+        SEPPIA_TEST_CHECK(sched.submit(j));
+
+        {
+            std::unique_lock lk(step_mu);
+            step_cv.wait(lk, [&] { return in_step1; });
+        }
+
+        SEPPIA_TEST_CHECK(j->request_rebase(Job::Rebase{
+            .prompt_ids = {7, 8, 9},
+            .stable_prefix_tokens = 2,
+            .max_new_tokens = 8,
+            .sampling = Sampling{},
+            .fallback_error = "reasoning_loop",
+        }));
+        {
+            std::lock_guard lk(step_mu);
+            release_step1 = true;
+        }
+        step_cv.notify_all();
+
+        std::optional<std::string> err;
+        const auto toks = drain_job(*j, &err);
+        SEPPIA_TEST_CHECK(toks.empty());
+        SEPPIA_TEST_CHECK(err.has_value());
+        SEPPIA_TEST_EQ(*err, std::string("reasoning_loop"));
+        SEPPIA_TEST_EQ(engine.active_slot_count(), 0);
+        SEPPIA_TEST_EQ(engine.release_contract_violations(), 0);
+
+        SEPPIA_TEST_CHECK(!j->request_rebase(Job::Rebase{
+            .prompt_ids = {7, 8, 9},
+            .stable_prefix_tokens = 2,
+            .max_new_tokens = 8,
+            .sampling = Sampling{},
+            .fallback_error = "reasoning_loop",
+        }));
+    }
+}
+
+void test_sequential_run_job_rebase_parity() {
+    FakeConfig cfg;
+    cfg.max_batch = 1;
+    cfg.continuous_batch = false;
+    cfg.chunk_tokens = 1;
+    cfg.token_delay_s = 0.008;
+    cfg.responder = [](const Prompt& p) -> std::vector<int32_t> {
+        if (p.stable_prefix_tokens > 0) {
+            return {501, 502, 503, 999};
+        }
+        return {11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 999};
+    };
+
+    std::atomic<int> finished_cb_count{0};
+    FakeEngine engine(std::move(cfg));
+    Scheduler sched(
+        engine, {999}, 1,
+        [&](const Job&, const GenerateStats&, std::span<const int32_t>) {
+            finished_cb_count.fetch_add(1, std::memory_order_relaxed);
+        });
+
+    auto job = std::make_shared<Job>(std::vector<int32_t>{4, 5}, 32, Sampling{},
+                                     std::vector<PromptImage>{}, "seq-prompt");
+    SEPPIA_TEST_CHECK(sched.submit(job));
+
+    const JobBatch b1 = job->take(std::chrono::seconds(2));
+    SEPPIA_TEST_CHECK(!b1.tokens.empty() && !b1.end);
+    SEPPIA_TEST_EQ(b1.tokens[0], 11);
+
+    SEPPIA_TEST_CHECK(job->request_rebase(Job::Rebase{
+        .prompt_ids = {4, 5, 11, 888},
+        .stable_prefix_tokens = 2,
+        .max_new_tokens = 10,
+        .sampling = Sampling{},
+        .fallback_error = "reasoning_loop",
+    }));
+
+    std::optional<std::string> err;
+    const auto post = drain_job(*job, &err);
+    SEPPIA_TEST_CHECK(!err.has_value());
+    SEPPIA_TEST_EQ(post.size(), std::size_t{4});
+    SEPPIA_TEST_EQ(post[0], 501);
+    SEPPIA_TEST_EQ(post[1], 502);
+    SEPPIA_TEST_EQ(post[2], 503);
+    SEPPIA_TEST_EQ(post[3], 999);
+    SEPPIA_TEST_EQ(finished_cb_count.load(), 0);
+    SEPPIA_TEST_EQ(job->reused_tokens(), 0);
+
+    const auto calls = engine.calls();
+    SEPPIA_TEST_EQ(calls.size(), std::size_t{2});
+    SEPPIA_TEST_EQ(calls[0].stable_prefix_tokens, 0);
+    SEPPIA_TEST_EQ(calls[1].stable_prefix_tokens, 2);
+}
+
 }
 
 int main() {
@@ -642,5 +913,7 @@ int main() {
         test_fake_engine_continuous_contracts();
         test_continuous_batch_four_slots_interleaved_and_admission();
         test_continuous_batch_mid_run_withdraw_and_failure_isolation();
+        test_rebase_epoch_fence_full_queue_cancel_and_budget();
+        test_sequential_run_job_rebase_parity();
     });
 }

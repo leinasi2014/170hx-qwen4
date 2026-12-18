@@ -944,7 +944,9 @@ void test_qwen4_openai_sampling_and_timeout() {
                 return fmt.tokenizer().encode(cases.at(index++).reply, true);
             };
             FakeEngine engine_loop(std::move(cfg_loop));
-            serve::Server tserver(engine_loop, fmt, {});
+            serve::ServerOptions abort_opts;
+            abort_opts.reasoning_loop_policy = serve::ReasoningLoopPolicy::abort;
+            serve::Server tserver(engine_loop, fmt, abort_opts);
             SEPPIA_TEST_CHECK(tserver.bind("127.0.0.1", 0));
             tserver.start();
             httplib::Client tcli("127.0.0.1", tserver.port());
@@ -2062,6 +2064,550 @@ void test_continuous_batch_http_streaming_and_ssd_stats() {
     server.stop();
 }
 
+void test_surgical_loop_recovery_and_protocols() {
+    SEPPIA_TEST_CHECK(serve::parse_reasoning_loop_policy("recover") ==
+                      serve::ReasoningLoopPolicy::recover);
+    SEPPIA_TEST_CHECK(serve::parse_reasoning_loop_policy(" ABORT ") ==
+                      serve::ReasoningLoopPolicy::abort);
+    SEPPIA_TEST_CHECK(!serve::parse_reasoning_loop_policy("invalid").has_value());
+    SEPPIA_TEST_CHECK(serve::parse_loop_recovery_bridge("adaptive") ==
+                      serve::LoopRecoveryBridge::adaptive);
+    SEPPIA_TEST_CHECK(serve::parse_loop_recovery_bridge(" NONE ") ==
+                      serve::LoopRecoveryBridge::none);
+    SEPPIA_TEST_CHECK(!serve::parse_loop_recovery_bridge("other").has_value());
+
+    const text::ChatFormat base_fmt = make_qwen4_http_format();
+    const std::string recover_tmpl =
+        "{%- for m in messages -%}"
+        "{{- '<|im_start|>' + m.role + '\n' -}}"
+        "{%- if m.role == 'assistant' -%}"
+        "{{- '<think>\n' + (m.reasoning_content or '') + '\n</think>\n\n' + (m.content or '') -}}"
+        "{%- else -%}"
+        "{{- m.content or '' -}}"
+        "{%- endif -%}"
+        "{{- '<|im_end|>\n' -}}"
+        "{%- endfor -%}"
+        "{%- if add_generation_prompt -%}"
+        "{%- if enable_thinking is defined and not enable_thinking -%}"
+        "{{- '<|im_start|>assistant\n<think></think>' -}}"
+        "{%- else -%}"
+        "{{- '<|im_start|>assistant\n<think>' -}}"
+        "{%- endif -%}"
+        "{%- endif -%}";
+    const text::ChatFormat fmt = text::ChatFormat::from_parts(base_fmt.tokenizer(), recover_tmpl);
+    auto make_pattern = [](int len, int salt) {
+        std::string s;
+        s.reserve(static_cast<std::size_t>(len));
+        for (int i = 0; i < len; ++i) {
+            const uint32_t h = static_cast<uint32_t>(i + salt * 1000) * 2654435761u;
+            s.push_back(static_cast<char>('a' + ((h >> 24) % 10u)));
+        }
+        return s;
+    };
+    auto repeat_to = [](const std::string& unit, int total) {
+        std::string out;
+        out.reserve(static_cast<std::size_t>(total + unit.size()));
+        while (static_cast<int>(out.size()) < total) out += unit;
+        return out;
+    };
+    const std::string unit_62 = make_pattern(62, 7);
+    const std::string unit_256 = make_pattern(256, 11);
+
+    {
+        for (const bool continuous : {true, false}) {
+            FakeConfig cfg;
+            cfg.model_id = "qwen4-recover-3apis";
+            cfg.max_batch = 1;
+            cfg.continuous_batch = continuous;
+            cfg.chunk_tokens = 128;
+            cfg.token_delay_s = 0.002;
+            cfg.responder = [&](const Prompt& p) -> std::vector<int32_t> {
+                if (p.stable_prefix_tokens > 0) {
+                    const std::string dec = fmt.tokenizer().decode(p.ids);
+                    if (dec.find("TOOL_CASE") != std::string::npos) {
+                        return fmt.tokenizer().encode(
+                            "<tool_call>\n<function=get_weather>\n<parameter=city>\nTokyo\n"
+                            "</parameter>\n</function>\n</tool_call><|im_end|>",
+                            true);
+                    }
+                    return fmt.tokenizer().encode("Recovered final answer.<|im_end|>", true);
+                }
+                const std::string dec = fmt.tokenizer().decode(p.ids);
+                if (dec.find("FOLLOWUP_AFTER_RECOVERY") != std::string::npos) {
+                    return fmt.tokenizer().encode("Clean followup.<|im_end|>", true);
+                }
+                const std::string loop_body =
+                    "Step one verified.\nTrailing partial thought" + repeat_to(unit_62, 4096) +
+                    "</think>Should never reach<|im_end|>";
+                return fmt.tokenizer().encode(loop_body, true);
+            };
+
+            FakeEngine engine(std::move(cfg));
+            serve::ServerOptions opts;
+            opts.model_id = "qwen4-recover-3apis";
+            opts.reasoning_loop_policy = serve::ReasoningLoopPolicy::recover;
+            opts.loop_recovery_bridge = serve::LoopRecoveryBridge::adaptive;
+            serve::Server server(engine, fmt, opts);
+            SEPPIA_TEST_CHECK(server.bind("127.0.0.1", 0));
+            server.start();
+            httplib::Client cli("127.0.0.1", server.port());
+            cli.set_read_timeout(10, 0);
+
+            {
+                const Json req = {
+                    {"model", "qwen4-recover-3apis"},
+                    {"messages", Json::array({{{"role", "user"}, {"content", "English question"}}})},
+                    {"max_tokens", 4096},
+                    {"temperature", 0.65},
+                    {"top_p", 0.9},
+                    {"presence_penalty", 0.25},
+                    {"seed", 123},
+                    {"stream", false},
+                };
+                const auto res = cli.Post("/v1/chat/completions", req.dump(), "application/json");
+                SEPPIA_TEST_CHECK(res != nullptr);
+                SEPPIA_TEST_EQ(res->status, 200);
+                SEPPIA_TEST_EQ(res->get_header_value("X-Seppia-Loop-Recovered"), std::string("1"));
+                const Json j = Json::parse(res->body);
+                const Json& msg = j.at("choices")[0].at("message");
+                SEPPIA_TEST_EQ(j.at("choices")[0].at("finish_reason").get<std::string>(),
+                               std::string("stop"));
+                SEPPIA_TEST_EQ(msg.at("content").get<std::string>(),
+                               std::string("Recovered final answer."));
+                SEPPIA_TEST_EQ(msg.at("reasoning_content").get<std::string>(),
+                               std::string("Step one verified.\n"));
+                SEPPIA_TEST_CHECK(msg.at("reasoning_content").get<std::string>().find("Considering") ==
+                                  std::string::npos);
+
+                const auto calls = engine.calls();
+                SEPPIA_TEST_EQ(calls.size(), std::size_t{2});
+                SEPPIA_TEST_EQ(calls[0].stable_prefix_tokens, 0);
+                SEPPIA_TEST_EQ(calls[1].stable_prefix_tokens,
+                               static_cast<int>(calls[0].prompt_ids.size()));
+                SEPPIA_TEST_CHECK(std::fabs(calls[1].sampling.temperature - 0.65f) < 1e-5f);
+                SEPPIA_TEST_CHECK(std::fabs(calls[1].sampling.presence_penalty - 0.25f) < 1e-5f);
+                SEPPIA_TEST_CHECK(std::fabs(calls[1].sampling.repetition_penalty - 1.0f) < 1e-5f);
+                SEPPIA_TEST_CHECK(calls[1].sampling.seed.has_value() && *calls[1].sampling.seed == 124);
+                const std::string rebase_text = fmt.tokenizer().decode(calls[1].prompt_ids);
+                SEPPIA_TEST_CHECK(rebase_text.find("Considering the current verified facts") !=
+                                  std::string::npos);
+                SEPPIA_TEST_CHECK(rebase_text.find("Trailing partial thought") == std::string::npos);
+
+                const Json& u = j.at("usage");
+                SEPPIA_TEST_EQ(u.at("prompt_tokens").get<int>(),
+                               static_cast<int>(calls[0].prompt_ids.size()));
+                SEPPIA_TEST_EQ(u.at("prompt_tokens_details").at("cached_tokens").get<int>(), 0);
+                const int comp = u.at("completion_tokens").get<int>();
+                const int reas = u.at("completion_tokens_details").at("reasoning_tokens").get<int>();
+                SEPPIA_TEST_CHECK(comp > reas && reas >= 1024);
+            }
+
+            {
+                const Json req = {
+                    {"model", "qwen4-recover-3apis"},
+                    {"messages", Json::array({{{"role", "user"}, {"content", "Stream chat"}}})},
+                    {"max_tokens", 4096},
+                    {"stream", true},
+                    {"stream_options", {{"include_usage", true}}},
+                };
+                const auto res = cli.Post("/v1/chat/completions", req.dump(), "application/json");
+                SEPPIA_TEST_CHECK(res != nullptr);
+                SEPPIA_TEST_EQ(res->status, 200);
+                SEPPIA_TEST_CHECK(!res->has_header("X-Seppia-Loop-Recovered"));
+
+                std::string seen_id;
+                std::string streamed_reasoning;
+                std::string streamed_content;
+                int prev_x_comp = 0;
+                bool saw_done = false;
+                Json final_usage;
+                std::size_t pos = 0;
+                while (pos < res->body.size()) {
+                    const std::size_t nl = res->body.find('\n', pos);
+                    const std::string line = res->body.substr(
+                        pos, nl == std::string::npos ? std::string::npos : nl - pos);
+                    pos = nl == std::string::npos ? res->body.size() : nl + 1;
+                    if (!line.starts_with("data: ")) continue;
+                    const std::string payload = line.substr(6);
+                    if (payload == "[DONE]") {
+                        saw_done = true;
+                        break;
+                    }
+                    const Json chunk = Json::parse(payload);
+                    if (seen_id.empty()) seen_id = chunk.at("id").get<std::string>();
+                    SEPPIA_TEST_EQ(chunk.at("id").get<std::string>(), seen_id);
+                    if (chunk.contains("x_completion_tokens")) {
+                        const int cur_x = chunk.at("x_completion_tokens").get<int>();
+                        SEPPIA_TEST_CHECK(cur_x >= prev_x_comp);
+                        prev_x_comp = cur_x;
+                    }
+                    if (chunk.contains("usage") && !chunk["usage"].is_null()) {
+                        final_usage = chunk["usage"];
+                    }
+                    if (!chunk.at("choices").empty()) {
+                        const Json& d = chunk.at("choices")[0].at("delta");
+                        if (d.contains("reasoning_content") && d["reasoning_content"].is_string()) {
+                            streamed_reasoning += d["reasoning_content"].get<std::string>();
+                        }
+                        if (d.contains("content") && d["content"].is_string()) {
+                            streamed_content += d["content"].get<std::string>();
+                        }
+                    }
+                }
+                SEPPIA_TEST_CHECK(saw_done);
+                SEPPIA_TEST_EQ(streamed_content, std::string("Recovered final answer."));
+                SEPPIA_TEST_CHECK(streamed_reasoning.find("Considering") == std::string::npos);
+                SEPPIA_TEST_CHECK(streamed_reasoning.size() < 450);
+                SEPPIA_TEST_CHECK(!final_usage.is_null());
+                SEPPIA_TEST_CHECK(final_usage.at("completion_tokens").get<int>() >= prev_x_comp);
+            }
+
+            {
+                const Json anth_tools = Json::array({{
+                    {"name", "get_weather"},
+                    {"description", "weather"},
+                    {"input_schema",
+                     {{"type", "object"},
+                      {"properties", {{"city", {{"type", "string"}}}}}}},
+                }});
+                const Json anth_ns = {
+                    {"model", "qwen4-recover-3apis"},
+                    {"max_tokens", 4096},
+                    {"tools", anth_tools},
+                    {"messages", Json::array({{{"role", "user"}, {"content", "TOOL_CASE"}}})},
+                    {"stream", false},
+                };
+                const auto r_ns = cli.Post("/v1/messages", anth_ns.dump(), "application/json");
+                SEPPIA_TEST_CHECK(r_ns != nullptr);
+                SEPPIA_TEST_EQ(r_ns->status, 200);
+                SEPPIA_TEST_EQ(r_ns->get_header_value("X-Seppia-Loop-Recovered"), std::string("1"));
+                const Json j_ns = Json::parse(r_ns->body);
+                SEPPIA_TEST_EQ(j_ns.at("stop_reason").get<std::string>(), std::string("tool_use"));
+                bool found_tool = false;
+                for (const Json& blk : j_ns.at("content")) {
+                    if (blk.at("type") == "thinking") {
+                        SEPPIA_TEST_EQ(blk.at("thinking").get<std::string>(),
+                                       std::string("Step one verified.\n"));
+                    }
+                    if (blk.at("type") == "tool_use") {
+                        found_tool = true;
+                        SEPPIA_TEST_EQ(blk.at("name").get<std::string>(), std::string("get_weather"));
+                        SEPPIA_TEST_EQ(blk.at("input").at("city").get<std::string>(),
+                                       std::string("Tokyo"));
+                    }
+                }
+                SEPPIA_TEST_CHECK(found_tool);
+
+                const Json anth_s = {
+                    {"model", "qwen4-recover-3apis"},
+                    {"max_tokens", 4096},
+                    {"messages", Json::array({{{"role", "user"}, {"content", "Anthropic SSE"}}})},
+                    {"stream", true},
+                };
+                const auto r_s = cli.Post("/v1/messages", anth_s.dump(), "application/json");
+                SEPPIA_TEST_CHECK(r_s != nullptr && r_s->status == 200);
+                int msg_start_cnt = 0;
+                int thinking_blk_cnt = 0;
+                int text_blk_cnt = 0;
+                std::size_t p = 0;
+                while ((p = r_s->body.find("event: message_start", p)) != std::string::npos) {
+                    ++msg_start_cnt;
+                    p += 20;
+                }
+                p = 0;
+                while ((p = r_s->body.find("\"type\":\"thinking\"", p)) != std::string::npos) {
+                    ++thinking_blk_cnt;
+                    p += 17;
+                }
+                p = 0;
+                while ((p = r_s->body.find("\"type\":\"text\"", p)) != std::string::npos) {
+                    ++text_blk_cnt;
+                    p += 13;
+                }
+                SEPPIA_TEST_EQ(msg_start_cnt, 1);
+                SEPPIA_TEST_EQ(thinking_blk_cnt, 1);
+                SEPPIA_TEST_EQ(text_blk_cnt, 1);
+                SEPPIA_TEST_CHECK(r_s->body.find("Recovered final answer.") != std::string::npos);
+            }
+
+            {
+                const Json resp_tools = Json::array({{
+                    {"type", "function"},
+                    {"name", "get_weather"},
+                    {"description", "weather"},
+                    {"parameters",
+                     {{"type", "object"},
+                      {"properties", {{"city", {{"type", "string"}}}}}}},
+                }});
+                const Json resp_s = {
+                    {"model", "qwen4-recover-3apis"},
+                    {"store", true},
+                    {"max_output_tokens", 4096},
+                    {"tools", resp_tools},
+                    {"input", "TOOL_CASE Responses stream recover"},
+                    {"stream", true},
+                };
+                const auto r_s = cli.Post("/v1/responses", resp_s.dump(), "application/json");
+                SEPPIA_TEST_CHECK(r_s != nullptr && r_s->status == 200);
+                SEPPIA_TEST_CHECK(r_s->body.find("event: response.completed") != std::string::npos);
+
+                const std::size_t comp_pos = r_s->body.find("event: response.completed\ndata: ");
+                SEPPIA_TEST_CHECK(comp_pos != std::string::npos);
+                const std::size_t data_start = comp_pos + 32;
+                const std::size_t data_end = r_s->body.find('\n', data_start);
+                const Json completed = Json::parse(r_s->body.substr(data_start, data_end - data_start));
+                const std::string resp_id = completed.at("response").at("id").get<std::string>();
+
+                const auto fetched = cli.Get(("/v1/responses/" + resp_id).c_str());
+                SEPPIA_TEST_CHECK(fetched != nullptr && fetched->status == 200);
+                const Json stored = Json::parse(fetched->body);
+                bool checked_stored_reasoning = false;
+                std::string call_id;
+                for (const Json& item : stored.at("output")) {
+                    if (item.at("type") == "reasoning") {
+                        checked_stored_reasoning = true;
+                        SEPPIA_TEST_EQ(item.at("content")[0].at("text").get<std::string>(),
+                                       std::string("Step one verified.\n"));
+                    }
+                    if (item.at("type") == "function_call") {
+                        call_id = item.at("call_id").get<std::string>();
+                    }
+                }
+                SEPPIA_TEST_CHECK(checked_stored_reasoning);
+                SEPPIA_TEST_CHECK(!call_id.empty());
+
+                const Json resp_next = {
+                    {"model", "qwen4-recover-3apis"},
+                    {"store", false},
+                    {"previous_response_id", resp_id},
+                    {"input",
+                     Json::array({{
+                         {"type", "function_call_output"},
+                         {"call_id", call_id},
+                         {"output", "FOLLOWUP_AFTER_RECOVERY Tokyo 22C"},
+                     }})},
+                    {"stream", false},
+                };
+                const auto r_next = cli.Post("/v1/responses", resp_next.dump(), "application/json");
+                SEPPIA_TEST_CHECK(r_next != nullptr && r_next->status == 200);
+                const auto last_prompt = fmt.tokenizer().decode(engine.calls().back().prompt_ids);
+                SEPPIA_TEST_CHECK(last_prompt.find("Step one verified.") != std::string::npos);
+                SEPPIA_TEST_CHECK(last_prompt.find(unit_62) == std::string::npos);
+                SEPPIA_TEST_CHECK(last_prompt.find("Considering") == std::string::npos);
+
+                const Json resp_ns = {
+                    {"model", "qwen4-recover-3apis"},
+                    {"store", false},
+                    {"max_output_tokens", 4096},
+                    {"input", "Responses non-stream recover"},
+                    {"stream", false},
+                };
+                const auto r_ns = cli.Post("/v1/responses", resp_ns.dump(), "application/json");
+                SEPPIA_TEST_CHECK(r_ns != nullptr && r_ns->status == 200);
+                SEPPIA_TEST_EQ(r_ns->get_header_value("X-Seppia-Loop-Recovered"), std::string("1"));
+            }
+
+            wait_until_idle(cli);
+            const auto st_res = cli.Get("/v1/stats");
+            SEPPIA_TEST_CHECK(st_res != nullptr && st_res->status == 200);
+            const Json lr = Json::parse(st_res->body).at("loop_recovery");
+            SEPPIA_TEST_EQ(lr.at("policy").get<std::string>(), std::string("recover"));
+            SEPPIA_TEST_EQ(lr.at("bridge").get<std::string>(), std::string("adaptive"));
+            SEPPIA_TEST_EQ(lr.at("attempted").get<uint64_t>(), uint64_t{6});
+            SEPPIA_TEST_EQ(lr.at("recovered").get<uint64_t>(), uint64_t{6});
+            SEPPIA_TEST_EQ(lr.at("relapsed").get<uint64_t>(), uint64_t{0});
+            SEPPIA_TEST_EQ(lr.at("skipped").get<uint64_t>(), uint64_t{0});
+            server.stop();
+        }
+    }
+
+    {
+        struct SnapCase {
+            std::string tag;
+            std::vector<int32_t> first_reply_ids;
+            std::string expect_reasoning;
+            bool expect_zh_bridge = false;
+        };
+        auto enc = [&](std::string_view s) { return fmt.tokenizer().encode(s, true); };
+        auto concat_ids = [](std::vector<int32_t> a, const std::vector<int32_t>& b) {
+            a.insert(a.end(), b.begin(), b.end());
+            return a;
+        };
+        std::vector<int32_t> zh_split_sentence =
+            enc("\xE6\xB5\x8B\xE8\xAF\x95\xE5\xAE\x8C\xE6\x88\x90\xE3\x80\x82"
+                "\xE4\xB8\xAD\xE6\x96\x87\xE5\x89\x8D\xE7\xBC\x80\xE4\xB8\xAD");
+        zh_split_sentence.pop_back();
+        std::vector<int32_t> zh_split_no_punct =
+            enc("\xE4\xB8\xAD\xE6\x96\x87\xE5\x89\x8D\xE7\xBC\x80\xE4\xB8\xAD");
+        zh_split_no_punct.pop_back();
+
+        const std::vector<int32_t> loop_62_ids = enc(repeat_to(unit_62, 3000));
+        const std::vector<SnapCase> snap_cases{
+            {"ZERO", enc(std::string(3000, 'a')), "", false},
+            {"P256", enc("Clean line.\n" + repeat_to(unit_256, 3000)), "Clean line.\n", false},
+            {"UTF8ZH_SENT", concat_ids(zh_split_sentence, loop_62_ids),
+             "\xE6\xB5\x8B\xE8\xAF\x95\xE5\xAE\x8C\xE6\x88\x90\xE3\x80\x82", true},
+            {"UTF8ZH_BDRY", concat_ids(zh_split_no_punct, loop_62_ids),
+             "\xE4\xB8\xAD\xE6\x96\x87\xE5\x89\x8D\xE7\xBC\x80", true},
+            {"UNMATCHED_TC",
+             enc("Checked state.\nConsider <tool_call> partial" + repeat_to(unit_62, 3000)),
+             "Checked state.\n", false},
+        };
+
+        for (const serve::LoopRecoveryBridge bridge_mode :
+             {serve::LoopRecoveryBridge::adaptive, serve::LoopRecoveryBridge::none}) {
+            FakeConfig cfg;
+            cfg.model_id = "qwen4-snap";
+            cfg.max_batch = 1;
+            cfg.continuous_batch = true;
+            cfg.chunk_tokens = 128;
+            cfg.token_delay_s = 0.002;
+            cfg.responder = [&](const Prompt& p) -> std::vector<int32_t> {
+                if (p.stable_prefix_tokens > 0) {
+                    return fmt.tokenizer().encode("Snapped OK.<|im_end|>", true);
+                }
+                const std::string dec = fmt.tokenizer().decode(p.ids);
+                for (const SnapCase& sc : snap_cases) {
+                    if (dec.find(sc.tag) != std::string::npos) {
+                        return sc.first_reply_ids;
+                    }
+                }
+                return fmt.tokenizer().encode(
+                    "Start. " + repeat_to(make_pattern(20, 9), 60) + " Then finished.</think>False alarm OK<|im_end|>",
+                    true);
+            };
+            FakeEngine engine(std::move(cfg));
+            serve::ServerOptions opts;
+            opts.model_id = "qwen4-snap";
+            opts.reasoning_loop_policy = serve::ReasoningLoopPolicy::recover;
+            opts.loop_recovery_bridge = bridge_mode;
+            serve::Server server(engine, fmt, opts);
+            SEPPIA_TEST_CHECK(server.bind("127.0.0.1", 0));
+            server.start();
+            httplib::Client cli("127.0.0.1", server.port());
+            cli.set_read_timeout(10, 0);
+
+            for (const SnapCase& sc : snap_cases) {
+                const Json req = {
+                    {"model", "qwen4-snap"},
+                    {"messages", Json::array({{{"role", "user"}, {"content", sc.tag}}})},
+                    {"max_tokens", 4096},
+                    {"stream", false},
+                };
+                const auto res = cli.Post("/v1/chat/completions", req.dump(), "application/json");
+                SEPPIA_TEST_CHECK(res != nullptr && res->status == 200);
+                SEPPIA_TEST_EQ(res->get_header_value("X-Seppia-Loop-Recovered"), std::string("1"));
+                const Json j = Json::parse(res->body);
+                const Json& rc_val = j.at("choices")[0].at("message").at("reasoning_content");
+                const std::string rc = rc_val.is_string() ? rc_val.get<std::string>() : std::string{};
+                SEPPIA_TEST_EQ(rc, sc.expect_reasoning);
+                SEPPIA_TEST_CHECK(rc.find("\xEF\xBF\xBD") == std::string::npos);
+                const std::string rebase_dec =
+                    fmt.tokenizer().decode(engine.calls().back().prompt_ids);
+                if (bridge_mode == serve::LoopRecoveryBridge::none) {
+                    SEPPIA_TEST_CHECK(rebase_dec.find("Considering") == std::string::npos);
+                    SEPPIA_TEST_CHECK(rebase_dec.find("\xE8\x80\x83\xE8\x99\x91\xE5\x88\xB0") ==
+                                      std::string::npos);
+                } else if (sc.expect_zh_bridge) {
+                    SEPPIA_TEST_CHECK(rebase_dec.find("\xE8\x80\x83\xE8\x99\x91\xE5\x88\xB0") !=
+                                      std::string::npos);
+                } else {
+                    SEPPIA_TEST_CHECK(rebase_dec.find("Considering") != std::string::npos);
+                }
+            }
+
+            const Json false_alarm = {
+                {"model", "qwen4-snap"},
+                {"messages", Json::array({{{"role", "user"}, {"content", "FALSE_ALARM"}}})},
+                {"max_tokens", 1024},
+                {"stream", true},
+            };
+            const auto r_fa = cli.Post("/v1/chat/completions", false_alarm.dump(), "application/json");
+            SEPPIA_TEST_CHECK(r_fa != nullptr && r_fa->status == 200);
+            SEPPIA_TEST_CHECK(r_fa->body.find("Then finished.") != std::string::npos);
+            SEPPIA_TEST_CHECK(r_fa->body.find("False alarm OK") != std::string::npos);
+
+            server.stop();
+        }
+    }
+
+    {
+        FakeConfig cfg;
+        cfg.model_id = "qwen4-guards";
+        cfg.max_ctx_tokens = 2500;
+        cfg.max_batch = 1;
+        cfg.continuous_batch = true;
+        cfg.chunk_tokens = 128;
+        cfg.token_delay_s = 0.002;
+        cfg.responder = [&](const Prompt& p) -> std::vector<int32_t> {
+            const std::string dec = fmt.tokenizer().decode(p.ids);
+            if (p.stable_prefix_tokens > 0) {
+                if (dec.find("GUARD_CONTENT_LOOP") != std::string::npos) {
+                    return fmt.tokenizer().encode(repeat_to(unit_62, 1024) + "<|im_end|>", true);
+                }
+                if (dec.find("GUARD_RETHINK") != std::string::npos) {
+                    return fmt.tokenizer().encode("<think>loop again<|im_end|>", true);
+                }
+                if (dec.find("GUARD_EMPTY") != std::string::npos) {
+                    return fmt.tokenizer().encode("   \n\n<|im_end|>", true);
+                }
+                return fmt.tokenizer().encode("OK<|im_end|>", true);
+            }
+            if (dec.find("GUARD_THINK_OFF") != std::string::npos) {
+                return fmt.tokenizer().encode(repeat_to(unit_62, 2300) + "<|im_end|>", true);
+            }
+            if (dec.find("GUARD_REPLAY_LIMIT") != std::string::npos) {
+                return fmt.tokenizer().encode(make_pattern(400, 3) + repeat_to(unit_62, 3000), true);
+            }
+            return fmt.tokenizer().encode("Prefix.\n" + repeat_to(unit_62, 3000), true);
+        };
+
+        FakeEngine engine(std::move(cfg));
+        serve::ServerOptions opts;
+        opts.model_id = "qwen4-guards";
+        opts.reasoning_loop_policy = serve::ReasoningLoopPolicy::recover;
+        opts.max_loop_recovery_replay_tokens = 300;
+        serve::Server server(engine, fmt, opts);
+        SEPPIA_TEST_CHECK(server.bind("127.0.0.1", 0));
+        server.start();
+        httplib::Client cli("127.0.0.1", server.port());
+        cli.set_read_timeout(10, 0);
+
+        auto post_err = [&](const std::string& prompt, int max_toks, bool enable_thinking,
+                            const std::string& expect_err) {
+            const Json req = {
+                {"model", "qwen4-guards"},
+                {"messages", Json::array({{{"role", "user"}, {"content", prompt}}})},
+                {"max_tokens", max_toks},
+                {"enable_thinking", enable_thinking},
+                {"stream", false},
+            };
+            const auto res = cli.Post("/v1/chat/completions", req.dump(), "application/json");
+            SEPPIA_TEST_CHECK(res != nullptr);
+            SEPPIA_TEST_EQ(res->status, 500);
+            SEPPIA_TEST_CHECK(!res->has_header("X-Seppia-Loop-Recovered"));
+            SEPPIA_TEST_CHECK(res->body.find(expect_err) != std::string::npos);
+        };
+
+        post_err("GUARD_CONTENT_LOOP", 2200, true, "repetition_loop");
+        post_err("GUARD_RETHINK", 2200, true, "reasoning_loop");
+        post_err("GUARD_EMPTY", 2200, true, "reasoning_loop");
+        post_err("GUARD_BUDGET", 1150, true, "reasoning_loop");
+        post_err("GUARD_REPLAY_LIMIT", 2200, true, "reasoning_loop");
+        post_err("GUARD_THINK_OFF", 2400, false, "repetition_loop");
+
+        wait_until_idle(cli);
+        const auto st = cli.Get("/v1/stats");
+        SEPPIA_TEST_CHECK(st != nullptr && st->status == 200);
+        const Json lr = Json::parse(st->body).at("loop_recovery");
+        SEPPIA_TEST_EQ(lr.at("attempted").get<uint64_t>(), uint64_t{3});
+        SEPPIA_TEST_EQ(lr.at("recovered").get<uint64_t>(), uint64_t{0});
+        SEPPIA_TEST_EQ(lr.at("relapsed").get<uint64_t>(), uint64_t{3});
+        SEPPIA_TEST_EQ(lr.at("skipped").get<uint64_t>(), uint64_t{2});
+        server.stop();
+    }
+}
+
 }
 
 int main() {
@@ -2076,5 +2622,6 @@ int main() {
         test_stats_last_request_finish_reasons();
         test_qwen4_dual_mode_sampling_defaults();
         test_continuous_batch_http_streaming_and_ssd_stats();
+        test_surgical_loop_recovery_and_protocols();
     });
 }

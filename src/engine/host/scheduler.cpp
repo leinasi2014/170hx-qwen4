@@ -57,6 +57,20 @@ JobBatch Job::take(Clock::duration timeout) {
     return batch;
 }
 
+bool Job::request_rebase(Rebase rebase) {
+    {
+        std::lock_guard lock(mu_);
+        if (retiring_ || retired_ || failure_.has_value() || is_cancelled() || is_stopped()) {
+            return false;
+        }
+        tokens_.clear();
+        pending_rebase_ = std::move(rebase);
+        rebase_pending_.store(true, std::memory_order_release);
+    }
+    cv_.notify_all();
+    return true;
+}
+
 void Job::mark_started() {
     std::lock_guard lock(mu_);
     started_at_ = Clock::now();
@@ -64,15 +78,45 @@ void Job::mark_started() {
 
 void Job::push(const std::vector<int32_t>& tokens) {
     if (tokens.empty()) return;
+    bool pushed = false;
     {
         std::lock_guard lock(mu_);
-        tokens_.insert(tokens_.end(), tokens.begin(), tokens.end());
+        if (!pending_rebase_.has_value()) {
+            tokens_.insert(tokens_.end(), tokens.begin(), tokens.end());
+            pushed = true;
+        }
     }
-    cv_.notify_all();
+    if (pushed) cv_.notify_all();
 }
 
-void Job::record_stats(const GenerateStats& stats) {
-    reused_tokens_.store(stats.reused_tokens, std::memory_order_release);
+std::optional<Job::Rebase> Job::take_rebase() {
+    std::lock_guard lock(mu_);
+    if (!pending_rebase_.has_value()) return std::nullopt;
+    std::optional<Rebase> out = std::move(pending_rebase_);
+    pending_rebase_.reset();
+    rebase_pending_.store(false, std::memory_order_release);
+    tokens_.clear();
+    return out;
+}
+
+bool Job::try_commit_retire() {
+    std::lock_guard lock(mu_);
+    if (pending_rebase_.has_value()) return false;
+    retiring_ = true;
+    return true;
+}
+
+void Job::mark_retiring() {
+    std::lock_guard lock(mu_);
+    pending_rebase_.reset();
+    rebase_pending_.store(false, std::memory_order_release);
+    retiring_ = true;
+}
+
+void Job::record_stats(const GenerateStats& stats, bool update_reused) {
+    if (update_reused) {
+        reused_tokens_.store(stats.reused_tokens, std::memory_order_release);
+    }
     std::lock_guard lock(mu_);
     stats_ = stats;
 }
@@ -80,6 +124,9 @@ void Job::record_stats(const GenerateStats& stats) {
 void Job::fail(std::string message) {
     {
         std::lock_guard lock(mu_);
+        pending_rebase_.reset();
+        rebase_pending_.store(false, std::memory_order_release);
+        retiring_ = true;
         failure_ = std::move(message);
     }
     cv_.notify_all();
@@ -88,6 +135,10 @@ void Job::fail(std::string message) {
 void Job::finish() {
     {
         std::lock_guard lock(mu_);
+        pending_rebase_.reset();
+        rebase_pending_.store(false, std::memory_order_release);
+        retiring_ = true;
+        retired_ = true;
         end_ = true;
     }
     cv_.notify_all();
@@ -241,6 +292,7 @@ void Scheduler::run_continuous_loop() {
     std::vector<int32_t> batch;
 
     const auto retire_pre_step = [&](ActiveJob& aj) {
+        aj.job->mark_retiring();
         const bool cancelled = aj.job->is_cancelled();
         GenerateStats st = aj.last_stats;
         if (!aj.has_stats) {
@@ -257,8 +309,8 @@ void Scheduler::run_continuous_loop() {
             st.materialized_tokens = aj.emitted;
         }
         engine_.release_request(aj.slot_handle, cancelled);
-        aj.job->record_stats(st);
-        if (!cancelled) notify_finished(*aj.job, st, aj.generated);
+        aj.job->record_stats(st, !aj.rebased);
+        if (!cancelled && !aj.rebased) notify_finished(*aj.job, st, aj.generated);
         emit_request_log(*aj.job, st);
         std::shared_ptr<Job> finished_job = std::move(aj.job);
         remove_active_job(finished_job);
@@ -267,12 +319,61 @@ void Scheduler::run_continuous_loop() {
 
     for (;;) {
         for (std::size_t i = 0; i < active_jobs.size();) {
-            if (!active_jobs[i].job->is_cancelled() && !active_jobs[i].job->is_stopped()) {
+            ActiveJob& aj = active_jobs[i];
+            if (aj.job->is_cancelled() || aj.job->is_stopped()) {
+                retire_pre_step(aj);
+                active_jobs.erase(active_jobs.begin() + static_cast<std::ptrdiff_t>(i));
+                continue;
+            }
+            if (auto r = aj.job->take_rebase(); r.has_value()) {
+                if (aj.has_stats && !aj.rebased) {
+                    aj.job->reused_tokens_.store(aj.last_stats.reused_tokens,
+                                                 std::memory_order_release);
+                }
+                if (aj.has_stats) {
+                    GenerateStats pre_st = aj.last_stats;
+                    pre_st.generated_tokens = aj.emitted;
+                    pre_st.finish = FinishReason::cancelled;
+                    emit_request_log(*aj.job, pre_st);
+                }
+                engine_.release_request(aj.slot_handle, true);
+                int new_handle = -1;
+                try {
+                    const Prompt prompt{r->prompt_ids, aj.job->images, r->stable_prefix_tokens};
+                    new_handle = engine_.begin_request(prompt, r->max_new_tokens, r->sampling,
+                                                       stop_list_, aj.job->cancel_token(),
+                                                       nullptr);
+                } catch (const std::exception& e) {
+                    const std::string err = std::string("generation failed: ") + e.what();
+                    log::error(err);
+                    aj.job->fail(r->fallback_error.empty() ? err : r->fallback_error);
+                    std::shared_ptr<Job> failed_job = std::move(aj.job);
+                    active_jobs.erase(active_jobs.begin() + static_cast<std::ptrdiff_t>(i));
+                    remove_active_job(failed_job);
+                    failed_job->finish();
+                    continue;
+                } catch (...) {
+                    log::error("generation failed: unknown exception");
+                    aj.job->fail(r->fallback_error.empty()
+                                     ? std::string("generation failed: unknown exception")
+                                     : r->fallback_error);
+                    std::shared_ptr<Job> failed_job = std::move(aj.job);
+                    active_jobs.erase(active_jobs.begin() + static_cast<std::ptrdiff_t>(i));
+                    remove_active_job(failed_job);
+                    failed_job->finish();
+                    continue;
+                }
+                aj.slot_handle = new_handle;
+                aj.emitted = 0;
+                aj.budget = r->max_new_tokens;
+                aj.rebased = true;
+                aj.generated.clear();
+                aj.last_stats = GenerateStats{};
+                aj.has_stats = false;
                 ++i;
                 continue;
             }
-            retire_pre_step(active_jobs[i]);
-            active_jobs.erase(active_jobs.begin() + static_cast<std::ptrdiff_t>(i));
+            ++i;
         }
 
         newly_admitted.clear();
@@ -346,6 +447,7 @@ void Scheduler::run_continuous_loop() {
             ActiveJob aj;
             aj.job = std::move(job);
             aj.slot_handle = handle;
+            aj.budget = aj.job->max_new_tokens;
             if (on_finished_ && !aj.job->prompt_text.empty() && aj.job->max_new_tokens > 0) {
                 aj.generated.reserve(
                     static_cast<std::size_t>(std::min(aj.job->max_new_tokens, 4096)));
@@ -405,34 +507,6 @@ void Scheduler::run_continuous_loop() {
             aj.last_stats = step.stats;
             aj.has_stats = true;
 
-            bool hit_stop_tok = false;
-            bool hit_max_tok = false;
-            if (!step.tokens.empty()) {
-                if (on_finished_ && !aj.job->prompt_text.empty()) {
-                    aj.generated.insert(aj.generated.end(), step.tokens.begin(), step.tokens.end());
-                }
-                batch.clear();
-                for (int32_t tok : step.tokens) {
-                    if (aj.job->is_cancelled() || aj.job->is_stopped()) {
-                        break;
-                    }
-                    batch.push_back(tok);
-                    ++aj.emitted;
-                    if (stop_set_.contains(tok)) {
-                        hit_stop_tok = true;
-                        break;
-                    }
-                    if (aj.emitted >= aj.job->max_new_tokens) {
-                        hit_max_tok = true;
-                        break;
-                    }
-                    if (aj.job->is_cancelled() || aj.job->is_stopped()) {
-                        break;
-                    }
-                }
-                aj.job->push(batch);
-            }
-
             if (step.failure.has_value()) {
                 const std::string msg = step.failure->starts_with("generation failed:")
                                             ? *step.failure
@@ -447,12 +521,50 @@ void Scheduler::run_continuous_loop() {
                 continue;
             }
 
+            if (aj.job->rebase_pending()) continue;
+
+            bool hit_stop_tok = false;
+            bool hit_max_tok = false;
+            if (!step.tokens.empty()) {
+                if (!aj.rebased && on_finished_ && !aj.job->prompt_text.empty()) {
+                    aj.generated.insert(aj.generated.end(), step.tokens.begin(), step.tokens.end());
+                }
+                batch.clear();
+                for (int32_t tok : step.tokens) {
+                    if (aj.job->is_cancelled() || aj.job->is_stopped() || aj.job->rebase_pending()) {
+                        break;
+                    }
+                    batch.push_back(tok);
+                    ++aj.emitted;
+                    if (stop_set_.contains(tok)) {
+                        hit_stop_tok = true;
+                        break;
+                    }
+                    if (aj.emitted >= aj.budget) {
+                        hit_max_tok = true;
+                        break;
+                    }
+                    if (aj.job->is_cancelled() || aj.job->is_stopped() || aj.job->rebase_pending()) {
+                        break;
+                    }
+                }
+                aj.job->push(batch);
+            }
+
+            if (aj.job->rebase_pending()) continue;
+
             const bool job_cancelled =
                 aj.job->is_cancelled() ||
                 (step.finished && step.stats.finish == FinishReason::cancelled);
             const bool job_stopped = !job_cancelled && (hit_stop_tok || aj.job->is_stopped());
             const bool should_retire = step.finished || job_cancelled || job_stopped || hit_max_tok;
             if (!should_retire) continue;
+
+            if (job_cancelled || aj.job->is_stopped()) {
+                aj.job->mark_retiring();
+            } else if (!aj.job->try_commit_retire()) {
+                continue;
+            }
 
             GenerateStats st = step.stats;
             st.generated_tokens = aj.emitted;
@@ -469,8 +581,8 @@ void Scheduler::run_continuous_loop() {
             }
 
             engine_.release_request(aj.slot_handle, job_cancelled);
-            aj.job->record_stats(st);
-            if (!job_cancelled) notify_finished(*aj.job, st, aj.generated);
+            aj.job->record_stats(st, !aj.rebased);
+            if (!job_cancelled && !aj.rebased) notify_finished(*aj.job, st, aj.generated);
             emit_request_log(*aj.job, st);
             std::shared_ptr<Job> done_job = std::move(aj.job);
             active_jobs.erase(it);
@@ -484,49 +596,97 @@ void Scheduler::run_job(Job& job) {
     if (job.is_cancelled() || job.is_stopped()) return;
     job.mark_started();
 
-    int emitted = 0;
-    std::vector<int32_t> batch;
-    std::vector<int32_t> generated;
-    if (on_finished_ && !job.prompt_text.empty() && job.max_new_tokens > 0) {
-        generated.reserve(static_cast<std::size_t>(std::min(job.max_new_tokens, 4096)));
-    }
-    const auto on_tokens = [&](std::span<const int32_t> tokens) -> bool {
-        if (on_finished_ && !job.prompt_text.empty()) {
-            generated.insert(generated.end(), tokens.begin(), tokens.end());
-        }
-        batch.clear();
-        bool keep_going = true;
-        for (int32_t tok : tokens) {
-            if (job.is_cancelled() || job.is_stopped()) {
-                keep_going = false;
-                break;
-            }
-            batch.push_back(tok);
-            ++emitted;
-            if (stop_set_.contains(tok) || emitted >= job.max_new_tokens || job.is_cancelled() ||
-                job.is_stopped()) {
-                keep_going = false;
-                break;
-            }
-        }
-        job.push(batch);
-        return keep_going;
-    };
+    bool rebased = false;
+    std::vector<int32_t> cur_prompt_ids;
+    int cur_stable_prefix = 0;
+    int cur_budget = job.max_new_tokens;
+    Sampling cur_sampling = job.sampling;
+    std::string cur_fallback_error;
 
-    try {
-        const Prompt prompt{job.prompt_ids, job.images};
-        const GenerateStats st = engine_.generate(
-            prompt, job.max_new_tokens, job.sampling, stop_list_, on_tokens, job.cancel_token(),
-            &job.reused_tokens_);
-        job.record_stats(st);
-        notify_finished(job, st, generated);
-        emit_request_log(job, st);
-    } catch (const std::exception& e) {
-        log::error(std::string("generation failed: ") + e.what());
-        job.fail(std::string("generation failed: ") + e.what());
-    } catch (...) {
-        log::error("generation failed: unknown exception");
-        job.fail("generation failed: unknown exception");
+    for (;;) {
+        int emitted = 0;
+        std::vector<int32_t> batch;
+        std::vector<int32_t> generated;
+        if (!rebased && on_finished_ && !job.prompt_text.empty() && cur_budget > 0) {
+            generated.reserve(static_cast<std::size_t>(std::min(cur_budget, 4096)));
+        }
+        const auto on_tokens = [&](std::span<const int32_t> tokens) -> bool {
+            if (job.rebase_pending()) return false;
+            if (!rebased && on_finished_ && !job.prompt_text.empty()) {
+                generated.insert(generated.end(), tokens.begin(), tokens.end());
+            }
+            batch.clear();
+            bool keep_going = true;
+            for (int32_t tok : tokens) {
+                if (job.is_cancelled() || job.is_stopped() || job.rebase_pending()) {
+                    keep_going = false;
+                    break;
+                }
+                batch.push_back(tok);
+                ++emitted;
+                if (stop_set_.contains(tok) || emitted >= cur_budget || job.is_cancelled() ||
+                    job.is_stopped() || job.rebase_pending()) {
+                    keep_going = false;
+                    break;
+                }
+            }
+            job.push(batch);
+            return keep_going;
+        };
+
+        try {
+            const std::span<const int32_t> prompt_span =
+                rebased ? std::span<const int32_t>(cur_prompt_ids)
+                        : std::span<const int32_t>(job.prompt_ids);
+            const Prompt prompt{prompt_span, job.images, cur_stable_prefix};
+            std::atomic<int>* reused_out = rebased ? nullptr : &job.reused_tokens_;
+            const GenerateStats st = engine_.generate(
+                prompt, cur_budget, cur_sampling, stop_list_, on_tokens, job.cancel_token(),
+                reused_out);
+            if (job.is_cancelled() || job.is_stopped()) {
+                job.mark_retiring();
+                job.record_stats(st, !rebased);
+                emit_request_log(job, st);
+                return;
+            }
+            auto apply_rebase = [&](Job::Rebase& r) {
+                if (!rebased) {
+                    job.reused_tokens_.store(st.reused_tokens, std::memory_order_release);
+                }
+                emit_request_log(job, st);
+                cur_prompt_ids = std::move(r.prompt_ids);
+                cur_stable_prefix = r.stable_prefix_tokens;
+                cur_budget = r.max_new_tokens;
+                cur_sampling = r.sampling;
+                cur_fallback_error = std::move(r.fallback_error);
+                rebased = true;
+            };
+            if (auto r = job.take_rebase(); r.has_value()) {
+                apply_rebase(*r);
+                continue;
+            }
+            if (!job.try_commit_retire()) {
+                if (auto r = job.take_rebase(); r.has_value()) {
+                    apply_rebase(*r);
+                    continue;
+                }
+            }
+            job.record_stats(st, !rebased);
+            if (!rebased) notify_finished(job, st, generated);
+            emit_request_log(job, st);
+            return;
+        } catch (const std::exception& e) {
+            const std::string msg = std::string("generation failed: ") + e.what();
+            log::error(msg);
+            job.fail((rebased && !cur_fallback_error.empty()) ? cur_fallback_error : msg);
+            return;
+        } catch (...) {
+            log::error("generation failed: unknown exception");
+            job.fail((rebased && !cur_fallback_error.empty())
+                         ? cur_fallback_error
+                         : std::string("generation failed: unknown exception"));
+            return;
+        }
     }
 }
 

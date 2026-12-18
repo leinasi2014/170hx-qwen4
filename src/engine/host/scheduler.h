@@ -31,6 +31,14 @@ struct JobBatch {
 
 class Job {
   public:
+    struct Rebase {
+        std::vector<int32_t> prompt_ids;
+        int stable_prefix_tokens = 0;
+        int max_new_tokens = 0;
+        Sampling sampling{};
+        std::string fallback_error;
+    };
+
     Job(std::vector<int32_t>&& prompt_ids, int max_new_tokens, Sampling sampling,
         std::vector<PromptImage>&& images = {}, std::string prompt_text = {});
 
@@ -51,6 +59,8 @@ class Job {
     bool is_cancelled() const noexcept { return cancel_.load(std::memory_order_acquire); }
     CancelToken cancel_token() const noexcept { return CancelToken{&cancel_}; }
     int reused_tokens() const noexcept { return reused_tokens_.load(std::memory_order_acquire); }
+    bool request_rebase(Rebase rebase);
+    bool rebase_pending() const noexcept { return rebase_pending_.load(std::memory_order_acquire); }
 
     std::optional<Clock::time_point> started_at() const;
     std::optional<GenerateStats> stats() const;
@@ -61,19 +71,26 @@ class Job {
 
     void mark_started();
     void push(const std::vector<int32_t>& tokens);
-    void record_stats(const GenerateStats& stats);
+    std::optional<Rebase> take_rebase();
+    bool try_commit_retire();
+    void mark_retiring();
+    void record_stats(const GenerateStats& stats, bool update_reused = true);
     void fail(std::string message);
     void finish();
 
     std::atomic<bool> stop_{false};
     std::atomic<bool> cancel_{false};
+    std::atomic<bool> rebase_pending_{false};
     std::atomic<int> reused_tokens_{0};
     mutable std::mutex mu_;
     std::condition_variable cv_;
     std::deque<int32_t> tokens_;
+    std::optional<Rebase> pending_rebase_;
     std::optional<std::string> failure_;
     std::optional<Clock::time_point> started_at_;
     std::optional<GenerateStats> stats_;
+    bool retiring_ = false;
+    bool retired_ = false;
     bool end_ = false;
 };
 
@@ -107,6 +124,8 @@ class Scheduler {
         std::shared_ptr<Job> job;
         int slot_handle = -1;
         int emitted = 0;
+        int budget = 0;
+        bool rebased = false;
         std::vector<int32_t> generated;
         GenerateStats last_stats{};
         bool has_stats = false;

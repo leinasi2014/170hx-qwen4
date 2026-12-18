@@ -100,7 +100,8 @@ class SlotPool {
     AcquiredSlot acquire(std::span<const int32_t> prompt_ids);
     void save_shared_prefix_checkpoint(int slot, std::span<const int32_t> prefix_ids);
     void clone_shared_prefix_to_slot(int src_slot, int dst_slot, int prefix_tokens);
-    void note_prefill_complete(int slot, std::span<const int32_t> prompt_ids);
+    void note_prefill_complete(int slot, std::span<const int32_t> prompt_ids,
+                               int stable_prefix_tokens = 0);
     void note_decoded(int slot, std::span<const int32_t> materialized_tokens, bool drafter_synced);
     void release_slot(int slot, bool cancelled);
     void forget_slot(int slot) noexcept;

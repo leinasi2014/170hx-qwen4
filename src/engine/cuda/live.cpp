@@ -348,6 +348,11 @@ class LiveEngine final : public Engine {
 
         const auto t_req = std::chrono::steady_clock::now();
         const SlotPool::AcquiredSlot acq = slot_pool_->acquire(prompt.ids);
+        if (prompt.stable_prefix_tokens > 0 && acq.reused_tokens < prompt.stable_prefix_tokens) {
+            perf::state().note(
+                "loop_recovery_cold",
+                "loop recovery checkpoint shorter than stable prompt prefix; re-prefilling delta");
+        }
         const int slot = acq.slot;
         if (reused_tokens_out != nullptr) {
             reused_tokens_out->store(acq.reused_tokens, std::memory_order_release);
@@ -359,6 +364,7 @@ class LiveEngine final : public Engine {
             req.slot = slot;
             req.prompt_ids.assign(prompt.ids.begin(), prompt.ids.end());
             req.prompt_images.assign(prompt.images.begin(), prompt.images.end());
+            req.stable_prefix_tokens = prompt.stable_prefix_tokens;
             req.stop_ids.assign(stop_ids.begin(), stop_ids.end());
             req.forced_ids.assign(sampling.forced.begin(), sampling.forced.end());
             req.sampling = sampling;
@@ -737,6 +743,7 @@ class LiveEngine final : public Engine {
         int slot = -1;
         std::vector<int32_t> prompt_ids;
         std::vector<PromptImage> prompt_images;
+        int stable_prefix_tokens = 0;
         std::vector<int32_t> stop_ids;
         std::vector<int32_t> forced_ids;
         std::vector<int32_t> generated_tokens_buf;
@@ -769,6 +776,10 @@ class LiveEngine final : public Engine {
         }
         validate_prompt_images(prompt, runtime_->has_vision(), runtime_->vision_tile_px(), caller);
         const int prompt_tokens = static_cast<int>(prompt.ids.size());
+        if (prompt.stable_prefix_tokens < 0 || prompt.stable_prefix_tokens > prompt_tokens) {
+            throw std::invalid_argument(std::string(caller) +
+                                        ": stable_prefix_tokens out of range");
+        }
         const int max_ctx = runtime_->max_ctx_tokens();
         if (prompt_tokens >= max_ctx) {
             throw std::invalid_argument(std::string(caller) + ": prompt of " +
@@ -815,7 +826,8 @@ class LiveEngine final : public Engine {
                 .remaining_prefill_tokens = req.remaining_prefill_tokens,
                 .age_slices = req.age_slices,
                 .start_order = static_cast<int64_t>(req.t_start.time_since_epoch().count()),
-                .fork_eligible = multi_slot && req.prompt_images.empty(),
+                .fork_eligible = multi_slot && req.prompt_images.empty() &&
+                                 req.stable_prefix_tokens == 0,
             };
         }
         return plan_cooperative_prefill(
@@ -985,7 +997,8 @@ class LiveEngine final : public Engine {
         std::vector<EngineSlotStep>& out) {
         if (target_fork_pos < k_min_shared_prefix_fork_tokens ||
             target_fork_pos >= static_cast<int>(leader.prompt_ids.size()) ||
-            !leader.prompt_images.empty() || runtime_->num_slots() <= 1) {
+            !leader.prompt_images.empty() || leader.stable_prefix_tokens > 0 ||
+            runtime_->num_slots() <= 1) {
             return;
         }
         const std::span<const int32_t> prefix(leader.prompt_ids.data(),
@@ -1001,7 +1014,7 @@ class LiveEngine final : public Engine {
             }
             const ActiveRequest& other = active_requests_[static_cast<std::size_t>(h)];
             if (other.phase != RequestPhase::prefill || !other.prompt_images.empty() ||
-                other.cancel.is_requested()) {
+                other.stable_prefix_tokens > 0 || other.cancel.is_requested()) {
                 continue;
             }
             const int other_len = static_cast<int>(other.prompt_ids.size());
@@ -1079,7 +1092,8 @@ class LiveEngine final : public Engine {
             if (st.done) {
                 req.remaining_prefill_tokens = 0;
                 req.committed_pos = req.stats.prompt_tokens;
-                slot_pool_->note_prefill_complete(req.slot, req.prompt_ids);
+                slot_pool_->note_prefill_complete(req.slot, req.prompt_ids,
+                                                  req.stable_prefix_tokens);
                 transition_slot_to_decode(req, step_out, batch_now);
                 return;
             }

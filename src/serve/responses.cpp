@@ -837,6 +837,20 @@ void ResponsesReply::on_delta(const text::Delta& delta) {
     }
 }
 
+void ResponsesReply::replace_reasoning(std::string clean_reasoning) {
+    if (finished_) return;
+    for (auto it = items_.rbegin(); it != items_.rend(); ++it) {
+        if (it->kind == ItemKind::reasoning) {
+            it->buffer = std::move(clean_reasoning);
+            it->json_item["content"][0]["text"] = it->buffer;
+            if (emit_summary_) {
+                it->json_item["summary"][0]["text"] = it->buffer;
+            }
+            return;
+        }
+    }
+}
+
 Json ResponsesReply::build_output_array() const {
     Json arr = Json::array();
     for (const OpenItem& item : items_) arr.push_back(item.json_item);

@@ -72,6 +72,7 @@ class ResponsesReply {
 
     void start();
     void on_delta(const text::Delta& delta);
+    void replace_reasoning(std::string clean_reasoning);
     Json finish(const std::optional<std::string>& finish_reason, int prompt_tokens,
                 int completion_tokens, int cached_tokens, int reasoning_tokens,
                 ResponsesStore& store);

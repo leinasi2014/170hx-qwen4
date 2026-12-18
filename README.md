@@ -375,6 +375,8 @@ Appending this protocol to `messages[0]` via `--append-system-file` curbs line-b
 | `--append-system-file PATH` | `SEPPIA_APPEND_SYSTEM_FILE` | - | UTF-8 system prompt file appended server-side |
 | `--request-timeout SEC` | - | `0` (unlimited) | Total request deadline including queue and prefill |
 | `--decode-idle-timeout SEC` | - | `0` (unlimited) | Maximum idle gap between consecutive decoded tokens |
+| `--on-reasoning-loop MODE` | `SEPPIA_ON_REASONING_LOOP` | `recover` | Reasoning-loop action: `recover` (same-slot checkpoint rebase) or `abort` |
+| `--loop-recovery-bridge MODE` | `SEPPIA_LOOP_RECOVERY_BRIDGE` | `adaptive` | Recovery close-think bridge: `adaptive` (language-matched) or `none` |
 | *(env only)* | `SEPPIA_ALLREDUCE` | `auto` | Force AllReduce transport: `auto` / `direct` / `bounce` |
 
 ---
@@ -435,7 +437,7 @@ fast = client.chat.completions.create(
 
 Long-running usage accounting and loop guard:
 - Chat Completions reports reasoning token counts in `usage.completion_tokens_details.reasoning_tokens` (included inside `completion_tokens`); pass `stream_options.include_usage=true` on streaming requests.
-- A sliding `2048`-token ring monitor checks every `64` tokens for exact repeating periods of length `1..256`: inside reasoning, it aborts with `reasoning_loop` after `1024` consecutive periodic tokens (`period 1..128`) or `1536` tokens (`period 129..256`); in final content, it aborts multi-token phrase loops (`period 8..256`, `>= 4` distinct tokens) after `2048` consecutive periodic tokens with `repetition_loop`.
+- A sliding `2048`-token ring monitor checks every `64` tokens for exact repeating periods of length `1..256`: inside reasoning, it triggers after `1024` consecutive periodic tokens (`period 1..128`) or `1536` tokens (`period 129..256`), and with `--on-reasoning-loop=recover` (default) performs a single same-job, same-slot atomic rebase back to the clean reasoning prefix with a native thinking-close transition while preserving the original prompt checkpoint for subsequent turns (`X-Seppia-Loop-Recovered: 1` on non-streaming responses; counters under `/v1/stats`). With `--on-reasoning-loop=abort` or on post-recovery relapse (re-entered reasoning, empty answer, or `512`-token content loop), it aborts cleanly (`reasoning_loop` / `repetition_loop`). Normal final-content phrase loops (`period 8..256`, `>= 4` distinct tokens) abort after `2048` consecutive periodic tokens with `repetition_loop`.
 
 ---
 

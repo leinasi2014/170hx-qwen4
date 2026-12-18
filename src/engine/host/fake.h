@@ -38,6 +38,7 @@ class FakeEngine final : public Engine {
         Sampling sampling{};
         int image_count = 0;
         int image_tokens = 0;
+        int stable_prefix_tokens = 0;
         int yielded_tokens = 0;
         FinishReason finish = FinishReason::stop;
         bool cancelled = false;
@@ -80,6 +81,7 @@ class FakeEngine final : public Engine {
         int handle = -1;
         std::size_t call_idx = 0;
         std::vector<int32_t> prompt_ids;
+        int stable_prefix_tokens = 0;
         std::vector<int32_t> output;
         std::vector<int32_t> emitted;
         std::unordered_set<int32_t> stops;

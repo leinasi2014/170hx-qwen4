@@ -1574,6 +1574,99 @@ void test_cooperative_prefill_cancellation_and_fairness() {
     }
 }
 
+void test_stable_prefix_checkpoint_preservation_on_loop_recovery() {
+    {
+        ContractRuntime rt(8192, 2);
+        ContractDrafter drafter(2);
+        rt.bind_drafter(&drafter);
+        SlotPool pool(rt, &drafter, nullptr, 4096);
+
+        const std::vector<int32_t> orig_prompt = make_seq_tokens(100, 1024);
+        const SlotPool::AcquiredSlot acq1 = pool.acquire(orig_prompt);
+        SEPPIA_TEST_CHECK(acq1.reuse == ReuseMode::none);
+        rt.begin_slot_prefill(acq1.slot, {orig_prompt, {}, 0, true, {}}, &drafter);
+        const models::PrefillSliceStatus st1 = rt.advance_slot_prefill(acq1.slot, 2048, {});
+        SEPPIA_TEST_CHECK(st1.done);
+        pool.note_prefill_complete(acq1.slot, orig_prompt);
+        SEPPIA_TEST_CHECK(pool.has_checkpoint(acq1.slot));
+        SEPPIA_TEST_EQ(pool.slot_checkpoint_tokens(acq1.slot).size(), orig_prompt.size());
+        SEPPIA_TEST_CHECK(pool.is_checkpoint_dirty(acq1.slot));
+
+        const std::vector<int32_t> looped_gen = make_seq_tokens(5000, 128);
+        pool.note_decoded(acq1.slot, looped_gen, false);
+        pool.release_slot(acq1.slot, true);
+
+        const std::vector<int32_t> clean_suffix = make_seq_tokens(8000, 64);
+        const std::vector<int32_t> rebase_prompt = concat_tokens({orig_prompt, clean_suffix});
+        const SlotPool::AcquiredSlot acq_rebase = pool.acquire(rebase_prompt);
+        SEPPIA_TEST_CHECK(acq_rebase.reuse == ReuseMode::checkpoint);
+        SEPPIA_TEST_EQ(acq_rebase.reused_tokens, static_cast<int>(orig_prompt.size()));
+        const std::span<const int32_t> tail =
+            std::span<const int32_t>(rebase_prompt).subspan(orig_prompt.size());
+        rt.begin_slot_prefill(acq_rebase.slot, {tail, {}, static_cast<int>(orig_prompt.size()), true, {}},
+                              &drafter);
+        const models::PrefillSliceStatus st_rebase = rt.advance_slot_prefill(acq_rebase.slot, 2048, {});
+        SEPPIA_TEST_CHECK(st_rebase.done);
+        pool.note_prefill_complete(acq_rebase.slot, rebase_prompt,
+                                   static_cast<int>(orig_prompt.size()));
+
+        SEPPIA_TEST_CHECK(pool.has_checkpoint(acq_rebase.slot));
+        SEPPIA_TEST_EQ(pool.slot_checkpoint_tokens(acq_rebase.slot).size(), orig_prompt.size());
+        SEPPIA_TEST_CHECK(std::equal(orig_prompt.begin(), orig_prompt.end(),
+                                     pool.slot_checkpoint_tokens(acq_rebase.slot).begin()));
+        SEPPIA_TEST_EQ(pool.slot_tokens(acq_rebase.slot).size(), rebase_prompt.size());
+        pool.note_decoded(acq_rebase.slot, make_seq_tokens(9000, 32), true);
+        pool.release_slot(acq_rebase.slot, false);
+
+        const std::vector<int32_t> next_turn =
+            concat_tokens({orig_prompt, make_seq_tokens(12000, 96)});
+        const SlotPool::AcquiredSlot acq_next = pool.acquire(next_turn);
+        SEPPIA_TEST_CHECK(acq_next.reuse == ReuseMode::checkpoint);
+        SEPPIA_TEST_EQ(acq_next.reused_tokens, static_cast<int>(orig_prompt.size()));
+        pool.release_slot(acq_next.slot, true);
+    }
+
+    {
+        ContractRuntime rt(4096, 1);
+        SlotPool pool(rt, nullptr, nullptr, 4096);
+        const std::vector<int32_t> orig_prompt = make_seq_tokens(200, 256);
+        const SlotPool::PrefillOutcome p1 = pool.prepare_and_prefill(Prompt{orig_prompt, {}}, {});
+        SEPPIA_TEST_CHECK(!p1.cancelled);
+        SEPPIA_TEST_CHECK(p1.reuse == ReuseMode::none);
+        pool.note_decoded(p1.slot, make_seq_tokens(999, 32), true);
+        pool.release_slot(p1.slot, true);
+
+        const std::vector<int32_t> rebase_prompt =
+            concat_tokens({orig_prompt, make_seq_tokens(3000, 40)});
+        const SlotPool::PrefillOutcome p_rec = pool.prepare_and_prefill(
+            Prompt{rebase_prompt, {}, static_cast<int>(orig_prompt.size())}, {});
+        SEPPIA_TEST_CHECK(!p_rec.cancelled);
+        SEPPIA_TEST_CHECK(p_rec.reuse == ReuseMode::checkpoint);
+        SEPPIA_TEST_EQ(p_rec.reused_tokens, static_cast<int>(orig_prompt.size()));
+        SEPPIA_TEST_EQ(pool.slot_checkpoint_tokens(p_rec.slot).size(), orig_prompt.size());
+        pool.release_slot(p_rec.slot, false);
+
+        const std::vector<int32_t> next_turn =
+            concat_tokens({orig_prompt, make_seq_tokens(4000, 48)});
+        const SlotPool::AcquiredSlot acq_next = pool.acquire(next_turn);
+        SEPPIA_TEST_CHECK(acq_next.reuse == ReuseMode::checkpoint);
+        SEPPIA_TEST_EQ(acq_next.reused_tokens, static_cast<int>(orig_prompt.size()));
+        pool.release_slot(acq_next.slot, true);
+    }
+
+    {
+        ContractRuntime rt(4096, 1);
+        SlotPool pool(rt, nullptr, nullptr, 4096);
+        const std::vector<int32_t> cold_rebase = make_seq_tokens(700, 300);
+        const SlotPool::PrefillOutcome p_cold =
+            pool.prepare_and_prefill(Prompt{cold_rebase, {}, 256}, {});
+        SEPPIA_TEST_CHECK(!p_cold.cancelled);
+        SEPPIA_TEST_CHECK(p_cold.reuse == ReuseMode::none);
+        SEPPIA_TEST_CHECK(!pool.has_checkpoint(p_cold.slot));
+        pool.release_slot(p_cold.slot, false);
+    }
+}
+
 }
 
 int main() {
@@ -1588,5 +1681,6 @@ int main() {
         test_shared_prefix_fork_checkpoint_preservation_and_no_logits_guard();
         test_cooperative_hierarchical_prefix_tree_forking();
         test_cooperative_prefill_cancellation_and_fairness();
+        test_stable_prefix_checkpoint_preservation_on_loop_recovery();
     });
 }

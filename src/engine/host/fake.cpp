@@ -163,6 +163,9 @@ GenerateStats FakeEngine::generate(
         throw std::invalid_argument("vision is disabled on this engine");
     }
     const int prompt_tokens = static_cast<int>(prompt.ids.size());
+    if (prompt.stable_prefix_tokens < 0 || prompt.stable_prefix_tokens > prompt_tokens) {
+        throw std::invalid_argument("stable_prefix_tokens out of range");
+    }
     if (prompt_tokens >= config_.max_ctx_tokens) {
         throw std::invalid_argument("prompt exceeds max_ctx_tokens");
     }
@@ -185,6 +188,7 @@ GenerateStats FakeEngine::generate(
             sampling,
             static_cast<int>(prompt.images.size()),
             image_tokens,
+            prompt.stable_prefix_tokens,
         });
         if (!last_seq_.empty() && last_seq_.size() < prompt.ids.size() &&
             std::equal(last_seq_.begin(), last_seq_.end(), prompt.ids.begin())) {
@@ -314,8 +318,14 @@ GenerateStats FakeEngine::generate(
         calls_[call_idx].cancelled = cancelled;
         calls_[call_idx].done = true;
 
-        last_seq_.assign(prompt.ids.begin(), prompt.ids.end());
-        last_seq_.insert(last_seq_.end(), emitted.begin(), emitted.end());
+        if (prompt.stable_prefix_tokens > 0 &&
+            static_cast<std::size_t>(prompt.stable_prefix_tokens) < prompt.ids.size()) {
+            last_seq_.assign(prompt.ids.begin(),
+                             prompt.ids.begin() + static_cast<std::ptrdiff_t>(prompt.stable_prefix_tokens));
+        } else {
+            last_seq_.assign(prompt.ids.begin(), prompt.ids.end());
+            last_seq_.insert(last_seq_.end(), emitted.begin(), emitted.end());
+        }
 
         stats_.active_slots = active_slots_;
         stats_.used_ctx_tokens = static_cast<int>(last_seq_.size());
@@ -341,6 +351,9 @@ int FakeEngine::begin_request(const Prompt& prompt, int max_new_tokens, const Sa
         throw std::invalid_argument("vision is disabled on this engine");
     }
     const int prompt_tokens = static_cast<int>(prompt.ids.size());
+    if (prompt.stable_prefix_tokens < 0 || prompt.stable_prefix_tokens > prompt_tokens) {
+        throw std::invalid_argument("FakeEngine begin_request stable_prefix_tokens out of range");
+    }
     if (prompt_tokens >= config_.max_ctx_tokens) {
         throw std::invalid_argument("prompt exceeds max_ctx_tokens");
     }
@@ -430,11 +443,13 @@ int FakeEngine::begin_request(const Prompt& prompt, int max_new_tokens, const Sa
             sampling,
             static_cast<int>(prompt.images.size()),
             image_tokens,
+            prompt.stable_prefix_tokens,
         });
 
         SlotState& slot = slots_[phys_idx];
         slot.call_idx = call_idx;
         slot.prompt_ids.assign(prompt.ids.begin(), prompt.ids.end());
+        slot.stable_prefix_tokens = prompt.stable_prefix_tokens;
         slot.output = std::move(output);
         slot.emitted.reserve(static_cast<std::size_t>(cap));
         slot.stops.insert(stop_ids.begin(), stop_ids.end());
@@ -624,8 +639,14 @@ void FakeEngine::release_request(int slot_handle, bool cancelled) noexcept {
     calls_[slot.call_idx].cancelled = was_cancelled;
     calls_[slot.call_idx].done = true;
 
-    last_seq_ = std::move(slot.prompt_ids);
-    last_seq_.insert(last_seq_.end(), slot.emitted.begin(), slot.emitted.end());
+    if (slot.stable_prefix_tokens > 0 &&
+        static_cast<std::size_t>(slot.stable_prefix_tokens) < slot.prompt_ids.size()) {
+        last_seq_.assign(slot.prompt_ids.begin(),
+                         slot.prompt_ids.begin() + static_cast<std::ptrdiff_t>(slot.stable_prefix_tokens));
+    } else {
+        last_seq_ = std::move(slot.prompt_ids);
+        last_seq_.insert(last_seq_.end(), slot.emitted.begin(), slot.emitted.end());
+    }
 
     slot = SlotState{};
     --active_slots_;

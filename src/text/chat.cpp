@@ -74,6 +74,8 @@ struct FormatData {
   int32_t tool_call_end = -1;
   std::unordered_set<int32_t> stop_ids;
   std::unordered_map<int32_t, int> content_kind;
+  std::vector<int32_t> close_thinking_ids;
+  int32_t close_thinking_token = -1;
   std::unique_ptr<RenderCache> cache = std::make_unique<RenderCache>();
   std::unique_ptr<DriftMap> drift = std::make_unique<DriftMap>();
   std::array<std::vector<std::size_t>, 256> added_candidates{};
@@ -1019,6 +1021,44 @@ std::vector<int32_t> encode_prompt(const detail::FormatData& fmt, const std::str
   return ids;
 }
 
+std::vector<int32_t> derive_chatml_close_thinking(const detail::FormatData& data) {
+  if (data.think_end < 0) return {};
+  if (data.has_template) {
+    constexpr std::string_view k_probe_r = "SEPPIA_PROBE_REASON_X";
+    constexpr std::string_view k_probe_c = "SEPPIA_PROBE_CONTENT_Y";
+    try {
+      Json ctx = Json::object();
+      ctx["messages"] = Json::array({
+          {{"role", "user"}, {"content", "u"}},
+          {{"role", "assistant"},
+           {"reasoning_content", std::string(k_probe_r)},
+           {"content", std::string(k_probe_c)}},
+      });
+      ctx["tools"] = nullptr;
+      ctx["documents"] = nullptr;
+      ctx["add_generation_prompt"] = false;
+      ctx["enable_thinking"] = true;
+      ctx["reasoning_effort"] = data.is_qwen4_effort ? Json("high") : Json(nullptr);
+      const std::string rendered = data.chat_template.render(ctx);
+      const std::size_t p1 = rendered.find(k_probe_r);
+      if (p1 != std::string::npos) {
+        const std::size_t sep_start = p1 + k_probe_r.size();
+        const std::size_t p2 = rendered.find(k_probe_c, sep_start);
+        if (p2 != std::string::npos && p2 > sep_start && (p2 - sep_start) <= 32) {
+          const std::string_view sep(rendered.data() + sep_start, p2 - sep_start);
+          if (sep.find(k_think_close) != std::string_view::npos) {
+            std::vector<int32_t> ids;
+            data.tokenizer.encode_special(sep, ids, nullptr, 0);
+            if (!ids.empty()) return ids;
+          }
+        }
+      }
+    } catch (const std::exception&) {
+    }
+  }
+  return {data.think_end};
+}
+
 }  // namespace
 
 Json normalize_effort(const Json& effort) {
@@ -1146,6 +1186,8 @@ ChatFormat ChatFormat::from_parts(Tokenizer tokenizer, const std::string& chat_t
     if (data->endoftext >= 0) data->stop_ids.insert(data->endoftext);
     if (data->think_start >= 0) data->content_kind[data->think_start] = 1;
     if (data->think_end >= 0) data->content_kind[data->think_end] = 2;
+    data->close_thinking_token = data->think_end;
+    data->close_thinking_ids = derive_chatml_close_thinking(*data);
     return ChatFormat(std::move(data));
   }
   data->message_model = require_id(tok, k_message_model);
@@ -1163,6 +1205,8 @@ ChatFormat ChatFormat::from_parts(Tokenizer tokenizer, const std::string& chat_t
                         {require_id(tok, k_content_tool_error), 2},
                         {require_id(tok, k_content_invoke_tool_text), 2},
                         {require_id(tok, k_content_invoke_tool_json), 3}};
+  data->close_thinking_token = data->content_text;
+  data->close_thinking_ids = {data->content_text};
   return ChatFormat(std::move(data));
 }
 
@@ -1380,6 +1424,13 @@ std::vector<int32_t> ChatFormat::no_thinking_prefill() const {
     return {};
   }
   return {data_->message_model, data_->content_text};
+}
+
+std::vector<int32_t> ChatFormat::close_thinking_ids() const { return data_->close_thinking_ids; }
+
+std::optional<int32_t> ChatFormat::close_thinking_token() const noexcept {
+  if (data_->close_thinking_token < 0) return std::nullopt;
+  return data_->close_thinking_token;
 }
 
 std::string ChatFormat::decode(std::span<const int32_t> ids) const { return data_->tokenizer.decode_lossy(ids); }

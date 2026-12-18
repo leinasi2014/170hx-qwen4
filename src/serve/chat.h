@@ -6,10 +6,12 @@
 #include "serve/responses.h"
 #include "text/chat.h"
 
+#include <atomic>
 #include <cstdint>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace httplib {
 struct Request;
@@ -17,6 +19,34 @@ struct Response;
 }  // namespace httplib
 
 namespace seppia::serve {
+
+enum class ReasoningLoopPolicy : uint8_t {
+    recover,
+    abort,
+};
+
+enum class LoopRecoveryBridge : uint8_t {
+    adaptive,
+    none,
+};
+
+constexpr std::string_view name_of(ReasoningLoopPolicy policy) noexcept {
+    return policy == ReasoningLoopPolicy::recover ? "recover" : "abort";
+}
+
+constexpr std::string_view name_of(LoopRecoveryBridge bridge) noexcept {
+    return bridge == LoopRecoveryBridge::adaptive ? "adaptive" : "none";
+}
+
+std::optional<ReasoningLoopPolicy> parse_reasoning_loop_policy(std::string_view raw);
+std::optional<LoopRecoveryBridge> parse_loop_recovery_bridge(std::string_view raw);
+
+struct LoopRecoveryCounters {
+    std::atomic<uint64_t> attempted{0};
+    std::atomic<uint64_t> recovered{0};
+    std::atomic<uint64_t> relapsed{0};
+    std::atomic<uint64_t> skipped{0};
+};
 
 struct ServerOptions {
     int max_queue = 4;
@@ -28,6 +58,9 @@ struct ServerOptions {
     std::optional<Sampling> non_thinking_sampling;
     ImageOptions images{};
     double decode_idle_timeout_s = 0.0;
+    ReasoningLoopPolicy reasoning_loop_policy = ReasoningLoopPolicy::recover;
+    LoopRecoveryBridge loop_recovery_bridge = LoopRecoveryBridge::adaptive;
+    int max_loop_recovery_replay_tokens = 16384;
 };
 
 bool should_skip_system_patch(const httplib::Request& req);
@@ -74,9 +107,17 @@ class ChatService {
     const int max_model_len_;
     const double request_timeout_s_;
     const double decode_idle_timeout_s_;
+    const ReasoningLoopPolicy loop_policy_;
+    const LoopRecoveryBridge loop_bridge_;
+    const int max_loop_recovery_replay_tokens_;
+    const std::vector<int32_t> close_thinking_ids_;
+    const std::optional<int32_t> close_thinking_token_;
+    const std::vector<int32_t> bridge_en_ids_;
+    const std::vector<int32_t> bridge_zh_ids_;
     const SamplingDefaults sampling_defaults_;
     const ImageOptions image_options_;
     const int64_t created_;
+    LoopRecoveryCounters loop_stats_;
     ResponsesStore responses_store_;
     Scheduler scheduler_;
 };

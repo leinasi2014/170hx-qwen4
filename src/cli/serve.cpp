@@ -96,6 +96,8 @@ int serve(int argc, char** argv) {
     std::string host = "127.0.0.1";
     std::string model_id;
     std::string append_system_file;
+    std::string on_reasoning_loop = "recover";
+    std::string loop_recovery_bridge = "adaptive";
     std::string log_level = "INFO";
     int port = 8003;
     int max_queue = 4;
@@ -124,6 +126,12 @@ int serve(int argc, char** argv) {
     ap.option("--append-system-file", "PATH",
               "append UTF-8 system prompt file to requests (env: SEPPIA_APPEND_SYSTEM_FILE)",
               &append_system_file);
+    ap.option("--on-reasoning-loop", "MODE",
+              "action on reasoning loop: recover or abort (default: recover; env: SEPPIA_ON_REASONING_LOOP)",
+              &on_reasoning_loop);
+    ap.option("--loop-recovery-bridge", "MODE",
+              "recovery bridge mode: adaptive or none (default: adaptive; env: SEPPIA_LOOP_RECOVERY_BRIDGE)",
+              &loop_recovery_bridge);
     ap.option("--log-level", "LEVEL", "TRACE, DEBUG, INFO, WARN, ERROR, OFF (default: INFO)", &log_level);
     ap.flag("--no-banner", "suppress startup banner", &no_banner);
     ap.option("--temperature", "F", "default sampling temperature [0, 2]", &temperature);
@@ -135,6 +143,27 @@ int serve(int argc, char** argv) {
     ap.parse(argc, argv);
     if (!ap.given("--append-system-file")) {
         append_system_file = std::string(parse::trim_ascii(env::str("SEPPIA_APPEND_SYSTEM_FILE")));
+    }
+    if (!ap.given("--on-reasoning-loop")) {
+        const std::string_view env_val = parse::trim_ascii(env::str("SEPPIA_ON_REASONING_LOOP"));
+        if (!env_val.empty()) on_reasoning_loop = std::string(env_val);
+    }
+    if (!ap.given("--loop-recovery-bridge")) {
+        const std::string_view env_val = parse::trim_ascii(env::str("SEPPIA_LOOP_RECOVERY_BRIDGE"));
+        if (!env_val.empty()) loop_recovery_bridge = std::string(env_val);
+    }
+
+    const auto parsed_loop_policy = serve::parse_reasoning_loop_policy(on_reasoning_loop);
+    if (!parsed_loop_policy.has_value()) {
+        std::cerr << "seppia serve: error: unknown --on-reasoning-loop '" << on_reasoning_loop
+                  << "' (expected recover or abort)\n";
+        return 2;
+    }
+    const auto parsed_loop_bridge = serve::parse_loop_recovery_bridge(loop_recovery_bridge);
+    if (!parsed_loop_bridge.has_value()) {
+        std::cerr << "seppia serve: error: unknown --loop-recovery-bridge '" << loop_recovery_bridge
+                  << "' (expected adaptive or none)\n";
+        return 2;
     }
 
     if (image_max_tokens < 1 || image_max_tokens > image::k_max_tokens || max_images < 0 || max_image_tokens < 0) {
@@ -203,6 +232,12 @@ int serve(int argc, char** argv) {
         srv_opts.max_model_len = max_model_len;
         srv_opts.request_timeout_s = request_timeout_s;
         srv_opts.decode_idle_timeout_s = decode_idle_timeout_s;
+        srv_opts.reasoning_loop_policy = *parsed_loop_policy;
+        srv_opts.loop_recovery_bridge = *parsed_loop_bridge;
+        log::info("serve: on_reasoning_loop=" +
+                  std::string(serve::name_of(srv_opts.reasoning_loop_policy)) +
+                  " loop_recovery_bridge=" +
+                  std::string(serve::name_of(srv_opts.loop_recovery_bridge)));
         srv_opts.model_id = model_id;
         srv_opts.append_system_prompt = std::move(append_system_prompt);
         serve::SamplingDefaults sampling_defaults =

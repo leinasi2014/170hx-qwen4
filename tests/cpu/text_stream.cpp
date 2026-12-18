@@ -1217,6 +1217,55 @@ void test_tito_drift_map() {
   SEPPIA_TEST_CHECK(std::equal(adj_expected.begin(), adj_expected.end(), adj_next.ids.begin()));
 }
 
+void test_close_thinking_ids_derivation(const ChatFormat& ink_fmt) {
+  {
+    const auto ink_close = ink_fmt.close_thinking_ids();
+    const auto ink_tok = ink_fmt.close_thinking_token();
+    const int32_t content_text = *ink_fmt.tokenizer().token_id(k_content_text);
+    SEPPIA_TEST_EQ(ink_close.size(), std::size_t{1});
+    SEPPIA_TEST_EQ(ink_close[0], content_text);
+    SEPPIA_TEST_CHECK(ink_tok.has_value() && *ink_tok == content_text);
+  }
+
+  {
+    const ChatFormat qwen_fmt = make_qwen4_format();
+    const int32_t think_end = *qwen_fmt.tokenizer().token_id("</think>");
+    const auto close_ids = qwen_fmt.close_thinking_ids();
+    const auto close_tok = qwen_fmt.close_thinking_token();
+    SEPPIA_TEST_EQ(close_ids.size(), std::size_t{1});
+    SEPPIA_TEST_EQ(close_ids[0], think_end);
+    SEPPIA_TEST_CHECK(close_tok.has_value() && *close_tok == think_end);
+  }
+
+  {
+    const ChatFormat qwen_base = make_qwen4_format();
+    const std::string nl_tmpl =
+        "{%- for m in messages -%}"
+        "{{- '<|im_start|>' + m.role + '\n' -}}"
+        "{%- if m.role == 'assistant' -%}"
+        "{{- '<think>\n' + (m.reasoning_content or '') + '\n</think>\n\n' + (m.content or '') -}}"
+        "{%- else -%}"
+        "{{- m.content or '' -}}"
+        "{%- endif -%}"
+        "{{- '<|im_end|>\n' -}}"
+        "{%- endfor -%}";
+    const ChatFormat nl_fmt = ChatFormat::from_parts(qwen_base.tokenizer(), nl_tmpl);
+    const auto close_ids = nl_fmt.close_thinking_ids();
+    SEPPIA_TEST_EQ(nl_fmt.tokenizer().decode(close_ids), std::string("\n</think>\n\n"));
+    SEPPIA_TEST_CHECK(nl_fmt.close_thinking_token().has_value());
+    SEPPIA_TEST_EQ(*nl_fmt.close_thinking_token(), *nl_fmt.tokenizer().token_id("</think>"));
+  }
+
+  {
+    const ChatFormat qwen_base = make_qwen4_format();
+    const ChatFormat fallback_fmt = ChatFormat::from_parts(qwen_base.tokenizer(), {});
+    const int32_t think_end = *fallback_fmt.tokenizer().token_id("</think>");
+    const auto close_ids = fallback_fmt.close_thinking_ids();
+    SEPPIA_TEST_EQ(close_ids.size(), std::size_t{1});
+    SEPPIA_TEST_EQ(close_ids[0], think_end);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1231,5 +1280,6 @@ int main() {
     test_qwen4_jinja_and_tool_choice();
     test_qwen4_tool_call_parser();
     test_tito_drift_map();
+    test_close_thinking_ids_derivation(fmt);
   });
 }

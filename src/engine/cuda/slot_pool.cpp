@@ -646,9 +646,18 @@ void SlotPool::clone_shared_prefix_to_slot(int src_slot, int dst_slot, int prefi
     dst.last_used_tick = ++tick_;
 }
 
-void SlotPool::note_prefill_complete(int slot, std::span<const int32_t> prompt_ids) {
+void SlotPool::note_prefill_complete(int slot, std::span<const int32_t> prompt_ids,
+                                     int stable_prefix_tokens) {
     check_slot(slot);
     SlotEntry& s = slots_[static_cast<std::size_t>(slot)];
+    if (stable_prefix_tokens > 0 &&
+        static_cast<std::size_t>(stable_prefix_tokens) < prompt_ids.size()) {
+        s.tokens_in_state.assign(prompt_ids.begin(), prompt_ids.end());
+        s.drafter_in_step = true;
+        s.prefill_completed = true;
+        s.last_used_tick = ++tick_;
+        return;
+    }
     if (s.preserve_fork_checkpoint && s.has_checkpoint &&
         s.checkpoint_ids.size() < prompt_ids.size() &&
         starts_with_tokens(prompt_ids, s.checkpoint_ids)) {
@@ -745,6 +754,11 @@ SlotPool::PrefillOutcome SlotPool::prepare_and_prefill(const Prompt& prompt, Can
     const std::span<const int32_t> ids = prompt.ids;
     SEPPIA_CHECK(!ids.empty(), "SlotPool::prepare_and_prefill: prompt is empty");
     const AcquiredSlot acq = acquire(ids);
+    if (prompt.stable_prefix_tokens > 0 && acq.reused_tokens < prompt.stable_prefix_tokens) {
+        perf::state().note(
+            "loop_recovery_cold",
+            "loop recovery checkpoint shorter than stable prompt prefix; re-prefilling delta");
+    }
     const float* last_logits_dev = acq.last_logits_dev;
 
     if (static_cast<std::size_t>(acq.reused_tokens) < ids.size()) {
@@ -761,7 +775,7 @@ SlotPool::PrefillOutcome SlotPool::prepare_and_prefill(const Prompt& prompt, Can
             return PrefillOutcome{acq.slot, nullptr, acq.reused_tokens, acq.reuse, true};
         }
         last_logits_dev = pre.last_logits_dev;
-        note_prefill_complete(acq.slot, ids);
+        note_prefill_complete(acq.slot, ids, prompt.stable_prefix_tokens);
     }
 
     return PrefillOutcome{acq.slot, last_logits_dev, acq.reused_tokens, acq.reuse, false};
