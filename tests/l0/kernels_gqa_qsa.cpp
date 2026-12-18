@@ -3992,6 +3992,201 @@ void test_qsa_index_select_parity_and_adversarial(const GpuContext& gpu, uint64_
     }
 }
 
+void test_qsa_idx_prep_batched_mrope_parity(const GpuContext& gpu, uint64_t seed) {
+    Rng rng(seed);
+    constexpr int k_r = k_qsa_r;
+    constexpr int k_n_blocks = 512;
+    constexpr int k_hist_tokens = k_n_blocks * k_r;
+    constexpr int k_top = 64;
+    constexpr int k_budget = k_top * k_r;
+    constexpr int k_b = 2;
+    constexpr int k_m = 4;
+    constexpr int k_rot = 64;
+    constexpr float k_theta = 10000000.0f;
+    constexpr float k_eps = 1e-6f;
+    constexpr int64_t k_pos0 = k_hist_tokens;
+    constexpr int64_t k_mrope_delta = -350;
+
+    const auto k_hist_h = randn_bf16(rng, static_cast<std::size_t>(k_hist_tokens) * k_qsa_d, 0.7);
+    const auto q_norm_w = randn(rng, k_qsa_d, 0.2);
+    std::vector<float> q_norm_pos(k_qsa_d);
+    for (int i = 0; i < k_qsa_d; ++i) q_norm_pos[static_cast<std::size_t>(i)] = 1.0f + q_norm_w[static_cast<std::size_t>(i)];
+
+    DeviceArray<uint16_t> d_k_hist(to_bf16(k_hist_h));
+    DeviceArray<float> d_q_norm_w(q_norm_pos);
+    DeviceArray<float> d_k_tail(static_cast<std::size_t>(k_r) * k_qsa_d);
+    DeviceArray<uint8_t> d_k_pool(static_cast<std::size_t>(k_n_blocks) * k_qsa_d);
+
+    attn::QsaIndexAppend app{};
+    app.k_raw = d_k_hist.get();
+    app.k_norm_weight = d_q_norm_w.get();
+    app.norm_eps = k_eps;
+    app.rotary_dim = k_rot;
+    app.rope_theta = k_theta;
+    app.head_dim = k_qsa_d;
+    app.compress_ratio = k_r;
+    app.tokens = k_hist_tokens;
+    app.pos0 = 0;
+    app.k_raw_tail = d_k_tail.get();
+    app.k_pool_fp8 = d_k_pool.get();
+    attn::qsa_index_append(app, gpu.stream.get());
+
+    const int q_row_elems = k_qsa_hq * k_qsa_d;
+    const auto q_single_raw = randn_bf16(rng, static_cast<std::size_t>(k_m) * q_row_elems, 0.7);
+    const auto k_single_raw = randn_bf16(rng, static_cast<std::size_t>(k_m) * k_qsa_d, 0.7);
+    std::vector<float> q_batched_raw(static_cast<std::size_t>(k_b) * k_m * q_row_elems);
+    std::vector<float> k_batched_raw(static_cast<std::size_t>(k_b) * k_m * k_qsa_d);
+    for (int b = 0; b < k_b; ++b) {
+        std::copy(q_single_raw.begin(), q_single_raw.end(),
+                  q_batched_raw.begin() + static_cast<std::ptrdiff_t>(b) * k_m * q_row_elems);
+        std::copy(k_single_raw.begin(), k_single_raw.end(),
+                  k_batched_raw.begin() + static_cast<std::ptrdiff_t>(b) * k_m * k_qsa_d);
+    }
+
+    DeviceArray<uint16_t> d_q_in(to_bf16(q_batched_raw));
+    DeviceArray<uint16_t> d_k_in(to_bf16(k_batched_raw));
+    DeviceArray<uint16_t> d_q_out(static_cast<std::size_t>(k_b) * k_m * q_row_elems);
+    DeviceArray<uint16_t> d_k_out(static_cast<std::size_t>(k_b) * k_m * k_qsa_d);
+
+    std::vector<attn::AttnLaneControl> h_lanes(k_b);
+    for (int b = 0; b < k_b; ++b) {
+        auto& ctrl = h_lanes[static_cast<std::size_t>(b)];
+        ctrl.phys_slot = b;
+        ctrl.active = 1;
+        ctrl.pos0 = k_pos0;
+        ctrl.rope_pos = (b == 0) ? (k_pos0 + k_mrope_delta) : k_pos0;
+        ctrl.m_valid = k_m;
+        ctrl.qsa_blocks = k_n_blocks;
+    }
+    DeviceArray<attn::AttnLaneControl> d_lanes(h_lanes);
+
+    std::vector<attn::AttnSlotPointers> h_slots(k_b);
+    for (int b = 0; b < k_b; ++b) h_slots[static_cast<std::size_t>(b)].qsa_pool_fp8 = d_k_pool.get();
+    DeviceArray<attn::AttnSlotPointers> d_slots(h_slots);
+
+    attn::QsaIdxPrepBatched iprep{};
+    iprep.q_in = d_q_in.get();
+    iprep.k_in = d_k_in.get();
+    iprep.q_in_row_stride = q_row_elems;
+    iprep.k_in_row_stride = k_qsa_d;
+    iprep.q_in_head_stride = k_qsa_d;
+    iprep.q_norm_weight = d_q_norm_w.get();
+    iprep.norm_eps = k_eps;
+    iprep.q_heads = k_qsa_hq;
+    iprep.head_dim = k_qsa_d;
+    iprep.rotary_dim = k_rot;
+    iprep.rope_theta = k_theta;
+    iprep.b_bucket = k_b;
+    iprep.m_stride = k_m;
+    iprep.lanes_dev = d_lanes.get();
+    iprep.q_out = d_q_out.get();
+    iprep.k_out = d_k_out.get();
+    attn::qsa_idx_prep_batched(iprep, gpu.stream.get());
+
+    const std::size_t bws_b = attn::qsa_batch_index_select_scratch_bytes(k_b, k_m, k_n_blocks);
+    DeviceArray<uint8_t> d_bws(bws_b);
+    DeviceArray<int32_t> d_bsel(static_cast<std::size_t>(k_b) * k_m * k_top);
+    DeviceArray<int32_t> d_bcnt(k_b * k_m);
+
+    attn::QsaIndexSelectBatched bsel{};
+    bsel.q_idx = d_q_out.get();
+    bsel.b_bucket = k_b;
+    bsel.m_stride = k_m;
+    bsel.q_heads = k_qsa_hq;
+    bsel.head_dim = k_qsa_d;
+    bsel.compress_ratio = k_r;
+    bsel.budget_tokens = k_budget;
+    bsel.max_qsa_blocks = k_n_blocks;
+    bsel.lanes_dev = d_lanes.get();
+    bsel.slots_dev = d_slots.get();
+    bsel.scratch = d_bws.get();
+    bsel.scratch_bytes = bws_b;
+    bsel.selected_blocks = d_bsel.get();
+    bsel.selected_counts = d_bcnt.get();
+    attn::qsa_index_select_batched(bsel, gpu.stream.get());
+
+    const std::size_t sws_b = attn::qsa_index_select_scratch_bytes(k_m, k_n_blocks);
+    DeviceArray<uint8_t> d_sws(sws_b);
+    DeviceArray<int32_t> d_ssel(static_cast<std::size_t>(k_m) * k_top);
+    DeviceArray<int32_t> d_scnt(k_m);
+
+    attn::QsaIndexSelect ssel{};
+    ssel.q_idx = d_q_out.get() + static_cast<std::size_t>(k_m) * q_row_elems;
+    ssel.k_pool_fp8 = d_k_pool.get();
+    ssel.m = k_m;
+    ssel.q_heads = k_qsa_hq;
+    ssel.head_dim = k_qsa_d;
+    ssel.compress_ratio = k_r;
+    ssel.budget_tokens = k_budget;
+    ssel.pos0 = k_pos0;
+    ssel.max_blocks = k_n_blocks;
+    ssel.scratch = d_sws.get();
+    ssel.scratch_bytes = sws_b;
+    ssel.selected_blocks = d_ssel.get();
+    ssel.selected_counts = d_scnt.get();
+    attn::qsa_index_select(ssel, gpu.stream.get());
+    gpu.sync();
+
+    const auto q_got = d_q_out.download();
+    const std::size_t lane_q_elems = static_cast<std::size_t>(k_m) * q_row_elems;
+    for (std::size_t i = 0; i < lane_q_elems; ++i) {
+        SEPPIA_TEST_EQ(q_got[i], q_got[lane_q_elems + i]);
+    }
+
+    const int half_rot = k_rot / 2;
+    for (int mi = 0; mi < k_m; ++mi) {
+        const double pos_d = static_cast<double>(k_pos0 + mi);
+        for (int h = 0; h < k_qsa_hq; ++h) {
+            const std::size_t base = (static_cast<std::size_t>(mi) * k_qsa_hq + h) * k_qsa_d;
+            double ss = 0.0;
+            for (int d = 0; d < k_qsa_d; ++d) {
+                const double x = static_cast<double>(q_single_raw[base + d]);
+                ss += x * x;
+            }
+            const double rs = 1.0 / std::sqrt(ss / k_qsa_d + k_eps);
+            std::vector<double> ref(k_qsa_d);
+            for (int d = 0; d < k_qsa_d; ++d) {
+                ref[static_cast<std::size_t>(d)] =
+                    static_cast<double>(q_single_raw[base + d]) * rs *
+                    static_cast<double>(q_norm_pos[static_cast<std::size_t>(d)]);
+            }
+            for (int pair = 0; pair < half_rot; ++pair) {
+                const double inv_f = std::pow(static_cast<double>(k_theta),
+                                              -2.0 * static_cast<double>(pair) / k_rot);
+                const double ang = pos_d * inv_f;
+                const double c = std::cos(ang);
+                const double s = std::sin(ang);
+                const double x0 = ref[static_cast<std::size_t>(pair)];
+                const double x1 = ref[static_cast<std::size_t>(pair + half_rot)];
+                ref[static_cast<std::size_t>(pair)] = x0 * c - x1 * s;
+                ref[static_cast<std::size_t>(pair + half_rot)] = x0 * s + x1 * c;
+            }
+            std::vector<float> got_f(k_qsa_d);
+            for (int d = 0; d < k_qsa_d; ++d) got_f[static_cast<std::size_t>(d)] = bf16_to_f32(q_got[base + d]);
+            SEPPIA_TEST_CHECK(rel_l2_err(got_f, ref) < 2e-2);
+        }
+    }
+
+    const auto bsel_got = d_bsel.download();
+    const auto bcnt_got = d_bcnt.download();
+    const auto ssel_got = d_ssel.download();
+    const auto scnt_got = d_scnt.download();
+    for (int mi = 0; mi < k_m; ++mi) {
+        SEPPIA_TEST_EQ(bcnt_got[static_cast<std::size_t>(mi)], scnt_got[static_cast<std::size_t>(mi)]);
+        SEPPIA_TEST_EQ(bcnt_got[static_cast<std::size_t>(k_m + mi)],
+                       scnt_got[static_cast<std::size_t>(mi)]);
+        for (int i = 0; i < k_top; ++i) {
+            const int32_t lane0 = bsel_got[static_cast<std::size_t>(mi) * k_top + i];
+            const int32_t lane1 = bsel_got[static_cast<std::size_t>(k_m + mi) * k_top + i];
+            const int32_t single = ssel_got[static_cast<std::size_t>(mi) * k_top + i];
+            SEPPIA_TEST_EQ(lane0, single);
+            SEPPIA_TEST_EQ(lane1, single);
+        }
+    }
+    std::printf("  qsa_idx_prep_batched_mrope_parity pos0=%lld rope_pos_delta=%lld: bit-exact\n",
+                static_cast<long long>(k_pos0), static_cast<long long>(k_mrope_delta));
+}
+
 template <class Fn>
 double bench_ms(const GpuContext& gpu, Fn&& fn, int warmup = 5, int iters = 20) {
     for (int i = 0; i < warmup; ++i) fn();
@@ -4259,6 +4454,7 @@ int main(int argc, char** argv) {
     test_gqa_seal4_extreme_v_scale(gpu, 901);
     test_gqa_seal4_batched_parity(gpu, 920);
     test_qsa_index_select_parity_and_adversarial(gpu, 950);
+    test_qsa_idx_prep_batched_mrope_parity(gpu, 960);
 
     std::printf("PASS: kernels_gqa_qsa\n");
     return 0;

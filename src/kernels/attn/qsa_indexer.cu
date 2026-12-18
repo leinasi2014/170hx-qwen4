@@ -1309,7 +1309,7 @@ qsa_idx_prep_batched_kernel(const uint16_t* q_in, const uint16_t* k_in, int q_in
         const uint16_t* const src = q_in +
                                     static_cast<std::size_t>(global_row) * q_in_row_stride +
                                     static_cast<std::size_t>(h_all) * q_in_head_stride;
-        const float pos_f = static_cast<float>(ctrl.rope_pos + r);
+        const float pos_f = static_cast<float>(ctrl.pos0 + r);
         prep_head_128(src, q_norm_weight, norm_eps, rotary_dim, pos_f, neg_2_log_theta_over_d,
                       s_rot[warp], dst, lane);
         return;

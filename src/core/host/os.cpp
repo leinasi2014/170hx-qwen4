@@ -14,6 +14,7 @@
 #include <limits>
 #include <mutex>
 #include <new>
+#include <random>
 #include <stdexcept>
 #include <utility>
 
@@ -1368,6 +1369,28 @@ uint64_t process_id() noexcept {
 #else
     return static_cast<uint64_t>(::getpid());
 #endif
+}
+
+uint64_t random_seed() noexcept {
+    static const uint64_t base = []() noexcept {
+        uint64_t s =
+            process_id() ^
+            static_cast<uint64_t>(
+                std::chrono::high_resolution_clock::now().time_since_epoch().count());
+        try {
+            std::random_device rd;
+            const uint64_t hi = static_cast<uint64_t>(rd());
+            const uint64_t lo = static_cast<uint64_t>(rd());
+            s ^= (hi << 32) ^ lo;
+        } catch (...) {
+        }
+        return math::splitmix64(s);
+    }();
+    static std::atomic<uint64_t> seq{0};
+    const uint64_t n = seq.fetch_add(1, std::memory_order_relaxed) + 1;
+    const uint64_t t =
+        static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
+    return math::splitmix64(base ^ math::splitmix64(n) ^ math::splitmix64(t));
 }
 
 std::string hex_u64(uint64_t value) {

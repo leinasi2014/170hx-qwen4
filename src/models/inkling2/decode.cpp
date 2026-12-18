@@ -2,6 +2,7 @@
 
 #include "core/cuda/check.h"
 #include "core/host/check.h"
+#include "core/host/os.h"
 #include "nn/attn.h"
 #include "nn/head.h"
 #include "nn/moe.h"
@@ -128,7 +129,7 @@ SpecStats Inkling2Runtime::run_plain_decode_forced(
     auto* dev_blk = static_cast<MappedControlBlock*>(chain_host_.device_ptr());
     const head::SamplingParams sp = make_sampling_params(sampling);
     const head::PenaltyParams pen = make_penalty_params(sampling);
-    head::SamplerRng rng{sampling.seed.value_or(0x9e3779b97f4a7c15ULL), 0};
+    head::SamplerRng rng{os::resolve_seed(sampling.seed), 0};
     init_penalty_state(pen, prompt_ids, host_blk, dev_blk, s);
 
     int pos = start_pos;
@@ -198,7 +199,7 @@ SpecStats Inkling2Runtime::run_plain_decode(
     auto* host_blk = static_cast<MappedControlBlock*>(chain_host_.data());
     auto* dev_blk = static_cast<MappedControlBlock*>(chain_host_.device_ptr());
     const head::SamplingParams sp = make_sampling_params(sampling);
-    head::SamplerRng rng{sampling.seed.value_or(0x9e3779b97f4a7c15ULL), 0};
+    head::SamplerRng rng{os::resolve_seed(sampling.seed), 0};
 
     sample_one_row(first_logits_dev, sp, rng, scratch_->sampled_dev, s);
 

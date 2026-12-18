@@ -1733,6 +1733,20 @@ void test_qwen4_dual_mode_sampling_defaults() {
         serve::apply_sampling_overrides(single_mode, cli_ov);
         check_sampling_eq(single_mode.thinking, 0.35f, 0.90f, 40, 0.0f, 0.0f, 0.0f, 1.0f);
         SEPPIA_TEST_CHECK(!single_mode.non_thinking.has_value());
+
+        serve::SamplingDefaults pp_mp = qwen_defaults;
+        serve::SamplingOverrides pp_mp_ov;
+        pp_mp_ov.min_p = 0.05f;
+        pp_mp_ov.presence_penalty = 1.25f;
+        serve::apply_sampling_overrides(pp_mp, pp_mp_ov);
+        check_sampling_eq(pp_mp.thinking, 1.0f, 0.95f, 20, 0.05f, 1.25f, 0.0f, 1.0f);
+        SEPPIA_TEST_CHECK(pp_mp.non_thinking.has_value());
+        check_sampling_eq(*pp_mp.non_thinking, 0.7f, 0.80f, 20, 0.05f, 1.25f, 0.0f, 1.0f);
+
+        serve::SamplingDefaults untouched = qwen_defaults;
+        serve::apply_sampling_overrides(untouched, serve::SamplingOverrides{});
+        check_sampling_eq(untouched.thinking, 1.0f, 0.95f, 20, 0.0f, 0.0f, 0.0f, 1.0f);
+        check_sampling_eq(*untouched.non_thinking, 0.7f, 0.80f, 20, 0.0f, 1.5f, 0.0f, 1.0f);
     }
 
     {
@@ -1806,6 +1820,8 @@ void test_qwen4_dual_mode_sampling_defaults() {
         cli_ov.top_p = 0.88f;
         cli_ov.has_top_k = true;
         cli_ov.top_k = 12;
+        cli_ov.min_p = 0.05f;
+        cli_ov.presence_penalty = 1.25f;
         serve::apply_sampling_overrides(cli_defaults, cli_ov);
 
         FakeConfig cfg;
@@ -1832,15 +1848,20 @@ void test_qwen4_dual_mode_sampling_defaults() {
                                     Json({{"model", "qwen4-cli-ov"}, {"messages", msgs}}).dump(),
                                     "application/json");
             SEPPIA_TEST_CHECK(r != nullptr && r->status == 200);
-            check_sampling_eq(engine.calls().back().sampling, 0.4f, 0.88f, 12, 0.0f, 0.0f, 0.0f, 1.0f);
+            check_sampling_eq(engine.calls().back().sampling, 0.4f, 0.88f, 12, 0.05f, 1.25f, 0.0f,
+                              1.0f);
+            SEPPIA_TEST_CHECK(!engine.calls().back().sampling.seed.has_value());
         }
         {
             const auto r = cli.Post(
                 "/v1/chat/completions",
-                Json({{"model", "qwen4-cli-ov"}, {"messages", msgs}, {"enable_thinking", false}}).dump(),
+                Json({{"model", "qwen4-cli-ov"}, {"messages", msgs}, {"enable_thinking", false}})
+                    .dump(),
                 "application/json");
             SEPPIA_TEST_CHECK(r != nullptr && r->status == 200);
-            check_sampling_eq(engine.calls().back().sampling, 0.4f, 0.88f, 12, 0.0f, 1.5f, 0.0f, 1.0f);
+            check_sampling_eq(engine.calls().back().sampling, 0.4f, 0.88f, 12, 0.05f, 1.25f, 0.0f,
+                              1.0f);
+            SEPPIA_TEST_CHECK(!engine.calls().back().sampling.seed.has_value());
         }
         {
             const auto r = cli.Post("/v1/chat/completions",
@@ -1848,11 +1869,17 @@ void test_qwen4_dual_mode_sampling_defaults() {
                                           {"messages", msgs},
                                           {"enable_thinking", false},
                                           {"temperature", 0.25},
-                                          {"top_k", 5}})
+                                          {"top_k", 5},
+                                          {"min_p", 0.0},
+                                          {"presence_penalty", -0.5},
+                                          {"seed", 4242}})
                                         .dump(),
                                     "application/json");
             SEPPIA_TEST_CHECK(r != nullptr && r->status == 200);
-            check_sampling_eq(engine.calls().back().sampling, 0.25f, 0.88f, 5, 0.0f, 1.5f, 0.0f, 1.0f);
+            check_sampling_eq(engine.calls().back().sampling, 0.25f, 0.88f, 5, 0.0f, -0.5f, 0.0f,
+                              1.0f);
+            SEPPIA_TEST_CHECK(engine.calls().back().sampling.seed.has_value());
+            SEPPIA_TEST_EQ(*engine.calls().back().sampling.seed, uint64_t{4242});
         }
         server.stop();
     }

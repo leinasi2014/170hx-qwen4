@@ -1,5 +1,6 @@
 #include "l0_common.h"
 
+#include "kernels/attn/gqa_qsa.h"
 #include "models/qwen4/kernels/vision/vision.h"
 #include "models/qwen4/qwen4_kernels.h"
 #include "models/qwen4/vision.h"
@@ -756,6 +757,158 @@ bool test_hc_post_combine_parity(const GpuContext& ctx, Rng& rng) {
     return all_ok;
 }
 
+bool test_qsa_idx_prep_bf16_batched_mrope_parity(const GpuContext& ctx, Rng& rng) {
+    namespace attn = seppia::kernels::attn;
+    constexpr int k_b = 2;
+    constexpr int k_m = 4;
+    constexpr int k_q_heads = 4;
+    constexpr int k_kv_heads = 1;
+    constexpr int k_hd = attn::k_qsa_head_dim;
+    constexpr int k_rot = 64;
+    constexpr int k_r = attn::k_qsa_compress_ratio;
+    constexpr int k_n_blocks = 512;
+    constexpr int k_hist_tokens = k_n_blocks * k_r;
+    constexpr int k_top = 64;
+    constexpr int k_budget = k_top * k_r;
+    constexpr float k_theta = 10000000.0f;
+    constexpr float k_eps = 1e-6f;
+    constexpr int64_t k_pos0 = k_hist_tokens;
+    constexpr int64_t k_delta = -350;
+    constexpr int k_src_stride = (k_q_heads + k_kv_heads) * k_hd;
+
+    const auto qk_single_f = randn_bf16(rng, static_cast<std::size_t>(k_m) * k_src_stride, 0.7);
+    std::vector<float> qk_batch_f(static_cast<std::size_t>(k_b) * k_m * k_src_stride);
+    for (int b = 0; b < k_b; ++b) {
+        std::copy(qk_single_f.begin(), qk_single_f.end(),
+                  qk_batch_f.begin() + static_cast<std::ptrdiff_t>(b) * k_m * k_src_stride);
+    }
+    const auto q_norm_noise = randn(rng, k_hd, 0.2);
+    std::vector<float> q_norm_w(k_hd);
+    for (int i = 0; i < k_hd; ++i) q_norm_w[static_cast<std::size_t>(i)] = 1.0f + q_norm_noise[static_cast<std::size_t>(i)];
+
+    DeviceArray<uint16_t> d_qk_single(to_bf16(qk_single_f));
+    DeviceArray<uint16_t> d_qk_batch(to_bf16(qk_batch_f));
+    DeviceArray<float> d_q_norm(q_norm_w);
+    DeviceArray<uint16_t> d_q_single(static_cast<std::size_t>(k_m) * k_q_heads * k_hd);
+    DeviceArray<uint16_t> d_k_single(static_cast<std::size_t>(k_m) * k_kv_heads * k_hd);
+    DeviceArray<uint16_t> d_q_batch(static_cast<std::size_t>(k_b) * k_m * k_q_heads * k_hd);
+    DeviceArray<uint16_t> d_k_batch(static_cast<std::size_t>(k_b) * k_m * k_kv_heads * k_hd);
+    DeviceArray<int64_t> d_pos(std::vector<int64_t>{k_pos0, k_pos0 + k_delta});
+
+    std::vector<q4k::Qwen4BatchLaneDesc> h_q4_lanes(k_b);
+    std::vector<attn::AttnLaneControl> h_attn_lanes(k_b);
+    for (int b = 0; b < k_b; ++b) {
+        const int64_t rpos = (b == 0) ? (k_pos0 + k_delta) : k_pos0;
+        h_q4_lanes[static_cast<std::size_t>(b)] =
+            q4k::Qwen4BatchLaneDesc{b, 1, k_pos0, rpos, k_m, -1};
+        h_attn_lanes[static_cast<std::size_t>(b)] =
+            attn::AttnLaneControl{b, 1, k_pos0, rpos, k_m, k_n_blocks, 1, 0};
+    }
+    DeviceArray<q4k::Qwen4BatchLaneDesc> d_q4_lanes(h_q4_lanes);
+    DeviceArray<attn::AttnLaneControl> d_attn_lanes(h_attn_lanes);
+
+    q4k::qsa_idx_prep_bf16(reinterpret_cast<const __nv_bfloat16*>(d_qk_single.get()), k_src_stride,
+                           d_q_norm.get(), reinterpret_cast<__nv_bfloat16*>(d_q_single.get()),
+                           reinterpret_cast<__nv_bfloat16*>(d_k_single.get()), k_m, k_q_heads,
+                           k_kv_heads, k_hd, k_rot, k_eps, k_theta, 0, d_pos.get(), true, true,
+                           ctx.stream.get());
+    q4k::qsa_idx_prep_bf16_batched(reinterpret_cast<const __nv_bfloat16*>(d_qk_batch.get()),
+                                   k_src_stride, d_q_norm.get(),
+                                   reinterpret_cast<__nv_bfloat16*>(d_q_batch.get()),
+                                   reinterpret_cast<__nv_bfloat16*>(d_k_batch.get()),
+                                   d_q4_lanes.get(), k_b, k_m, k_q_heads, k_kv_heads, k_hd, k_rot,
+                                   k_eps, k_theta, true, true, ctx.stream.get());
+
+    const auto k_hist_f = randn_bf16(rng, static_cast<std::size_t>(k_hist_tokens) * k_hd, 0.7);
+    DeviceArray<uint16_t> d_k_hist(to_bf16(k_hist_f));
+    DeviceArray<float> d_k_tail(static_cast<std::size_t>(k_r) * k_hd);
+    DeviceArray<uint8_t> d_k_pool(static_cast<std::size_t>(k_n_blocks) * k_hd);
+    attn::QsaIndexAppend app{};
+    app.k_raw = d_k_hist.get();
+    app.k_norm_weight = d_q_norm.get();
+    app.norm_eps = k_eps;
+    app.rotary_dim = k_rot;
+    app.rope_theta = k_theta;
+    app.head_dim = k_hd;
+    app.compress_ratio = k_r;
+    app.tokens = k_hist_tokens;
+    app.pos0 = 0;
+    app.k_raw_tail = d_k_tail.get();
+    app.k_pool_fp8 = d_k_pool.get();
+    attn::qsa_index_append(app, ctx.stream.get());
+
+    std::vector<attn::AttnSlotPointers> h_slots(k_b);
+    for (int b = 0; b < k_b; ++b) h_slots[static_cast<std::size_t>(b)].qsa_pool_fp8 = d_k_pool.get();
+    DeviceArray<attn::AttnSlotPointers> d_slots(h_slots);
+
+    const std::size_t sws_b = attn::qsa_index_select_scratch_bytes(k_m, k_n_blocks);
+    const std::size_t bws_b = attn::qsa_batch_index_select_scratch_bytes(k_b, k_m, k_n_blocks);
+    DeviceArray<uint8_t> d_sws(sws_b), d_bws(bws_b);
+    DeviceArray<int32_t> d_ssel(static_cast<std::size_t>(k_m) * k_top), d_scnt(k_m);
+    DeviceArray<int32_t> d_bsel(static_cast<std::size_t>(k_b) * k_m * k_top), d_bcnt(k_b * k_m);
+
+    attn::QsaIndexSelect ssel{};
+    ssel.q_idx = d_q_single.get();
+    ssel.k_pool_fp8 = d_k_pool.get();
+    ssel.m = k_m;
+    ssel.q_heads = k_q_heads;
+    ssel.head_dim = k_hd;
+    ssel.compress_ratio = k_r;
+    ssel.budget_tokens = k_budget;
+    ssel.pos_dev = d_pos.get();
+    ssel.max_blocks = k_n_blocks;
+    ssel.scratch = d_sws.get();
+    ssel.scratch_bytes = sws_b;
+    ssel.selected_blocks = d_ssel.get();
+    ssel.selected_counts = d_scnt.get();
+    attn::qsa_index_select(ssel, ctx.stream.get());
+
+    attn::QsaIndexSelectBatched bsel{};
+    bsel.q_idx = d_q_batch.get();
+    bsel.b_bucket = k_b;
+    bsel.m_stride = k_m;
+    bsel.q_heads = k_q_heads;
+    bsel.head_dim = k_hd;
+    bsel.compress_ratio = k_r;
+    bsel.budget_tokens = k_budget;
+    bsel.max_qsa_blocks = k_n_blocks;
+    bsel.lanes_dev = d_attn_lanes.get();
+    bsel.slots_dev = d_slots.get();
+    bsel.scratch = d_bws.get();
+    bsel.scratch_bytes = bws_b;
+    bsel.selected_blocks = d_bsel.get();
+    bsel.selected_counts = d_bcnt.get();
+    attn::qsa_index_select_batched(bsel, ctx.stream.get());
+    ctx.sync();
+
+    const auto q_s = d_q_single.download();
+    const auto q_b = d_q_batch.download();
+    const auto k_s = d_k_single.download();
+    const auto k_b_got = d_k_batch.download();
+    const auto ssel_got = d_ssel.download();
+    const auto scnt_got = d_scnt.download();
+    const auto bsel_got = d_bsel.download();
+    const auto bcnt_got = d_bcnt.download();
+
+    bool ok = true;
+    const std::size_t q_lane = static_cast<std::size_t>(k_m) * k_q_heads * k_hd;
+    const std::size_t k_lane = static_cast<std::size_t>(k_m) * k_kv_heads * k_hd;
+    for (int b = 0; b < k_b; ++b) {
+        for (std::size_t i = 0; i < q_lane; ++i) ok &= (q_b[static_cast<std::size_t>(b) * q_lane + i] == q_s[i]);
+        for (std::size_t i = 0; i < k_lane; ++i) ok &= (k_b_got[static_cast<std::size_t>(b) * k_lane + i] == k_s[i]);
+        for (int mi = 0; mi < k_m; ++mi) {
+            ok &= (bcnt_got[static_cast<std::size_t>(b * k_m + mi)] == scnt_got[static_cast<std::size_t>(mi)]);
+            for (int i = 0; i < k_top; ++i) {
+                ok &= (bsel_got[static_cast<std::size_t>(b * k_m + mi) * k_top + i] ==
+                       ssel_got[static_cast<std::size_t>(mi) * k_top + i]);
+            }
+        }
+    }
+    std::printf("%s qsa_idx_prep_bf16_batched M-RoPE parity (pos0=%lld delta=%lld)\n",
+                ok ? "PASS" : "FAIL", static_cast<long long>(k_pos0), static_cast<long long>(k_delta));
+    return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -774,6 +927,7 @@ int main() {
         ok &= test_w4a8_mlp_parity(ctx, rng);
         ok &= test_imrope(ctx, rng);
         ok &= test_hc_post_combine_parity(ctx, rng);
+        ok &= test_qsa_idx_prep_bf16_batched_mrope_parity(ctx, rng);
         if (const char* mmproj = std::getenv("SEPPIA_QWEN4_MMPROJ"); mmproj && *mmproj) {
             using seppia::models::qwen4::VisionEncoder;
             const int h = 768;

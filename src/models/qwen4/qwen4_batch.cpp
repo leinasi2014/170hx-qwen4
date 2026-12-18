@@ -3,6 +3,7 @@
 #include "core/cuda/check.h"
 #include "core/host/check.h"
 #include "core/host/math.h"
+#include "core/host/os.h"
 #include "core/host/perf.h"
 #include "kernels/attn/gqa_qsa.h"
 #include "kernels/gdn/gdn.h"
@@ -1327,7 +1328,7 @@ SlotStepResult Qwen4Runtime::begin_slot_decode(int slot, int max_new_tokens,
     dec.samp = to_sampling_params(sampling);
     dec.greedy = (dec.samp.temperature <= 0.0f);
     dec.pen = to_penalty_params(sampling);
-    dec.rng = kernels::head::SamplerRng{sampling.seed.value_or(1337ULL), 0ULL};
+    dec.rng = kernels::head::SamplerRng{os::resolve_seed(sampling.seed), 0ULL};
     dec.stop_ids.assign(stop_ids.begin(), stop_ids.end());
     if (!sampling.forced.empty()) {
         sl.prefill.sanitized_tokens.assign(sampling.forced.begin(), sampling.forced.end());

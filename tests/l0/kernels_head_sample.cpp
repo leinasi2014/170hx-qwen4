@@ -586,6 +586,85 @@ bool test_penalties(const GpuContext& ctx, Rng& rng) {
     return ok;
 }
 
+bool test_radix_publication_stress(const GpuContext& ctx) {
+    constexpr int k_prod_vocab = 151936;
+    constexpr int k_iters = 64;
+    const head::SamplingParams p{1.0f, 20, 0.95f, 0.0f, 0.0f};
+
+    std::vector<float> base_row(k_prod_vocab);
+    for (int v = 0; v < k_prod_vocab; ++v) {
+        base_row[static_cast<std::size_t>(v)] =
+            static_cast<float>(-6.0 + 1.5 * std::sin(static_cast<double>(v) * 0.013));
+    }
+
+    const double top_probs[20] = {
+        0.220, 0.160, 0.120, 0.100, 0.080, 0.065, 0.055, 0.045, 0.035, 0.030,
+        0.024, 0.0155, 0.0145, 0.010, 0.008, 0.006, 0.005, 0.004, 0.002, 0.001,
+    };
+    for (int i = 0; i < 20; ++i) {
+        const int idx = ((i * 7573) + 193 + (i % 7) * 511) % k_prod_vocab;
+        base_row[static_cast<std::size_t>(idx)] = static_cast<float>(10.0 + std::log(top_probs[i]));
+    }
+    const auto ref = probs_oracle(base_row, k_prod_vocab, p);
+    int oracle_support = 0;
+    for (int v = 0; v < k_prod_vocab; ++v) {
+        if (ref[static_cast<std::size_t>(v)] > 0.0) ++oracle_support;
+    }
+    SEPPIA_TEST_CHECK(oracle_support >= 11 && oracle_support <= 14);
+
+    DeviceArray<uint8_t> sc;
+    DeviceArray<uint32_t> ct;
+    const head::Workspace ws = alloc_ws(8, sc, ct);
+    bool ok = true;
+    head::SamplerRng sr{20261218ULL, 0ULL};
+
+    for (const int rows : {1, 2, 4, 8}) {
+        std::vector<float> logits(static_cast<std::size_t>(rows) * k_prod_vocab);
+        for (int r = 0; r < rows; ++r) {
+            std::copy(base_row.begin(), base_row.end(),
+                      logits.begin() + static_cast<std::ptrdiff_t>(r) * k_prod_vocab);
+        }
+        DeviceArray<float> dl(logits);
+        DeviceArray<float> dp(static_cast<std::size_t>(rows) * k_prod_vocab);
+        DeviceArray<int32_t> dout(rows);
+
+        for (int it = 0; it < k_iters; ++it) {
+            head::sampling_probs(dl.get(), rows, k_prod_vocab, k_prod_vocab, p, dp.get(), ws,
+                                 ctx.stream.get());
+            head::sample(dl.get(), rows, k_prod_vocab, k_prod_vocab, p, sr, dout.get(), ws,
+                         ctx.stream.get());
+            ctx.sync();
+
+            const auto got = dp.download();
+            const auto toks = dout.download();
+            for (int r = 0; r < rows; ++r) {
+                const int32_t tok = toks[static_cast<std::size_t>(r)];
+                ok &= (tok >= 0 && tok < k_prod_vocab && ref[static_cast<std::size_t>(tok)] > 0.0);
+                const float* row_p = got.data() + static_cast<std::size_t>(r) * k_prod_vocab;
+                double max_err = 0.0;
+                double sum = 0.0;
+                std::size_t supp_diff = 0;
+                for (int v = 0; v < k_prod_vocab; ++v) {
+                    const float g = row_p[v];
+                    max_err = std::max(max_err, std::fabs(static_cast<double>(g) - ref[static_cast<std::size_t>(v)]));
+                    sum += static_cast<double>(g);
+                    supp_diff += ((g > 0.0f) != (ref[static_cast<std::size_t>(v)] > 0.0));
+                    if (r > 0) ok &= (g == got[static_cast<std::size_t>(v)]);
+                }
+                ok &= (max_err < 1e-5 && std::fabs(sum - 1.0) < 1e-4 && supp_diff == 0);
+                if (!ok) {
+                    std::printf("FAIL radix_publication_stress M=%d iter=%d row=%d: max_err=%.2e sum=%.6f supp_diff=%zu tok=%d\n",
+                                rows, it, r, max_err, sum, supp_diff, tok);
+                    return false;
+                }
+            }
+        }
+    }
+    std::printf("%s radix_publication_stress vocab=%d T=1.0 k=20 p=0.95 M=1,2,4,8 x %d iters (supp=%d)\n",
+                ok ? "PASS" : "FAIL", k_prod_vocab, k_iters, oracle_support);
+    return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -600,6 +679,7 @@ int main() {
         ok &= test_verify_accept(ctx, rng);
         ok &= test_radix_nonfinite_safety(ctx, rng);
         ok &= test_penalties(ctx, rng);
+        ok &= test_radix_publication_stress(ctx);
         SEPPIA_TEST_CHECK(ok);
     });
 }

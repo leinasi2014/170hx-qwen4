@@ -110,6 +110,8 @@ int serve(int argc, char** argv) {
     double temperature = -1.0;
     double top_p = -1.0;
     int top_k = -1;
+    double min_p = 0.0;
+    double presence_penalty = 0.0;
     bool no_banner = false;
 
     ArgParser ap("seppia serve", "OpenAI-compatible HTTP/SSE server and offline seppia chat UI.");
@@ -137,6 +139,8 @@ int serve(int argc, char** argv) {
     ap.option("--temperature", "F", "default sampling temperature [0, 2]", &temperature);
     ap.option("--top-p", "F", "default nucleus sampling top_p (0, 1]", &top_p);
     ap.option("--top-k", "N", "default top_k (0 = off)", &top_k);
+    ap.option("--min-p", "F", "default min_p [0, 1]", &min_p);
+    ap.option("--presence-penalty", "F", "default presence_penalty [-2, 2]", &presence_penalty);
     ap.option("--image-max-tokens", "N", "max tokens (40x40 tiles) per single image (default: 4096)", &image_max_tokens);
     ap.option("--max-images", "N", "max images per request; extras omitted with a note (default: 16)", &max_images);
     ap.option("--max-image-tokens", "N", "max total image tokens across all images in a request (default: 32768)", &max_image_tokens);
@@ -179,6 +183,15 @@ int serve(int argc, char** argv) {
     }
     if (ap.given("--top-p") && (!std::isfinite(top_p) || top_p <= 0.0 || top_p > 1.0)) {
         std::cerr << "seppia serve: error: --top-p must be in (0, 1]\n";
+        return 2;
+    }
+    if (ap.given("--min-p") && (!std::isfinite(min_p) || min_p < 0.0 || min_p > 1.0)) {
+        std::cerr << "seppia serve: error: --min-p must be in [0, 1]\n";
+        return 2;
+    }
+    if (ap.given("--presence-penalty") &&
+        (!std::isfinite(presence_penalty) || presence_penalty < -2.0 || presence_penalty > 2.0)) {
+        std::cerr << "seppia serve: error: --presence-penalty must be in [-2, 2]\n";
         return 2;
     }
     if (max_queue < 0 || port < 0 || port > 65535) {
@@ -254,6 +267,10 @@ int serve(int argc, char** argv) {
         if (ap.given("--top-k")) {
             sampling_overrides.has_top_k = true;
             sampling_overrides.top_k = top_k > 0 ? std::optional<int>(top_k) : std::nullopt;
+        }
+        if (ap.given("--min-p")) sampling_overrides.min_p = static_cast<float>(min_p);
+        if (ap.given("--presence-penalty")) {
+            sampling_overrides.presence_penalty = static_cast<float>(presence_penalty);
         }
         serve::apply_sampling_overrides(sampling_defaults, sampling_overrides);
         srv_opts.sampling = sampling_defaults.thinking;

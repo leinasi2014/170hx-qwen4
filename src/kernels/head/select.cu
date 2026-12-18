@@ -52,7 +52,7 @@ __device__ __forceinline__ void finalize_part_argmax(int r, int b, int parts, fl
         part->v[r][b] = bv;
         part->i[r][b] = bi;
     }
-    if (!finish_nparts(&done[r], parts, red)) return;
+    if (!finish_nparts<FinishWriters::thread0>(&done[r], parts, red)) return;
     bv = -CUDART_INF_F;
     bi = INT_MAX;
     if (threadIdx.x < parts) {

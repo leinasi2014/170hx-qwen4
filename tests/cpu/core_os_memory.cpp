@@ -9,6 +9,7 @@
 #include <fstream>
 #include <stdexcept>
 #include <string>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -360,6 +361,24 @@ void test_readonly_file_and_library() {
     SEPPIA_TEST_CHECK(os::library_symbol(nullptr, "sym") == nullptr);
 }
 
+void test_random_and_resolve_seed() {
+    SEPPIA_TEST_EQ(os::resolve_seed(std::optional<uint64_t>{0ULL}), uint64_t{0ULL});
+    SEPPIA_TEST_EQ(os::resolve_seed(std::optional<uint64_t>{1337ULL}), uint64_t{1337ULL});
+    SEPPIA_TEST_EQ(os::resolve_seed(std::optional<uint64_t>{0x123456789abcdef0ULL}),
+                   uint64_t{0x123456789abcdef0ULL});
+
+    constexpr std::size_t k_draws = 1024;
+    std::unordered_set<uint64_t> seen;
+    seen.reserve(k_draws * 2);
+    for (std::size_t i = 0; i < k_draws; ++i) {
+        const uint64_t a = os::random_seed();
+        const uint64_t b = os::resolve_seed(std::nullopt);
+        SEPPIA_TEST_CHECK(seen.insert(a).second);
+        SEPPIA_TEST_CHECK(seen.insert(b).second);
+    }
+    SEPPIA_TEST_EQ(seen.size(), k_draws * 2);
+}
+
 }  // namespace
 
 int main() {
@@ -373,5 +392,6 @@ int main() {
         test_mapped_file_direct_and_cached();
         test_atomic_replace();
         test_readonly_file_and_library();
+        test_random_and_resolve_seed();
     });
 }

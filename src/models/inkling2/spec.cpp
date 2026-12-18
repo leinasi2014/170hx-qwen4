@@ -3,6 +3,7 @@
 #include "core/cuda/check.h"
 #include "core/host/check.h"
 #include "core/host/math.h"
+#include "core/host/os.h"
 #include "models/inkling2/kernels/draft/draft.h"
 #include "nn/head.h"
 
@@ -203,7 +204,7 @@ SpecStats Inkling2Runtime::run_spec_decode(
     const head::SamplingParams sp = make_sampling_params(sampling);
     const head::PenaltyParams pen = make_penalty_params(sampling);
     const bool has_pen = pen.active();
-    head::SamplerRng rng{sampling.seed.value_or(0x9e3779b97f4a7c15ULL), 0};
+    head::SamplerRng rng{os::resolve_seed(sampling.seed), 0};
     init_penalty_state(pen, prompt_ids, host_blk, dev_blk, s);
     auto next_draft_seed = [&]() noexcept {
         return math::splitmix64(rng.seed ^ math::splitmix64(rng.counter++));
