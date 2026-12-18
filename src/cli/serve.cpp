@@ -145,11 +145,13 @@ int serve(int argc, char** argv) {
         append_system_file = std::string(parse::trim_ascii(env::str("SEPPIA_APPEND_SYSTEM_FILE")));
     }
     if (!ap.given("--on-reasoning-loop")) {
-        const std::string_view env_val = parse::trim_ascii(env::str("SEPPIA_ON_REASONING_LOOP"));
+        const std::string env_raw = env::str("SEPPIA_ON_REASONING_LOOP");
+        const std::string_view env_val = parse::trim_ascii(env_raw);
         if (!env_val.empty()) on_reasoning_loop = std::string(env_val);
     }
     if (!ap.given("--loop-recovery-bridge")) {
-        const std::string_view env_val = parse::trim_ascii(env::str("SEPPIA_LOOP_RECOVERY_BRIDGE"));
+        const std::string env_raw = env::str("SEPPIA_LOOP_RECOVERY_BRIDGE");
+        const std::string_view env_val = parse::trim_ascii(env_raw);
         if (!env_val.empty()) loop_recovery_bridge = std::string(env_val);
     }
 

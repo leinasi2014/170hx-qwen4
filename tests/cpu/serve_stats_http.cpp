@@ -2736,6 +2736,219 @@ void test_surgical_loop_recovery_and_protocols() {
         SEPPIA_TEST_EQ(lr.at("abandoned").get<uint64_t>(), uint64_t{1});
         server.stop();
     }
+
+    {
+        FakeConfig cfg;
+        cfg.model_id = "qwen4-single-batch-resp";
+        cfg.max_ctx_tokens = 16384;
+        cfg.max_batch = 1;
+        cfg.continuous_batch = true;
+        cfg.chunk_tokens = 1536;
+        cfg.token_delay_s = 0.005;
+        cfg.responder = [&](const Prompt& p) -> std::vector<int32_t> {
+            const std::string dec = fmt.tokenizer().decode(p.ids);
+            if (p.stable_prefix_tokens > 0) {
+                if (dec.find("SINGLE_BATCH_PREFIX") != std::string::npos) {
+                    return fmt.tokenizer().encode(
+                        "<tool_call><function=get_weather><parameter=city>Osaka</parameter>"
+                        "</function></tool_call><|im_end|>",
+                        true);
+                }
+                return fmt.tokenizer().encode("Clean zero answer.<|im_end|>", true);
+            }
+            if (dec.find("SINGLE_BATCH_FOLLOWUP") != std::string::npos) {
+                return fmt.tokenizer().encode("ok</think>Followup clean.<|im_end|>", true);
+            }
+            if (dec.find("SINGLE_BATCH_PREFIX") != std::string::npos) {
+                return fmt.tokenizer().encode(
+                    "Step one verified.\n" + repeat_to(unit_62, 4096), true);
+            }
+            return fmt.tokenizer().encode(std::string(4096, 'a'), true);
+        };
+
+        FakeEngine engine(std::move(cfg));
+        serve::ServerOptions opts;
+        opts.model_id = "qwen4-single-batch-resp";
+        opts.reasoning_loop_policy = serve::ReasoningLoopPolicy::recover;
+        opts.loop_recovery_bridge = serve::LoopRecoveryBridge::adaptive;
+        serve::Server server(engine, fmt, opts);
+        SEPPIA_TEST_CHECK(server.bind("127.0.0.1", 0));
+        server.start();
+        httplib::Client cli("127.0.0.1", server.port());
+        cli.set_read_timeout(10, 0);
+
+        auto find_sse_event_json = [](const std::string& body, const std::string& event_name,
+                                      std::size_t from = 0) -> std::pair<std::size_t, Json> {
+            const std::string needle = "event: " + event_name + "\ndata: ";
+            const std::size_t pos = body.find(needle, from);
+            if (pos == std::string::npos) return {std::string::npos, Json{}};
+            const std::size_t start = pos + needle.size();
+            const std::size_t end = body.find('\n', start);
+            return {end, Json::parse(body.substr(start, end - start))};
+        };
+
+        const Json resp_tools = Json::array({{
+            {"type", "function"},
+            {"name", "get_weather"},
+            {"description", "weather"},
+            {"parameters",
+             {{"type", "object"},
+              {"properties", {{"city", {{"type", "string"}}}}}}},
+        }});
+
+        {
+            const Json req = {
+                {"model", "qwen4-single-batch-resp"},
+                {"store", true},
+                {"max_output_tokens", 4096},
+                {"tools", resp_tools},
+                {"reasoning", {{"summary", "auto"}}},
+                {"input", "SINGLE_BATCH_PREFIX"},
+                {"stream", true},
+            };
+            const auto r = cli.Post("/v1/responses", req.dump(), "application/json");
+            SEPPIA_TEST_CHECK(r != nullptr && r->status == 200);
+
+            const auto [rd_pos, rdone] = find_sse_event_json(r->body, "response.reasoning_text.done");
+            SEPPIA_TEST_CHECK(rd_pos != std::string::npos);
+            SEPPIA_TEST_EQ(rdone.at("text").get<std::string>(), std::string("Step one verified.\n"));
+
+            const auto [rs_pos, rsdone] =
+                find_sse_event_json(r->body, "response.reasoning_summary_text.done");
+            SEPPIA_TEST_CHECK(rs_pos != std::string::npos);
+            SEPPIA_TEST_EQ(rsdone.at("text").get<std::string>(), std::string("Step one verified.\n"));
+
+            bool saw_reasoning_item_done = false;
+            std::size_t scan = 0;
+            for (;;) {
+                const auto [next_pos, item_done] =
+                    find_sse_event_json(r->body, "response.output_item.done", scan);
+                if (next_pos == std::string::npos) break;
+                scan = next_pos;
+                if (item_done.at("item").at("type") == "reasoning") {
+                    saw_reasoning_item_done = true;
+                    SEPPIA_TEST_EQ(
+                        item_done.at("item").at("content")[0].at("text").get<std::string>(),
+                        std::string("Step one verified.\n"));
+                    SEPPIA_TEST_EQ(
+                        item_done.at("item").at("summary")[0].at("text").get<std::string>(),
+                        std::string("Step one verified.\n"));
+                }
+            }
+            SEPPIA_TEST_CHECK(saw_reasoning_item_done);
+
+            const auto [cp_pos, completed] = find_sse_event_json(r->body, "response.completed");
+            SEPPIA_TEST_CHECK(cp_pos != std::string::npos);
+            const std::string resp_id = completed.at("response").at("id").get<std::string>();
+            bool checked_comp_reasoning = false;
+            std::string call_id;
+            for (const Json& item : completed.at("response").at("output")) {
+                if (item.at("type") == "reasoning") {
+                    checked_comp_reasoning = true;
+                    SEPPIA_TEST_EQ(item.at("content")[0].at("text").get<std::string>(),
+                                   std::string("Step one verified.\n"));
+                    SEPPIA_TEST_EQ(item.at("summary")[0].at("text").get<std::string>(),
+                                   std::string("Step one verified.\n"));
+                }
+                if (item.at("type") == "function_call") {
+                    call_id = item.at("call_id").get<std::string>();
+                }
+            }
+            SEPPIA_TEST_CHECK(checked_comp_reasoning);
+            SEPPIA_TEST_CHECK(!call_id.empty());
+
+            const auto fetched = cli.Get(("/v1/responses/" + resp_id).c_str());
+            SEPPIA_TEST_CHECK(fetched != nullptr && fetched->status == 200);
+            const Json stored = Json::parse(fetched->body);
+            bool checked_stored = false;
+            for (const Json& item : stored.at("output")) {
+                if (item.at("type") == "reasoning") {
+                    checked_stored = true;
+                    SEPPIA_TEST_EQ(item.at("content")[0].at("text").get<std::string>(),
+                                   std::string("Step one verified.\n"));
+                }
+            }
+            SEPPIA_TEST_CHECK(checked_stored);
+
+            const Json follow = {
+                {"model", "qwen4-single-batch-resp"},
+                {"store", false},
+                {"previous_response_id", resp_id},
+                {"input",
+                 Json::array({{
+                     {"type", "function_call_output"},
+                     {"call_id", call_id},
+                     {"output", "SINGLE_BATCH_FOLLOWUP Osaka 19C"},
+                 }})},
+                {"stream", false},
+            };
+            const auto rf = cli.Post("/v1/responses", follow.dump(), "application/json");
+            SEPPIA_TEST_CHECK(rf != nullptr && rf->status == 200);
+            const std::string follow_prompt =
+                fmt.tokenizer().decode(engine.calls().back().prompt_ids);
+            SEPPIA_TEST_CHECK(follow_prompt.find("Step one verified.") != std::string::npos);
+            SEPPIA_TEST_CHECK(follow_prompt.find(unit_62) == std::string::npos);
+            SEPPIA_TEST_CHECK(follow_prompt.find("Considering") == std::string::npos);
+        }
+
+        {
+            const Json req = {
+                {"model", "qwen4-single-batch-resp"},
+                {"store", true},
+                {"max_output_tokens", 4096},
+                {"input", "SINGLE_BATCH_ZERO"},
+                {"stream", true},
+            };
+            const auto r = cli.Post("/v1/responses", req.dump(), "application/json");
+            SEPPIA_TEST_CHECK(r != nullptr && r->status == 200);
+
+            const auto [rd_pos, rdone] = find_sse_event_json(r->body, "response.reasoning_text.done");
+            SEPPIA_TEST_CHECK(rd_pos != std::string::npos);
+            SEPPIA_TEST_EQ(rdone.at("text").get<std::string>(), std::string(""));
+
+            const auto [cp_pos, completed] = find_sse_event_json(r->body, "response.completed");
+            SEPPIA_TEST_CHECK(cp_pos != std::string::npos);
+            const std::string resp_id = completed.at("response").at("id").get<std::string>();
+            bool saw_clean_msg = false;
+            for (const Json& item : completed.at("response").at("output")) {
+                if (item.at("type") == "reasoning") {
+                    SEPPIA_TEST_EQ(item.at("content")[0].at("text").get<std::string>(),
+                                   std::string(""));
+                }
+                if (item.at("type") == "message") {
+                    saw_clean_msg =
+                        item.at("content")[0].at("text").get<std::string>() == "Clean zero answer.";
+                }
+            }
+            SEPPIA_TEST_CHECK(saw_clean_msg);
+
+            const auto fetched = cli.Get(("/v1/responses/" + resp_id).c_str());
+            SEPPIA_TEST_CHECK(fetched != nullptr && fetched->status == 200);
+            const Json stored = Json::parse(fetched->body);
+            for (const Json& item : stored.at("output")) {
+                if (item.at("type") == "reasoning") {
+                    SEPPIA_TEST_EQ(item.at("content")[0].at("text").get<std::string>(),
+                                   std::string(""));
+                }
+            }
+
+            const Json follow = {
+                {"model", "qwen4-single-batch-resp"},
+                {"store", false},
+                {"previous_response_id", resp_id},
+                {"input", "SINGLE_BATCH_FOLLOWUP next turn"},
+                {"stream", false},
+            };
+            const auto rf = cli.Post("/v1/responses", follow.dump(), "application/json");
+            SEPPIA_TEST_CHECK(rf != nullptr && rf->status == 200);
+            const std::string follow_prompt =
+                fmt.tokenizer().decode(engine.calls().back().prompt_ids);
+            SEPPIA_TEST_CHECK(follow_prompt.find("aaaa") == std::string::npos);
+            SEPPIA_TEST_CHECK(follow_prompt.find("Considering") == std::string::npos);
+        }
+
+        server.stop();
+    }
 }
 
 }

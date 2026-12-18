@@ -657,10 +657,11 @@ RecoveryPlanResult plan_recovery(const Exchange& x, const LoopHit& hit, const Re
     return RecoveryPlanResult{std::move(plan), {}, loop_start, cut, bridge_name};
 }
 
-bool apply_recovery(Exchange& x, const LoopHit& hit, RecoveryPlan&& plan, RecoveryContext& ctx,
-                    std::vector<HeldReasoningDelta>& held_reasoning,
-                    std::vector<text::Delta>& deltas, LoopMonitor& monitor,
-                    Clock::time_point& idle_deadline) {
+std::optional<std::string> apply_recovery(Exchange& x, const LoopHit& hit, RecoveryPlan&& plan,
+                                          RecoveryContext& ctx,
+                                          std::vector<HeldReasoningDelta>& held_reasoning,
+                                          std::vector<text::Delta>& deltas, LoopMonitor& monitor,
+                                          Clock::time_point& idle_deadline) {
     Job::Rebase rebase{
         .prompt_ids = std::move(plan.prompt),
         .stable_prefix_tokens = static_cast<int>(x.job->prompt_ids.size()),
@@ -672,7 +673,7 @@ bool apply_recovery(Exchange& x, const LoopHit& hit, RecoveryPlan&& plan, Recove
         ctx.counters.skipped.fetch_add(1, std::memory_order_relaxed);
         emit_loop_log(x, hit.period, plan.loop_start, plan.cut, plan.retained, plan.bridge,
                       "skipped(job_retired)");
-        return false;
+        return std::nullopt;
     }
 
     flush_held_reasoning(held_reasoning, deltas, plan.cut);
@@ -688,10 +689,6 @@ bool apply_recovery(Exchange& x, const LoopHit& hit, RecoveryPlan&& plan, Recove
     parser_prefill.push_back(*ctx.close_thinking_token);
     x.parser = ctx.fmt.parser(parser_prefill, x.stream_opts);
 
-    if (ctx.on_rebase_reasoning) {
-        ctx.on_rebase_reasoning(plan.clean_reasoning);
-    }
-
     idle_deadline = Clock::time_point::max();
     monitor.enter_recovery_mode();
     x.recovered = true;
@@ -705,13 +702,13 @@ bool apply_recovery(Exchange& x, const LoopHit& hit, RecoveryPlan&& plan, Recove
         .terminal_logged = false,
     };
     ctx.counters.attempted.fetch_add(1, std::memory_order_relaxed);
-    return true;
+    return std::move(plan.clean_reasoning);
 }
 
-bool attempt_reasoning_recovery(Exchange& x, const LoopHit& hit, RecoveryContext& ctx,
-                                bool saw_end, std::vector<HeldReasoningDelta>& held_reasoning,
-                                std::vector<text::Delta>& deltas, LoopMonitor& monitor,
-                                Clock::time_point& idle_deadline) {
+std::optional<std::string> attempt_reasoning_recovery(
+    Exchange& x, const LoopHit& hit, RecoveryContext& ctx, bool saw_end,
+    std::vector<HeldReasoningDelta>& held_reasoning, std::vector<text::Delta>& deltas,
+    LoopMonitor& monitor, Clock::time_point& idle_deadline) {
     RecoveryPlanResult res = plan_recovery(x, hit, ctx, saw_end);
     if (!res.plan.has_value()) {
         if (!res.skip_reason.empty()) {
@@ -722,7 +719,7 @@ bool attempt_reasoning_recovery(Exchange& x, const LoopHit& hit, RecoveryContext
             outcome.append(res.skip_reason).append(")");
             emit_loop_log(x, hit.period, res.loop_start, res.cut, retained, res.bridge, outcome);
         }
-        return false;
+        return std::nullopt;
     }
     return apply_recovery(x, hit, std::move(*res.plan), ctx, held_reasoning, deltas, monitor,
                           idle_deadline);
@@ -782,7 +779,7 @@ void pump(Exchange& x, const std::function<bool()>& is_gone,
         }
 
         deltas.clear();
-        bool rebased_this_batch = false;
+        std::optional<std::string> rebased_clean_reasoning;
         for (const int32_t tok : batch.tokens) {
             if (x.parser.finished()) continue;
             if (!x.first_token_at.has_value()) x.first_token_at = Clock::now();
@@ -838,13 +835,14 @@ void pump(Exchange& x, const std::function<bool()>& is_gone,
                 recovery.policy == ReasoningLoopPolicy::recover && x.stream && !x.saw_pre_recovery_output;
             const auto hit = monitor.observe(x, tok, previous_count, track_suspicion);
             if (hit.has_value()) {
-                if (hit->kind == LoopKind::reasoning &&
-                    attempt_reasoning_recovery(x, *hit, recovery, saw_end, held_reasoning, deltas,
-                                               monitor, idle_deadline)) {
-                    reasoning_suspected = false;
-                    prev_in_reasoning = false;
-                    rebased_this_batch = true;
-                    break;
+                if (hit->kind == LoopKind::reasoning) {
+                    rebased_clean_reasoning = attempt_reasoning_recovery(
+                        x, *hit, recovery, saw_end, held_reasoning, deltas, monitor, idle_deadline);
+                    if (rebased_clean_reasoning.has_value()) {
+                        reasoning_suspected = false;
+                        prev_in_reasoning = false;
+                        break;
+                    }
                 }
                 x.job->cancel();
                 x.failure = hit->kind == LoopKind::reasoning ? "reasoning_loop" : "repetition_loop";
@@ -875,8 +873,11 @@ void pump(Exchange& x, const std::function<bool()>& is_gone,
             if (x.parser.finished()) x.job->stop();
         }
 
-        if (rebased_this_batch) {
+        if (rebased_clean_reasoning.has_value()) {
             if (!deltas.empty()) emit(deltas);
+            if (recovery.on_rebase_reasoning) {
+                recovery.on_rebase_reasoning(*rebased_clean_reasoning);
+            }
             continue;
         }
         if (x.parser.finished() || batch.end) {
