@@ -148,6 +148,10 @@ void set_env(const char* name, const char* value);
 void unset_env(const char* name);
 
 uint64_t process_id() noexcept;
+uint64_t random_seed() noexcept;
+inline uint64_t resolve_seed(std::optional<uint64_t> seed) noexcept {
+    return seed.has_value() ? *seed : random_seed();
+}
 std::string hex_u64(uint64_t value);
 std::string local_time_hms_ms();
 std::filesystem::path unique_temp_path(const std::filesystem::path& target);

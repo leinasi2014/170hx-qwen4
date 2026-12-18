@@ -94,7 +94,7 @@ __device__ __forceinline__ bool finalize_online_stats(int b, int parts, float m,
         part_m[b] = bm;
         part_s[b] = bs;
     }
-    if (!finish_nparts(done, parts, red)) return false;
+    if (!finish_nparts<FinishWriters::thread0>(done, parts, red)) return false;
     const float mk =
         threadIdx.x < parts ? const_cast<volatile float&>(part_m[threadIdx.x]) : -CUDART_INF_F;
     const float sk = threadIdx.x < parts ? const_cast<volatile float&>(part_s[threadIdx.x]) : 0.0f;
@@ -533,7 +533,7 @@ trunc_kept_kernel(const float* __restrict__ in, int vocab, int64_t stride, int p
         for (int w = 0; w < k_fast_warps; ++w) x += red.f[w];
         st->s[r][b] = x;
     }
-    if (!finish_nparts(&done[r], parts, red)) return;
+    if (!finish_nparts<FinishWriters::thread0>(&done[r], parts, red)) return;
     const float sk = threadIdx.x < parts ? const_cast<volatile float&>(st->s[r][threadIdx.x]) : 0.0f;
     const float kept = fast_sum(sk, red);
     if (threadIdx.x == 0) {

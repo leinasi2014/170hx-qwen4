@@ -2,6 +2,7 @@
 
 #include "core/cuda/check.h"
 #include "core/host/check.h"
+#include "core/host/os.h"
 #include "models/qwen4/qwen4_kernels.h"
 
 #include <cuda_runtime.h>
@@ -505,7 +506,7 @@ SpecStats Qwen4Runtime::run_plain_decode(
                                        state_->head_counters, state_->head_counter_bytes};
     nn::Sampler sampler{to_sampling_params(sampling)};
     const kernels::head::PenaltyParams pen = to_penalty_params(sampling);
-    kernels::head::SamplerRng rng{sampling.seed.value_or(1337ULL), 0ULL};
+    kernels::head::SamplerRng rng{os::resolve_seed(sampling.seed), 0ULL};
     init_penalties_all(pen, prompt_ids);
     const bool sharded_greedy = is_sharded_head() && sampling.forced.empty() &&
                                 (sampler.params.temperature <= 0.0f || sampler.params.top_k == 1);
@@ -622,7 +623,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
                                        state_->head_counters, state_->head_counter_bytes};
     nn::Sampler sampler{to_sampling_params(sampling)};
     const kernels::head::PenaltyParams pen = to_penalty_params(sampling);
-    kernels::head::SamplerRng rng{sampling.seed.value_or(1337ULL), 0ULL};
+    kernels::head::SamplerRng rng{os::resolve_seed(sampling.seed), 0ULL};
     const kernels::head::VerifyScratch vsc{state_->verify_probs, state_->verify_resid, nullptr,
                                            nullptr};
     init_penalties_all(pen, prompt_ids);

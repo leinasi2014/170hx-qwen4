@@ -346,6 +346,10 @@ void apply_overrides_to(Sampling& target, const SamplingOverrides& overrides) no
     if (overrides.temperature.has_value()) target.temperature = *overrides.temperature;
     if (overrides.top_p.has_value()) target.top_p = *overrides.top_p;
     if (overrides.has_top_k) target.top_k = overrides.top_k;
+    if (overrides.min_p.has_value()) target.min_p = *overrides.min_p;
+    if (overrides.presence_penalty.has_value()) {
+        target.presence_penalty = *overrides.presence_penalty;
+    }
 }
 
 Json tier_usage_json(const std::optional<tier::Usage>& u) {

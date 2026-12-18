@@ -58,6 +58,8 @@ struct SamplingOverrides {
     std::optional<float> top_p;
     bool has_top_k = false;
     std::optional<int> top_k;
+    std::optional<float> min_p;
+    std::optional<float> presence_penalty;
 };
 
 Sampling sampling_defaults_from_model(const std::filesystem::path& model_path);

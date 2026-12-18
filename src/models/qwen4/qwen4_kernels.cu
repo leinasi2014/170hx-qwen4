@@ -2265,7 +2265,7 @@ qsa_idx_prep_bf16_batched_kernel(const __nv_bfloat16* qk_src, int src_row_stride
         return;
     }
 
-    const int64_t pos = lane.rope_pos + m;
+    const int64_t pos = lane.pos0 + m;
     rmsnorm_neox_rope_head<k_idx_threads>(src, q_norm_w, dst, head_dim, rotary_dim, eps,
                                           neg_2_log_theta_over_d, pos, true, smem, s_rot);
 }
