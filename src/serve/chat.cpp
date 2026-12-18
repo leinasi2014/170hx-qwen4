@@ -8,6 +8,7 @@
 #include <httplib.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -132,38 +133,114 @@ struct StreamState {
     std::atomic<bool> started{false};
 };
 
-class ReasoningMonitor {
+class LoopMonitor {
   public:
-    bool observe(const Exchange& x, int32_t token, int previous_count) {
-        const int reasoning = x.parser.reasoning_tokens();
-        if (reasoning <= previous_count) {
-            window_.clear();
-            identical_ = 0;
-            return false;
+    static constexpr int k_ring_cap = 2048;
+    static constexpr int k_ring_mask = k_ring_cap - 1;
+    static constexpr int k_check_stride = 64;
+    static constexpr int k_max_period = 256;
+    static constexpr int k_reason_short_max_period = 128;
+    static constexpr int k_reason_short_window = 1024;
+    static constexpr int k_reason_long_window = 1536;
+    static constexpr int k_content_min_period = 8;
+    static constexpr int k_content_window = 2048;
+    static constexpr int k_content_min_distinct = 4;
+
+    std::optional<std::string_view> observe(const Exchange& x, int32_t token, int previous_count) {
+        const bool in_reasoning = x.parser.reasoning_tokens() > previous_count;
+        if (in_reasoning != in_reasoning_) {
+            in_reasoning_ = in_reasoning;
+            count_ = 0;
+            since_check_ = 0;
         }
-        identical_ = token == last_token_ ? identical_ + 1 : 1;
-        last_token_ = token;
-        if (identical_ >= 4352 && reasoning == x.parser.num_tokens()) return true;
-        if (reported_) return false;
-        window_.push_back(token);
-        if (window_.size() < 4096) return false;
-        for (int period = 1; period <= 128; ++period) {
-            if (!std::equal(window_.begin() + period, window_.end(), window_.begin())) continue;
-            log::warn("reasoning_loop id=" + x.job->id + " period=" + std::to_string(period) +
-                      " window=4096 prompt=" + std::to_string(x.job->prompt_ids.size()) +
-                      " reused=" + std::to_string(x.job->reused_tokens()));
-            reported_ = true;
-            break;
+        ring_[static_cast<std::size_t>(count_ & k_ring_mask)] = token;
+        ++count_;
+        ++since_check_;
+
+        const int min_window = in_reasoning_ ? k_reason_short_window : k_content_window;
+        if (count_ < min_window || since_check_ < k_check_stride) return std::nullopt;
+        since_check_ = 0;
+
+        if (in_reasoning_) {
+            if (const int period =
+                    detect_period(1, k_reason_short_max_period, k_reason_short_window, 1);
+                period > 0) {
+                log_loop(x, "reasoning_loop", period, k_reason_short_window);
+                return std::string_view{"reasoning_loop"};
+            }
+            if (count_ >= k_reason_long_window) {
+                if (const int period = detect_period(k_reason_short_max_period + 1, k_max_period,
+                                                     k_reason_long_window, 1);
+                    period > 0) {
+                    log_loop(x, "reasoning_loop", period, k_reason_long_window);
+                    return std::string_view{"reasoning_loop"};
+                }
+            }
+            return std::nullopt;
         }
-        window_.clear();
-        return false;
+
+        if (const int period = detect_period(k_content_min_period, k_max_period, k_content_window,
+                                             k_content_min_distinct);
+            period > 0) {
+            log_loop(x, "repetition_loop", period, k_content_window);
+            return std::string_view{"repetition_loop"};
+        }
+        return std::nullopt;
     }
 
   private:
-    std::vector<int32_t> window_;
-    int32_t last_token_ = 0;
-    int identical_ = 0;
-    bool reported_ = false;
+    int32_t at_tail(int offset_from_end) const noexcept {
+        return ring_[static_cast<std::size_t>((count_ - 1 - offset_from_end) & k_ring_mask)];
+    }
+
+    bool has_distinct_tokens(int period, int min_distinct) const noexcept {
+        if (min_distinct <= 1) return true;
+        std::array<int32_t, k_content_min_distinct> seen{};
+        int found = 0;
+        for (int i = 0; i < period; ++i) {
+            const int32_t tok = at_tail(i);
+            bool dup = false;
+            for (int j = 0; j < found; ++j) {
+                if (seen[static_cast<std::size_t>(j)] == tok) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup) {
+                seen[static_cast<std::size_t>(found++)] = tok;
+                if (found >= min_distinct) return true;
+            }
+        }
+        return false;
+    }
+
+    int detect_period(int min_period, int max_period, int window, int min_distinct) const noexcept {
+        if (count_ < window) return 0;
+        for (int period = min_period; period <= max_period; ++period) {
+            const int check = window - period;
+            bool match = true;
+            for (int i = 0; i < check; ++i) {
+                if (at_tail(i) != at_tail(i + period)) {
+                    match = false;
+                    break;
+                }
+            }
+            if (match && has_distinct_tokens(period, min_distinct)) return period;
+        }
+        return 0;
+    }
+
+    static void log_loop(const Exchange& x, std::string_view kind, int period, int window) {
+        log::warn(std::string(kind) + " id=" + x.job->id + " period=" + std::to_string(period) +
+                  " window=" + std::to_string(window) +
+                  " prompt=" + std::to_string(x.job->prompt_ids.size()) +
+                  " reused=" + std::to_string(x.job->reused_tokens()));
+    }
+
+    std::array<int32_t, k_ring_cap> ring_{};
+    int count_ = 0;
+    int since_check_ = 0;
+    bool in_reasoning_ = false;
 };
 
 void pump(Exchange& x, const std::function<bool()>& is_gone,
@@ -178,7 +255,7 @@ void pump(Exchange& x, const std::function<bool()>& is_gone,
     auto idle_deadline = Clock::time_point::max();
     Clock::time_point last_check = Clock::now();
     std::vector<text::Delta> deltas;
-    ReasoningMonitor monitor;
+    LoopMonitor monitor;
     bool saw_end = false;
     for (;;) {
         const auto deadline = std::min(total_deadline, idle_deadline);
@@ -204,9 +281,10 @@ void pump(Exchange& x, const std::function<bool()>& is_gone,
             if (!x.first_token_at.has_value()) x.first_token_at = Clock::now();
             const int previous_count = x.parser.reasoning_tokens();
             x.parser.feed(tok, deltas);
-            if (monitor.observe(x, tok, previous_count)) {
+            if (const auto loop_reason = monitor.observe(x, tok, previous_count);
+                loop_reason.has_value()) {
                 x.job->cancel();
-                x.failure = "reasoning_loop";
+                x.failure = std::string(*loop_reason);
                 return;
             }
             if (x.parser.finished()) x.job->stop();
@@ -253,9 +331,9 @@ void log_completion(const Exchange& x) {
         (x.first_token_at.has_value() && n > 1)
             ? static_cast<double>(n - 1) / std::max(elapsed_s(now - *x.first_token_at), 1e-9)
             : 0.0;
-    if (x.failure == "reasoning_loop") {
+    if (x.failure == "reasoning_loop" || x.failure == "repetition_loop") {
         log::emit("cancel", "id=" + job.id + " tokens=" + std::to_string(n) +
-                                " reason=reasoning_loop reasoning_tokens=" +
+                                " reason=" + *x.failure + " reasoning_tokens=" +
                                 std::to_string(x.parser.reasoning_tokens()) +
                                 " prompt=" + std::to_string(job.prompt_ids.size()) +
                                 " reused=" + std::to_string(job.reused_tokens()));

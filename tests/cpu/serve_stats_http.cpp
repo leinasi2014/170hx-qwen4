@@ -894,77 +894,102 @@ void test_qwen4_openai_sampling_and_timeout() {
     }
 
     {
-        FakeConfig loop;
-        loop.model_id = "qwen4-loop";
-        loop.chunk_tokens = 256;
-        loop.responder = [&](const Prompt&) {
-            return fmt.tokenizer().encode(std::string(4096, 'a') + "</think>\n\nOK<|im_end|>", true);
-        };
-        FakeEngine loop_engine(std::move(loop));
-        serve::Server tserver(loop_engine, fmt, {});
-        SEPPIA_TEST_CHECK(tserver.bind("127.0.0.1", 0));
-        tserver.start();
-        httplib::Client tcli("127.0.0.1", tserver.port());
-        const Json req = {
-            {"model", "qwen4-loop"},
-            {"messages", Json::array({{{"role", "user"}, {"content", "test"}}})},
-            {"max_tokens", 5000},
-        };
-        log::clear_recent();
-        const auto r = tcli.Post("/v1/chat/completions", req.dump(), "application/json");
-        SEPPIA_TEST_CHECK(r != nullptr && r->status == 200);
-        SEPPIA_TEST_CHECK(r->body.find("OK") != std::string::npos);
-        int warnings = 0;
-        for (const auto& entry : log::recent()) {
-            if (entry.message.find("reasoning_loop id=") != std::string::npos) ++warnings;
-        }
-        SEPPIA_TEST_EQ(warnings, 1);
-        tserver.stop();
-    }
-
-    for (const bool stream : {false, true}) {
-        std::string pairs;
-        for (int i = 0; i < 2200; ++i) pairs += "ab";
-        const std::string end = "</think>\n\nOK<|im_end|>";
-        const std::vector<std::string> replies{
-            std::string(4352, 'a') + end,
-            std::string(4351, 'a') + "b" + std::string(450, 'a') + end,
-            "</think>\n\n" + std::string(4400, 'a') + "OK<|im_end|>",
-            pairs + end,
-        };
-        FakeConfig cfg_loop;
-        cfg_loop.model_id = "qwen4-loop";
-        cfg_loop.chunk_tokens = 117;
-        cfg_loop.responder = [&, index = std::size_t{0}](const Prompt&) mutable {
-            return fmt.tokenizer().encode(replies.at(index++), true);
-        };
-        FakeEngine engine_loop(std::move(cfg_loop));
-        serve::Server tserver(engine_loop, fmt, {});
-        SEPPIA_TEST_CHECK(tserver.bind("127.0.0.1", 0));
-        tserver.start();
-        httplib::Client tcli("127.0.0.1", tserver.port());
-        const Json req = {
-            {"model", "qwen4-loop"},
-            {"stream", stream},
-            {"messages", Json::array({{{"role", "user"}, {"content", "test"}}})},
-            {"max_tokens", 5000},
-        };
-        for (std::size_t i = 0; i < replies.size(); ++i) {
-            log::clear_recent();
-            const auto r = tcli.Post("/v1/chat/completions", req.dump(), "application/json");
-            SEPPIA_TEST_CHECK(r != nullptr);
-            SEPPIA_TEST_EQ(r->status, i == 0 && !stream ? 500 : 200);
-            SEPPIA_TEST_EQ(r->body.find("reasoning_loop") != std::string::npos, i == 0);
-            if (stream) SEPPIA_TEST_CHECK(r->body.find("data: [DONE]") != std::string::npos);
-            if (i == 0) SEPPIA_TEST_CHECK(r->body.find("\"stop\"") == std::string::npos);
-            bool aborted = false;
-            for (const auto& entry : log::recent()) {
-                if (entry.message.find("tokens=4352 reason=reasoning_loop") != std::string::npos)
-                    aborted = true;
+        auto make_pattern = [](int len, int salt) {
+            std::string s;
+            s.reserve(static_cast<std::size_t>(len));
+            for (int i = 0; i < len; ++i) {
+                const uint32_t h = static_cast<uint32_t>(i + salt * 1000) * 2654435761u;
+                s.push_back(static_cast<char>('a' + ((h >> 24) % 10u)));
             }
-            SEPPIA_TEST_EQ(aborted, i == 0);
+            return s;
+        };
+        auto repeat_to = [](const std::string& unit, int total) {
+            std::string out;
+            out.reserve(static_cast<std::size_t>(total + unit.size()));
+            while (static_cast<int>(out.size()) < total) out += unit;
+            return out;
+        };
+        const std::string end = "</think>\n\nOK<|im_end|>";
+        const std::string prefix_300 = make_pattern(300, 1);
+        const std::string unit_62 = make_pattern(62, 3);
+        const std::string unit_180 = make_pattern(180, 5);
+        std::string non_looping;
+        non_looping.reserve(2200);
+        for (int i = 0; i < 2200; ++i) {
+            const uint32_t h = static_cast<uint32_t>(i) * 2654435761u;
+            non_looping.push_back(static_cast<char>('a' + ((h >> 24) % 10u)));
         }
-        tserver.stop();
+
+        struct LoopCase {
+            std::string reply;
+            std::string expect_reason;
+            int expect_period = 0;
+        };
+        const std::vector<LoopCase> cases{
+            {std::string(1100, 'a') + end, "reasoning_loop", 1},
+            {std::string(1023, 'a') + "b" + std::string(500, 'a') + end, "", 0},
+            {repeat_to("ab", 1100) + end, "reasoning_loop", 2},
+            {prefix_300 + repeat_to(unit_62, 1300) + end, "reasoning_loop", 62},
+            {prefix_300 + repeat_to(unit_180, 1800) + end, "reasoning_loop", 180},
+            {non_looping + end, "", 0},
+            {"</think>\n\n" + std::string(4400, 'a') + "OK<|im_end|>", "", 0},
+            {"</think>\n\n" + repeat_to(unit_62, 2300) + "<|im_end|>", "repetition_loop", 62},
+        };
+
+        for (const bool stream : {false, true}) {
+            FakeConfig cfg_loop;
+            cfg_loop.model_id = "qwen4-loop";
+            cfg_loop.chunk_tokens = 117;
+            cfg_loop.responder = [&, index = std::size_t{0}](const Prompt&) mutable {
+                return fmt.tokenizer().encode(cases.at(index++).reply, true);
+            };
+            FakeEngine engine_loop(std::move(cfg_loop));
+            serve::Server tserver(engine_loop, fmt, {});
+            SEPPIA_TEST_CHECK(tserver.bind("127.0.0.1", 0));
+            tserver.start();
+            httplib::Client tcli("127.0.0.1", tserver.port());
+            const Json req = {
+                {"model", "qwen4-loop"},
+                {"stream", stream},
+                {"messages", Json::array({{{"role", "user"}, {"content", "test"}}})},
+                {"max_tokens", 5000},
+            };
+            for (const LoopCase& lc : cases) {
+                log::clear_recent();
+                const auto r = tcli.Post("/v1/chat/completions", req.dump(), "application/json");
+                SEPPIA_TEST_CHECK(r != nullptr);
+                const bool should_abort = !lc.expect_reason.empty();
+                SEPPIA_TEST_EQ(r->status, should_abort && !stream ? 500 : 200);
+                if (should_abort) {
+                    SEPPIA_TEST_CHECK(r->body.find(lc.expect_reason) != std::string::npos);
+                    SEPPIA_TEST_CHECK(r->body.find("\"stop\"") == std::string::npos);
+                } else {
+                    SEPPIA_TEST_CHECK(r->body.find("reasoning_loop") == std::string::npos);
+                    SEPPIA_TEST_CHECK(r->body.find("repetition_loop") == std::string::npos);
+                    SEPPIA_TEST_CHECK(r->body.find("OK") != std::string::npos);
+                }
+                if (stream) SEPPIA_TEST_CHECK(r->body.find("data: [DONE]") != std::string::npos);
+                bool saw_warn = false;
+                bool saw_cancel = false;
+                const std::string want_warn =
+                    lc.expect_reason + " id=";
+                const std::string want_period =
+                    " period=" + std::to_string(lc.expect_period) + " ";
+                const std::string want_cancel = " reason=" + lc.expect_reason + " ";
+                for (const auto& entry : log::recent()) {
+                    if (should_abort && entry.message.find(want_warn) != std::string::npos &&
+                        entry.message.find(want_period) != std::string::npos) {
+                        saw_warn = true;
+                    }
+                    if (should_abort && entry.message.find(want_cancel) != std::string::npos) {
+                        saw_cancel = true;
+                    }
+                }
+                SEPPIA_TEST_EQ(saw_warn, should_abort);
+                SEPPIA_TEST_EQ(saw_cancel, should_abort);
+            }
+            tserver.stop();
+        }
     }
 
     {

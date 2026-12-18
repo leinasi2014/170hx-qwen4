@@ -435,7 +435,7 @@ fast = client.chat.completions.create(
 
 长任务用量与防护说明：
 - Chat Completions 在 `usage.completion_tokens_details.reasoning_tokens` 返回推理 token 计数（已含于 `completion_tokens`）；流式请求需传 `stream_options.include_usage=true`。
-- 服务按每 `4096` 个推理 token 检查周期为 `1..128` 的重复片段；仅当输出至今全为推理且同一 token 连续出现 `4352` 次时主动终止并返回 `reasoning_loop`。
+- 服务端采用 `2048`-token 滑动环形检测器，每 `64` 个 token 检查周期 `1..256` 的精确复读：思考区连续精确复读达 `1024` token（周期 `1..128`）或 `1536` token（周期 `129..256`）即自动取消并返回 `reasoning_loop`；正文区针对多词短语/句子复读（周期 `8..256` 且单周期含 `>= 4` 个不同 token）达 `2048` token 时自动取消并返回 `repetition_loop`。
 
 ---
 

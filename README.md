@@ -435,7 +435,7 @@ fast = client.chat.completions.create(
 
 Long-running usage accounting and loop guard:
 - Chat Completions reports reasoning token counts in `usage.completion_tokens_details.reasoning_tokens` (included inside `completion_tokens`); pass `stream_options.include_usage=true` on streaming requests.
-- Every `4096` reasoning tokens, the server checks for repeating periods of length `1..128` and terminates with `reasoning_loop` only if the output so far is pure reasoning and the same token repeats `4352` times consecutively.
+- A sliding `2048`-token ring monitor checks every `64` tokens for exact repeating periods of length `1..256`: inside reasoning, it aborts with `reasoning_loop` after `1024` consecutive periodic tokens (`period 1..128`) or `1536` tokens (`period 129..256`); in final content, it aborts multi-token phrase loops (`period 8..256`, `>= 4` distinct tokens) after `2048` consecutive periodic tokens with `repetition_loop`.
 
 ---
 
