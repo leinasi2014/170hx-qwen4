@@ -14,10 +14,69 @@
 #include <span>
 #include <stdexcept>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
 namespace seppia::draft {
+
+inline constexpr int k_max_tree_nodes = 64;
+inline constexpr int k_max_tree_probes = 4;
+inline constexpr int k_max_batch_tree_slots = 16;
+
+enum class TreeMode : uint8_t {
+    auto_pick = 0,
+    off = 1,
+    fixed = 2,
+};
+
+inline constexpr auto k_tree_mode_names = seppia::to_array<std::pair<std::string_view, TreeMode>>({
+    {"auto", TreeMode::auto_pick},
+    {"off", TreeMode::off},
+    {"fixed", TreeMode::fixed},
+});
+
+struct TreeConfig {
+    bool enabled = false;
+    int target_nodes = 0;
+    int evict_nodes = 0;
+    float temp = 1.25f;
+    float depth_decay = 0.95f;
+    int max_width = 4;
+};
+
+static_assert(std::is_trivially_copyable_v<TreeConfig>);
+static_assert(!std::is_polymorphic_v<TreeConfig>);
+
+struct TreeDraftMeta {
+    int32_t probe_count = 0;
+    int8_t probe_nodes[k_max_tree_probes]{};
+    float probe_exp_tokens[k_max_tree_probes]{};
+    float exp_spine = 0.0f;
+    float deep_prob = 0.0f;
+    int32_t spine_len = 0;
+    int32_t spine_tokens[k_max_tree_nodes]{};
+};
+
+static_assert(std::is_trivially_copyable_v<TreeDraftMeta>);
+static_assert(!std::is_polymorphic_v<TreeDraftMeta>);
+
+struct GraphStepIo {
+    const uint16_t* taps_bf16_dev = nullptr;
+    const int32_t* anchor_token_dev = nullptr;
+    const int32_t* accepted_count_dev = nullptr;
+    const int64_t* commit_start_pos_dev = nullptr;
+    const int64_t* next_pos_dev = nullptr;
+    const void* tree_commit_dev = nullptr;
+    int max_rows = 0;
+    int active_slots = 1;
+    bool tree_mode = false;
+    bool use_preprojected_ctx = false;
+    bool skip_draft = false;
+};
+
+static_assert(std::is_trivially_copyable_v<GraphStepIo>);
+static_assert(!std::is_polymorphic_v<GraphStepIo>);
 
 enum class Kind : uint8_t {
     none,
@@ -50,6 +109,14 @@ struct Settings {
     std::optional<std::filesystem::path> suffix_corpus_path;
     int max_tokens = 7;
     weights::DenseFormat weight_format = weights::DenseFormat::bf16;
+    bool max_tokens_explicit = false;
+    int max_verify_nodes = 0;
+    TreeMode tree_mode = TreeMode::auto_pick;
+    int tree_nodes = 0;
+    bool weight_format_explicit = false;
+    std::optional<bool> host_codebooks;
+    bool has_dflash2_suffix = true;
+    std::size_t vram_reserve_bytes = 0;
 };
 
 struct Proposal {
@@ -61,6 +128,13 @@ struct Proposal {
     int logits_stride_elems = 0;
     int max_tokens = 0;
     int host_count = -1;
+    const int32_t* sparse_ids_dev = nullptr;
+    const float* sparse_probs_dev = nullptr;
+    int sparse_stride_elems = 0;
+    int sparse_k_elems = 0;
+    const void* tree_spec_dev = nullptr;
+    const void* tree_spec_evict_dev = nullptr;
+    const TreeDraftMeta* tree_meta_dev = nullptr;
 };
 
 struct ShardedUnembedTopk {
@@ -99,6 +173,8 @@ struct BatchAdvanceReq {
     uint64_t seed = 0;
     bool skip_draft = false;
     int max_draft_tokens = 0;
+    bool want_tree = false;
+    int tree_nodes = 0;
 };
 
 class Drafter {
@@ -110,9 +186,21 @@ class Drafter {
     virtual bool has_taps() const noexcept = 0;
     virtual std::span<const int> requested_tap_layers() const noexcept { return {}; }
     virtual int max_tokens() const noexcept = 0;
+    virtual int max_verify_nodes() const noexcept { return max_tokens() + 1; }
     virtual float resolved_min_confidence() const noexcept { return -1.0f; }
     virtual uint64_t fingerprint_hash() const noexcept = 0;
     virtual Proposal proposal_buffers() const noexcept = 0;
+
+    virtual void set_sampling(int32_t, float) noexcept {}
+    virtual bool supports_tree_mode() const noexcept { return false; }
+    virtual void set_tree_config(const TreeConfig&) noexcept {}
+    virtual void set_max_verify_nodes(int) noexcept {}
+    virtual void set_suffix_hint(int, std::span<const int32_t>) noexcept {}
+    virtual bool emit_graph_draft_step(const GraphStepIo&, Stream) { return false; }
+    virtual int cascade_draft_tokens(int32_t, int, int, float, uint64_t, std::span<int32_t>,
+                                     std::span<float>, Stream) {
+        return 0;
+    }
 
     virtual void reset(Stream stream) = 0;
 
@@ -265,6 +353,12 @@ class Drafter {
 
 constexpr std::string_view name_of(Kind kind) noexcept { return lookup_name(k_kind_names, kind); }
 constexpr std::optional<Kind> parse(std::string_view s) noexcept { return lookup_value(k_kind_names, s); }
+constexpr std::string_view name_of(TreeMode mode) noexcept {
+    return lookup_name(k_tree_mode_names, mode);
+}
+constexpr std::optional<TreeMode> parse_tree_mode(std::string_view s) noexcept {
+    return lookup_value(k_tree_mode_names, s);
+}
 
 std::unique_ptr<Drafter> make(Kind kind, const Settings& settings,
                               const gpu::Facts& facts, bool use_cuda_graphs,

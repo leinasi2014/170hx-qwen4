@@ -10,7 +10,17 @@ namespace seppia::gpu {
 namespace {
 
 constexpr std::size_t k_gib = std::size_t{1} << 30;
+constexpr std::size_t k_large_vram_4k_chunk_bytes = 48 * k_gib;
 constexpr int k_min_ctx_tokens = 16;
+constexpr int k_default_prefill_chunk_tokens = 2048;
+constexpr int k_large_vram_prefill_chunk_tokens = 4096;
+
+constexpr int default_large_prefill_chunk(const Facts& f, const ModelConfig& model) noexcept {
+    return (f.vram_bytes >= k_large_vram_4k_chunk_bytes && model.hc_count > 1 &&
+            model.sliding_window == 0)
+               ? k_large_vram_prefill_chunk_tokens
+               : k_default_prefill_chunk_tokens;
+}
 constexpr int moe_down_tiles(const ModelConfig& model) noexcept {
     return model.hidden / 16;
 }
@@ -156,7 +166,7 @@ Profile build_preset(const Facts& facts, Preset preset, Support support, const M
                 p.precision.dense = weights::DenseFormat::int8;
                 p.precision.kv = kv::Format::int8;
                 p.ctx = CtxLimit{CtxMode::auto_fit, 131072};
-                p.prefill_chunk_tokens = 2048;
+                p.prefill_chunk_tokens = default_large_prefill_chunk(facts, model);
                 p.drafter = draft::Kind::dspark;
                 p.is_embed_host = false;
                 p.has_vision = true;
@@ -165,7 +175,7 @@ Profile build_preset(const Facts& facts, Preset preset, Support support, const M
                     facts.has_fp8 ? weights::DenseFormat::fp8 : weights::DenseFormat::bf16;
                 p.precision.kv = facts.has_fp8 ? kv::Format::fp8 : kv::Format::int8;
                 p.ctx = CtxLimit{CtxMode::fixed, 65536};
-                p.prefill_chunk_tokens = 2048;
+                p.prefill_chunk_tokens = default_large_prefill_chunk(facts, model);
                 p.drafter = draft::Kind::dspark;
                 p.is_embed_host = false;
                 p.has_vision = true;
@@ -173,7 +183,7 @@ Profile build_preset(const Facts& facts, Preset preset, Support support, const M
                 p.precision.dense = weights::DenseFormat::int8;
                 p.precision.kv = kv::Format::k8v4;
                 p.ctx = CtxLimit{CtxMode::auto_fit, 512000};
-                p.prefill_chunk_tokens = 2048;
+                p.prefill_chunk_tokens = k_default_prefill_chunk_tokens;
                 p.drafter = draft::Kind::dspark;
                 p.is_embed_host = true;
                 p.has_vision = false;
