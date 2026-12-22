@@ -255,10 +255,10 @@ recurrent_step_m1_kernel(const __nv_bfloat16* __restrict__ q, const __nv_bfloat1
     if (lane == 0) {
         detail::store_out_pair<OutT>(out + static_cast<std::size_t>(h) * k_head_dim + j0, o0, o1);
     }
-    pdl_trigger();
 
     V::template store_state<k_evict_state>(state_out + off0, s0);
     V::template store_state<k_evict_state>(state_out + off1, s1);
+    pdl_trigger();
 }
 
 template <int k_head_dim, class OutT, bool k_tiled_heads, bool k_fused_gates, bool k_evict_state>
@@ -401,12 +401,12 @@ recurrent_step_norm_gated_128_kernel(
                              static_cast<std::size_t>(i0);
     const std::size_t off1 = off0 + static_cast<std::size_t>(k_head_dim);
 
-    Vec s0 = state_in ? V::template load_state<k_evict_state>(state_in + off0) : V::zero();
-    Vec s1 = state_in ? V::template load_state<k_evict_state>(state_in + off1) : V::zero();
     const float neg_a = a_is_neg_exp ? a_log[h] : -expf(a_log[h]);
     const float dt_b = dt_bias[h];
 
     pdl_wait();
+    Vec s0 = state_in ? V::template load_state<k_evict_state>(state_in + off0) : V::zero();
+    Vec s1 = state_in ? V::template load_state<k_evict_state>(state_in + off1) : V::zero();
     if (eff_commit == 0 && state_out) {
         V::template store_state<k_evict_state>(state_out + off0, s0);
         V::template store_state<k_evict_state>(state_out + off1, s1);
@@ -478,12 +478,11 @@ recurrent_step_norm_gated_128_kernel(
                 gate_silu);
         }
     }
-    pdl_trigger();
-
     if (eff_commit == tokens && state_out) {
         V::template store_state<k_evict_state>(state_out + off0, s0);
         V::template store_state<k_evict_state>(state_out + off1, s1);
     }
+    pdl_trigger();
 }
 
 template <bool k_tiled_heads, bool k_emit_q8, bool k_evict_state>
@@ -527,12 +526,12 @@ recurrent_step_conv_norm_gated_128_kernel(
                              static_cast<std::size_t>(i0);
     const std::size_t off1 = off0 + static_cast<std::size_t>(k_head_dim);
 
-    Vec s0 = state_in ? V::template load_state<k_evict_state>(state_in + off0) : V::zero();
-    Vec s1 = state_in ? V::template load_state<k_evict_state>(state_in + off1) : V::zero();
     const float neg_a = a_is_neg_exp ? a_log[h] : -expf(a_log[h]);
     const float dt_b = dt_bias[h];
 
     pdl_wait();
+    Vec s0 = state_in ? V::template load_state<k_evict_state>(state_in + off0) : V::zero();
+    Vec s1 = state_in ? V::template load_state<k_evict_state>(state_in + off1) : V::zero();
     auto eval_conv = [&](int c, bool shift) -> float {
         const float4 wv = detail::load_conv_w4(conv_w, c);
         const float h0 = conv_state[0u * ch + c];
@@ -617,8 +616,6 @@ recurrent_step_conv_norm_gated_128_kernel(
             out + hv_base, z + hv_base, norm_w, hv, eps, out + hv_base, q8_qs, q8_ds, lane,
             gate_silu);
     }
-    pdl_trigger();
-
     auto shift_conv = [&](int c) {
         const float h1 = conv_state[1u * ch + c];
         const float h2 = conv_state[2u * ch + c];
@@ -629,6 +626,7 @@ recurrent_step_conv_norm_gated_128_kernel(
     };
     shift_conv(cq);
     shift_conv(ck);
+    pdl_trigger();
 }
 
 template <bool k_tiled_heads, bool k_emit_q8, bool k_evict_state>
@@ -681,12 +679,6 @@ conv1d_recurrent_verify_norm_gated_128_g16_kernel(
     const std::size_t off0 = static_cast<std::size_t>(h) * state_head_stride +
                              static_cast<std::size_t>(j0) * k_head_dim +
                              static_cast<std::size_t>(i0);
-    Vec s0 = V::zero();
-    Vec s1 = V::zero();
-    if (wid < k_c16_rec_warps && rec_state_in != nullptr) {
-        s0 = V::template load_state_256b<k_evict_state>(rec_state_in + off0);
-        s1 = V::template load_state_256b<k_evict_state>(rec_state_in + off0 + k_head_dim);
-    }
 
     const int role = tid >> 7;
     const int ch_d = tid & 127;
@@ -711,6 +703,12 @@ conv1d_recurrent_verify_norm_gated_128_g16_kernel(
     const float dt_b = dt_bias[h];
 
     pdl_wait();
+    Vec s0 = V::zero();
+    Vec s1 = V::zero();
+    if (wid < k_c16_rec_warps && rec_state_in != nullptr) {
+        s0 = V::template load_state_256b<k_evict_state>(rec_state_in + off0);
+        s1 = V::template load_state_256b<k_evict_state>(rec_state_in + off0 + k_head_dim);
+    }
     float h0 = 0.0f;
     float h1 = 0.0f;
     float h2 = 0.0f;
@@ -2497,7 +2495,11 @@ inline void configure_tree_smem_carveout(const void* kernel, std::size_t smem_by
 }
 
 template <int k_max_n, bool k_tiled_heads, bool k_emit_q8, bool k_evict_state, bool k_has_fold>
+#if defined(__CUDACC_VER_MAJOR__) && __CUDACC_VER_MAJOR__ < 13
+__global__ void __launch_bounds__(k_tree_c16_threads, k_max_n <= 5 ? 4 : 2)
+#else
 __global__ void __launch_bounds__(k_tree_c16_threads, k_max_n <= 8 ? 4 : 2)
+#endif
 conv1d_recurrent_verify_tree_norm_gated_128_g16_kernel(
     const __nv_bfloat16* __restrict__ qkv_raw, int qkv_stride, const float* __restrict__ conv_w,
     const float* __restrict__ conv_state_in, float* __restrict__ conv_state_out,
@@ -2590,13 +2592,6 @@ conv1d_recurrent_verify_tree_norm_gated_128_g16_kernel(
     const std::size_t off0 = static_cast<std::size_t>(h) * state_head_stride +
                              static_cast<std::size_t>(j0) * k_head_dim +
                              static_cast<std::size_t>(i0);
-    const float* const state_src = k_has_fold ? rec_state_io : rec_state_in;
-    Vec s0 = V::zero();
-    Vec s1 = V::zero();
-    if (wid < k_c16_rec_warps && state_src != nullptr) {
-        s0 = V::template load_state_256b<k_evict_state>(state_src + off0);
-        s1 = V::template load_state_256b<k_evict_state>(state_src + off0 + k_head_dim);
-    }
 
     const int role = tid >> 7;
     const int ch_d = tid & 127;
@@ -2621,6 +2616,13 @@ conv1d_recurrent_verify_tree_norm_gated_128_g16_kernel(
     const float dt_b = dt_bias[h];
 
     pdl_wait();
+    const float* const state_src = k_has_fold ? rec_state_io : rec_state_in;
+    Vec s0 = V::zero();
+    Vec s1 = V::zero();
+    if (wid < k_c16_rec_warps && state_src != nullptr) {
+        s0 = V::template load_state_256b<k_evict_state>(state_src + off0);
+        s1 = V::template load_state_256b<k_evict_state>(state_src + off0 + k_head_dim);
+    }
     if (tid == 0) {
         build_tree_plan_thread0<k_max_n>(tree_parents, tokens, s_parent, s_load_slot, s_save_slot,
                                          s_save_root, s_anc, s_last_child, s_node_slot);

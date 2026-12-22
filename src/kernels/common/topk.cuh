@@ -104,24 +104,6 @@ __device__ __forceinline__ float topk_block_reduce_max_256(float v, float* sm8, 
     return out;
 }
 
-__device__ __forceinline__ float topk_block_reduce_sum_256(float v, float* sm8) {
-    const int lane = static_cast<int>(threadIdx.x) & 31;
-    const int warp = static_cast<int>(threadIdx.x) >> 5;
-    v = warp_reduce_sum(v);
-    if (lane == 0) sm8[warp] = v;
-    __syncthreads();
-    if (warp == 0) {
-        float total = (lane < 8) ? sm8[lane] : 0.0f;
-#pragma unroll
-        for (int off = 4; off > 0; off >>= 1) total += __shfl_xor_sync(0xFFFFFFFFu, total, off);
-        if (lane == 0) sm8[0] = total;
-    }
-    __syncthreads();
-    const float out = sm8[0];
-    __syncthreads();
-    return out;
-}
-
 __device__ __forceinline__ uint64_t pack_topk_key(uint32_t ord, int expert, int experts) {
     return (static_cast<uint64_t>(ord) << k_topk_index_bits) |
            static_cast<uint64_t>(experts - 1 - expert);
@@ -261,37 +243,21 @@ __device__ __forceinline__ void block_topk_256(const float* __restrict__ lrow,
                 if (e < experts) {
                     const float v = load_topk_logit<UseLdcg>(lrow, e);
                     logits[s] = v;
-                    if (isfinite(v)) local_max = fmaxf(local_max, v);
+                    local_max = fmaxf(local_max, sanitize_topk_logit(v));
                 }
             }
             const float row_max = topk_block_reduce_max_256(local_max, sh_w, neg_inf);
 
-            float local_sum = 0.0f;
-            float exps[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-#pragma unroll
-            for (int s = 0; s < 4; ++s) {
-                const int e = tid + (s << 8);
-                if (e < experts && isfinite(logits[s]) && isfinite(row_max)) {
-                    const float p = expf(logits[s] - row_max);
-                    exps[s] = isfinite(p) ? p : 0.0f;
-                    local_sum += exps[s];
-                }
-            }
-            const float total_p = topk_block_reduce_sum_256(local_sum, sh_w);
-            const float inv_sum = (total_p > 0.0f && isfinite(total_p)) ? (1.0f / total_p) : 0.0f;
 #pragma unroll
             for (int s = 0; s < 4; ++s) {
                 const int e = tid + (s << 8);
                 if (e < experts) {
-                    if (isfinite(logits[s])) {
-                        const float raw_p = exps[s] * inv_sum;
-                        const float prob = isfinite(raw_p) ? raw_p : 0.0f;
-                        sh_w[e] = prob;
-                        keys[s] = pack_topk_key(float_order_key(prob + 0.0f), e, experts);
-                    } else {
-                        sh_w[e] = 0.0f;
-                        keys[s] = pack_topk_key(k_topk_nan_ord, e, experts);
-                    }
+                    const float v = logits[s];
+                    const float sv = sanitize_topk_logit(v);
+                    const float raw_w = safe_softmax_weight(sv, row_max);
+                    sh_w[e] = isfinite(raw_w) ? raw_w : 0.0f;
+                    const uint32_t ord = isnan(v) ? k_topk_nan_ord : float_order_key(v + 0.0f);
+                    keys[s] = pack_topk_key(ord, e, experts);
                 }
             }
         } else {
@@ -391,26 +357,15 @@ __device__ __forceinline__ void block_topk_256(const float* __restrict__ lrow,
     }
 
     float row_max = 0.0f;
-    float inv_sum = 0.0f;
     if constexpr (UseSoftmax) {
         (void)bias;
         const float neg_inf = __uint_as_float(0xFF800000u);
         float local_max = neg_inf;
         for (int e = tid; e < experts; e += 256) {
             const float v = load_topk_logit<UseLdcg>(lrow, e);
-            if (isfinite(v)) local_max = fmaxf(local_max, v);
+            local_max = fmaxf(local_max, sanitize_topk_logit(v));
         }
         row_max = topk_block_reduce_max_256(local_max, sh_w, neg_inf);
-        float local_sum = 0.0f;
-        for (int e = tid; e < experts; e += 256) {
-            const float v = load_topk_logit<UseLdcg>(lrow, e);
-            if (isfinite(v) && isfinite(row_max)) {
-                const float p = expf(v - row_max);
-                if (isfinite(p)) local_sum += p;
-            }
-        }
-        const float total_p = topk_block_reduce_sum_256(local_sum, sh_w);
-        inv_sum = (total_p > 0.0f && isfinite(total_p)) ? (1.0f / total_p) : 0.0f;
     }
 
     for (int r = 0; r < top_k; ++r) {
@@ -429,11 +384,10 @@ __device__ __forceinline__ void block_topk_256(const float* __restrict__ lrow,
             float w = 0.0f;
             if constexpr (UseSoftmax) {
                 const float v = load_topk_logit<UseLdcg>(lrow, e);
-                if (isfinite(v) && isfinite(row_max)) {
-                    const float raw_p = expf(v - row_max) * inv_sum;
-                    w = isfinite(raw_p) ? raw_p : 0.0f;
-                    o = float_order_key(w + 0.0f);
-                }
+                const float sv = sanitize_topk_logit(v);
+                const float raw_w = safe_softmax_weight(sv, row_max);
+                w = isfinite(raw_w) ? raw_w : 0.0f;
+                o = isnan(v) ? k_topk_nan_ord : float_order_key(v + 0.0f);
             } else {
                 const float b = bias ? bias[e] : 0.0f;
                 eval_sigmoid_expert(load_topk_logit<UseLdcg>(lrow, e), b, o, w);

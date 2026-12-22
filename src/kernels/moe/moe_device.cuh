@@ -1633,9 +1633,9 @@ moe_up_m1_stream_nvfp4_interleaved_kernel(const uint16_t* __restrict__ x,
 
     uint16_t ob0 = 0u;
     uint16_t ob1 = 0u;
+    pdl_wait();
     const int e = load_ro_i32(idx + exp_slot);
     if (e < 0) {
-        pdl_wait();
         pdl_trigger();
     } else {
         const float factor = load_ro_f32(wfactor + e);
@@ -1660,7 +1660,6 @@ moe_up_m1_stream_nvfp4_interleaved_kernel(const uint16_t* __restrict__ x,
                 for (int b = 0; b < 3; ++b) {
                     qv[b] = l2::ld_stream_256b<E>(wbase + 16 * (16 * (base + b) + hl), wpol);
                 }
-                if (p == 0 && base == 0) pdl_wait();
 #pragma unroll
                 for (int b = 0; b < 3; ++b) {
                     const int s = base + b;
@@ -2656,11 +2655,11 @@ moe_up_q8_m1_fast_kernel(const uint16_t* __restrict__ x, const int32_t* __restri
     const uint64_t pol = l2::policy<E>();
 
     const int slot = static_cast<int>(blockIdx.y);
+    pdl_wait();
     const int e = load_ro_i32(idx + slot);
     const int col0 = static_cast<int>(blockIdx.x) * (k_warps * k_pairs_per_warp) +
                      warp * k_pairs_per_warp;
     if (e < 0) {
-        pdl_wait();
         pdl_trigger();
         if (lane == 0) {
             out[static_cast<std::size_t>(slot) * kI + col0] = 0u;
@@ -2676,7 +2675,6 @@ moe_up_q8_m1_fast_kernel(const uint16_t* __restrict__ x, const int32_t* __restri
 
     const Sb256Raw4L<k_fmt> r0 = load_sb256_raw_4l<k_fmt, E>(w + gr0 * k_rb, sb, g, pol);
 
-    pdl_wait();
     quantize_q8_1_coop<256, 1, kH, k_need_sum>(x, 1, q_qs, q_d, q_sum);
     __syncthreads();
 

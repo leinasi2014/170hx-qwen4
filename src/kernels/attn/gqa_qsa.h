@@ -20,6 +20,13 @@ inline constexpr int k_qsa_head_dim = 128;
 inline constexpr int k_qsa_compress_ratio = 4;
 inline constexpr int k_qsa_max_top_blocks = 512;
 
+#ifdef __CUDACC__
+__host__ __device__
+#endif
+inline constexpr int qsa_committed_blocks(int64_t p0, int mi, int r, bool deferred) noexcept {
+    return static_cast<int>((deferred ? p0 : (p0 + mi + 1)) / r);
+}
+
 struct GqaShape {
     int q_heads = 16;
     int kv_heads = 2;
@@ -171,6 +178,7 @@ struct QsaIndexSelect {
     int max_blocks_hint = 0;
     void* topk_scratch = nullptr;
     std::size_t topk_scratch_bytes = 0;
+    bool committed_only = false;
 };
 static_assert(std::is_trivially_copyable_v<QsaIndexSelect>);
 static_assert(!std::is_polymorphic_v<QsaIndexSelect>);
@@ -187,6 +195,7 @@ struct QsaSelectTopk {
     int32_t* selected_counts = nullptr;
     void* topk_scratch = nullptr;
     std::size_t topk_scratch_bytes = 0;
+    bool committed_only = false;
 };
 static_assert(std::is_trivially_copyable_v<QsaSelectTopk>);
 static_assert(!std::is_polymorphic_v<QsaSelectTopk>);
@@ -431,6 +440,7 @@ struct QsaIndexSelectBatched {
     std::size_t scratch_bytes = 0;
     int32_t* selected_blocks = nullptr;
     int32_t* selected_counts = nullptr;
+    bool committed_only = false;
 };
 static_assert(std::is_trivially_copyable_v<QsaIndexSelectBatched>);
 static_assert(!std::is_polymorphic_v<QsaIndexSelectBatched>);

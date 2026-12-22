@@ -162,7 +162,7 @@ __device__ __forceinline__ int um_col(int g) {
 [[maybe_unused]] __device__ __forceinline__ void hc_mma_m16n8k32_e4m3(float (&d)[4],
                                                                       const uint32_t (&a)[4],
                                                                       uint32_t b0, uint32_t b1) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && defined(SEPPIA_HAS_SM120A)
+#if defined(__CUDA_ARCH_FEAT_SM120_ALL)
     constexpr uint32_t k_unit_ue8m0 = 0x7F7F7F7Fu;
     asm volatile(
         "mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col"

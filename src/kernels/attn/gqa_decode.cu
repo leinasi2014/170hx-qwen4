@@ -820,7 +820,7 @@ __device__ __forceinline__ void gqa_build_sparse_union_cta(
         return;
     }
 
-    const int b_tail_lo = static_cast<int>(p0 / compress_ratio);
+    const int b_tail_lo = qsa_committed_blocks(p0, 0, compress_ratio, true);
     const int b_tail_hi = static_cast<int>((p0 + m - 1) / compress_ratio);
     const uint32_t all_q_mask = (1u << m) - 1u;
 
@@ -843,7 +843,7 @@ __device__ __forceinline__ void gqa_build_sparse_union_cta(
                 (is_tree && tree_depths != nullptr)
                     ? static_cast<int>(p0 + __ldg(&tree_depths[tid]) + 1)
                     : static_cast<int>(p0 + tid + 1);
-            s_n_pool[tid] = is_tree ? b_tail_lo : (ctx_mi / compress_ratio);
+            s_n_pool[tid] = qsa_committed_blocks(p0, tid, compress_ratio, is_tree);
             s_dense_q[tid] = (ctx_mi <= budget_tokens) ? 1u : 0u;
         }
         __syncthreads();
@@ -958,7 +958,7 @@ __device__ __forceinline__ void gqa_build_sparse_union_cta(
                 (is_tree && tree_depths != nullptr)
                     ? static_cast<int>(p0 + __ldg(&tree_depths[tid]) + 1)
                     : static_cast<int>(p0 + tid + 1);
-            s_n_pool[tid] = is_tree ? b_tail_lo : (ctx_mi / compress_ratio);
+            s_n_pool[tid] = qsa_committed_blocks(p0, tid, compress_ratio, is_tree);
             s_dense_q[tid] = (ctx_mi <= budget_tokens) ? 1u : 0u;
         }
         __syncthreads();
@@ -1129,7 +1129,7 @@ __device__ __forceinline__ void gqa_build_sparse_union_cta(
                 (is_tree && tree_depths != nullptr)
                     ? static_cast<int>(p0 + __ldg(&tree_depths[mi]) + 1)
                     : static_cast<int>(p0 + mi + 1);
-            const int n_pool_mi = is_tree ? b_tail_lo : (ctx_mi / compress_ratio);
+            const int n_pool_mi = qsa_committed_blocks(p0, mi, compress_ratio, is_tree);
             int blk = -1;
             if (ctx_mi <= budget_tokens) {
                 if (j < n_pool_mi) blk = j;
@@ -1229,7 +1229,7 @@ __device__ __forceinline__ void gqa_build_sparse_union_cta(
             for (int mi = 0; mi < m; ++mi) {
                 const int ctx_mi = static_cast<int>(p0 + mi + 1);
                 if ((ctx_mi % compress_ratio) == 0) continue;
-                const int b_tail = ctx_mi / compress_ratio;
+                const int b_tail = qsa_committed_blocks(p0, mi, compress_ratio, false);
                 int found = -1;
                 int lo = 0;
                 int hi = u_pool;
@@ -2044,8 +2044,7 @@ __device__ __forceinline__ void gqa_decode_cta(
 
     const bool is_sparse =
         (selected_blocks != nullptr && top_blocks > 0 && ctx_eff > budget_tokens);
-    const int n_pool_blocks =
-        is_tree ? static_cast<int>(p0 / compress_ratio) : (ctx_len / compress_ratio);
+    const int n_pool_blocks = qsa_committed_blocks(p0, mi, compress_ratio, is_tree);
     const int tail_start = n_pool_blocks * compress_ratio;
     const int tail_end = is_tree ? cache_len : ctx_len;
     const int tail_len = tail_end - tail_start;
@@ -2544,9 +2543,9 @@ __device__ __forceinline__ void gqa_decode_seal_m1_cta(
     const void* __restrict__ v_sink, const void* __restrict__ k_win,
     const void* __restrict__ v_win, int q_heads, int kv_heads, int part_splits, int lane_splits,
     int sp, int g, int64_t p0, const int32_t* __restrict__ selected_blocks, int top_blocks,
-    int compress_ratio, int budget_tokens, float scale_log2e, float* __restrict__ partials,
-    uint16_t* __restrict__ out, int32_t* __restrict__ out_q8_qs, float* __restrict__ out_q8_ds,
-    int q8_head_base) {
+    int compress_ratio, int budget_tokens, bool is_tree, float scale_log2e,
+    float* __restrict__ partials, uint16_t* __restrict__ out, int32_t* __restrict__ out_q8_qs,
+    float* __restrict__ out_q8_ds, int q8_head_base) {
     using S = GqaSealM1Smem;
     using Tag = SealTag<B_K, B_V>;
 
@@ -2570,7 +2569,7 @@ __device__ __forceinline__ void gqa_decode_seal_m1_cta(
     if (is_sparse) {
         auto* const s_in_bi = reinterpret_cast<int32_t*>(smc + S::k_lut_off);
         auto* const s_in_tm = reinterpret_cast<uint16_t*>(smc + S::k_lut_off + S::k_list_bi_bytes);
-        const int n_pool = ctx_len / compress_ratio;
+        const int n_pool = qsa_committed_blocks(p0, 0, compress_ratio, is_tree);
         const int tail_start = n_pool * compress_ratio;
         const int tail_len = ctx_len - tail_start;
         const int n_in = top_blocks + (tail_len > 0 ? 1 : 0);
@@ -2894,7 +2893,7 @@ gqa_decode_seal_m1_kernel(const uint16_t* __restrict__ q, const uint16_t* __rest
                           int q_heads, int kv_heads, int splits, int64_t pos0_val,
                           const int64_t* __restrict__ pos_dev,
                           const int32_t* __restrict__ selected_blocks, int top_blocks,
-                          int compress_ratio, int budget_tokens, float scale_log2e,
+                          int compress_ratio, int budget_tokens, bool is_tree, float scale_log2e,
                           float* __restrict__ partials, uint16_t* __restrict__ out,
                           int32_t* __restrict__ out_q8_qs, float* __restrict__ out_q8_ds) {
     extern __shared__ __align__(16) char smc[];
@@ -2903,7 +2902,7 @@ gqa_decode_seal_m1_kernel(const uint16_t* __restrict__ q, const uint16_t* __rest
         smc, q, gate, gate_head_stride, k_cache, v_cache, aux_cache, k_sink, v_sink, k_win, v_win,
         q_heads, kv_heads, splits, splits, static_cast<int>(blockIdx.x),
         static_cast<int>(blockIdx.y), p0, selected_blocks, top_blocks, compress_ratio,
-        budget_tokens, scale_log2e, partials, out, out_q8_qs, out_q8_ds, 0);
+        budget_tokens, is_tree, scale_log2e, partials, out, out_q8_qs, out_q8_ds, 0);
 }
 
 template <int B_K, int B_V, l2::Evict Evict>
@@ -2913,8 +2912,8 @@ gqa_decode_seal_m1_batched_kernel(
     int gate_row_stride, int q_heads, int kv_heads, int max_splits,
     const AttnLaneControl* __restrict__ lanes_dev, const AttnSlotPointers* __restrict__ slots_dev,
     const int32_t* __restrict__ selected_blocks, int top_blocks, int compress_ratio,
-    int budget_tokens, float scale_log2e, float* __restrict__ partials, uint16_t* __restrict__ out,
-    int32_t* __restrict__ out_q8_qs, float* __restrict__ out_q8_ds) {
+    int budget_tokens, bool is_tree, float scale_log2e, float* __restrict__ partials,
+    uint16_t* __restrict__ out, int32_t* __restrict__ out_q8_qs, float* __restrict__ out_q8_ds) {
     extern __shared__ __align__(16) char smc[];
     const int sp = static_cast<int>(blockIdx.x);
     const int g = static_cast<int>(blockIdx.y);
@@ -2952,7 +2951,7 @@ gqa_decode_seal_m1_batched_kernel(
         smc, q_lane, gate_lane, gate_head_stride, slot.k_cache, slot.v_cache, slot.aux_cache,
         slot.k_sink, slot.v_sink, slot.k_win, slot.v_win, q_heads, kv_heads, max_splits,
         lane_splits, sp, g, ctrl.pos0, sel_lane, top_blocks, compress_ratio, budget_tokens,
-        scale_log2e, partials_lane, out_lane, out_q8_qs, out_q8_ds, b * q_heads);
+        is_tree, scale_log2e, partials_lane, out_lane, out_q8_qs, out_q8_ds, b * q_heads);
 }
 
 template <bool IsSeal>
@@ -3465,9 +3464,9 @@ void run_gqa_decode(const GqaDecode& args, int splits, DecodeMode mode, int gate
                     gate_hs, args.k_cache, args.v_cache, args.aux_cache, args.k_sink, args.v_sink,
                     args.k_win, args.v_win, args.shape.q_heads, args.shape.kv_heads, splits,
                     args.pos0, args.pos_dev, args.selected_blocks, args.top_blocks,
-                    args.compress_ratio, args.budget_tokens, scale_log2e,
-                    static_cast<float*>(args.scratch), static_cast<uint16_t*>(args.out),
-                    args.out_q8_qs, args.out_q8_ds);
+                    args.compress_ratio, args.budget_tokens, args.tree_ancestor_masks != nullptr,
+                    scale_log2e, static_cast<float*>(args.scratch),
+                    static_cast<uint16_t*>(args.out), args.out_q8_qs, args.out_q8_ds);
             CUDA_CHECK(cudaGetLastError());
             dispatched = true;
         }
@@ -3598,8 +3597,9 @@ void run_gqa_decode_batched(const GqaDecodeBatched& args, int splits, DecodeMode
                     args.lanes_dev, args.slots_dev,
                     has_sparse_blocks ? args.selected_blocks : nullptr,
                     has_sparse_blocks ? args.top_blocks : 0, args.compress_ratio,
-                    args.budget_tokens, scale_log2e, static_cast<float*>(args.scratch),
-                    static_cast<uint16_t*>(args.out), args.out_q8_qs, args.out_q8_ds);
+                    args.budget_tokens, args.tree_ancestor_masks != nullptr, scale_log2e,
+                    static_cast<float*>(args.scratch), static_cast<uint16_t*>(args.out),
+                    args.out_q8_qs, args.out_q8_ds);
             CUDA_CHECK(cudaGetLastError());
             dispatched = true;
         }

@@ -2347,6 +2347,7 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_qsa_layer(nn::Ctx& c, const StageSta
                     sel.scratch_bytes = sel_ws.bytes;
                     sel.selected_blocks = sel_blocks.data;
                     sel.selected_counts = sel_counts.data;
+                    sel.committed_only = tree_active;
                     kernels::attn::qsa_index_select_batched(sel, c.stream);
                 } else if (!tree_active) {
                     kernels::attn::QsaIndexAppendBatched app{};
@@ -2419,6 +2420,7 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_qsa_layer(nn::Ctx& c, const StageSta
                     sel.selected_blocks = sel_blocks.data;
                     sel.selected_counts = sel_counts.data;
                     sel.max_blocks_hint = qsa_block_bucket;
+                    sel.committed_only = tree_active;
                     kernels::attn::qsa_index_select(sel, c.stream);
                 }
 

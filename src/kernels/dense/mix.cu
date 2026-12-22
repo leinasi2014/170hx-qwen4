@@ -1801,6 +1801,7 @@ void mix_router(const Mix& mix_args, const Router& router_args, const gpu::Facts
         (mix_args.m == 1 || mix_args.m == 2 || mix_args.m == 4 || mix_args.m == 6 || mix_args.m == 8);
     const bool can_fuse =
         mode == gpu::GatesRouterPath::non_coop && fast_m && !has_edit &&
+        router_args.active_rows_dev == nullptr &&
         mix_args.m == router_args.m && mix_args.queries_count == 1 &&
         mix_args.out_bf16 != nullptr && mix_args.out_bf16 == router_args.x_bf16 &&
         facts.sms >= mix_args.m + 32 &&
@@ -1872,6 +1873,7 @@ void mix_gate_router(const Mix& mix_args, const Gates& gate_args, const Router& 
     const std::size_t need_scratch = gates_down_bytes(m) + gates_gated_bytes(m);
     const bool can_fuse =
         mode == gpu::GatesRouterPath::non_coop && fast_m && !has_edit &&
+        router_args.active_rows_dev == nullptr &&
         gate_args.m == m && router_args.m == m && gate_args.num_gates == 1 &&
         mix_args.queries_count == 1 && mix_args.nblocks >= 1 && mix_args.nblocks <= 5 &&
         mix_args.out_bf16 == nullptr && mix_args.out_f32 == gate_args.h &&

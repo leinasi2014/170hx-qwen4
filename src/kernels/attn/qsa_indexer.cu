@@ -199,7 +199,7 @@ qsa_save_tail_kernel(const uint16_t* __restrict__ k_raw, int compress_ratio, int
 __global__ void __launch_bounds__(k_score_nt)
 qsa_score_blocks_kernel(const uint16_t* __restrict__ q_idx, const uint8_t* __restrict__ k_pool_fp8,
                         int q_heads, int compress_ratio, int64_t pos0_val,
-                        const int64_t* __restrict__ pos_dev, int max_blocks,
+                        const int64_t* __restrict__ pos_dev, int max_blocks, bool committed_only,
                         float* __restrict__ scores) {
     __shared__ float s_q[k_max_qsa_heads][k_qsa_head_dim];
 
@@ -209,8 +209,8 @@ qsa_score_blocks_kernel(const uint16_t* __restrict__ q_idx, const uint8_t* __res
     const int lane = tid & 31;
 
     const int64_t p0 = pos_dev != nullptr ? *pos_dev : pos0_val;
-    const int64_t n_vis = (p0 + mi + 1) / compress_ratio;
-    const int n_blocks = n_vis < max_blocks ? static_cast<int>(n_vis) : max_blocks;
+    const int n_vis = qsa_committed_blocks(p0, mi, compress_ratio, committed_only);
+    const int n_blocks = n_vis < max_blocks ? n_vis : max_blocks;
     const int b_base = static_cast<int>(blockIdx.x) * k_score_blocks_per_cta;
     if (b_base >= n_blocks) return;
 
@@ -266,7 +266,7 @@ __global__ void __launch_bounds__(k_score_tc_nt, 4)
 qsa_score_blocks_tc_kernel(const uint16_t* __restrict__ q_idx,
                            const uint8_t* __restrict__ k_pool_fp8, int m, int q_heads,
                            int compress_ratio, int64_t pos0_val,
-                           const int64_t* __restrict__ pos_dev, int max_blocks,
+                           const int64_t* __restrict__ pos_dev, int max_blocks, bool committed_only,
                            float* __restrict__ scores) {
     __shared__ __align__(128) uint16_t s_k[k_score_tc_bn * k_qsa_head_dim];
     __shared__ __align__(128) uint16_t s_q[2][k_score_tc_bm * k_qsa_head_dim];
@@ -282,9 +282,8 @@ qsa_score_blocks_tc_kernel(const uint16_t* __restrict__ q_idx,
     const int m_end = m_base + k_score_tc_bm < m ? (m_base + k_score_tc_bm) : m;
 
     const int64_t p0 = pos_dev != nullptr ? *pos_dev : pos0_val;
-    const int64_t n_vis_max = (p0 + m_end) / compress_ratio;
-    const int n_blocks_max =
-        n_vis_max < max_blocks ? static_cast<int>(n_vis_max) : max_blocks;
+    const int n_vis_max = qsa_committed_blocks(p0, m_end - 1, compress_ratio, committed_only);
+    const int n_blocks_max = n_vis_max < max_blocks ? n_vis_max : max_blocks;
     if (b_base >= n_blocks_max) return;
 
     stage_qsa_q_head(s_q[0], q_idx, m_base, m, q_heads, 0, tid);
@@ -353,8 +352,8 @@ qsa_score_blocks_tc_kernel(const uint16_t* __restrict__ q_idx,
     for (int r = 0; r < 2; ++r) {
         const int mi = m_base + gid + r * 8;
         if (mi < m) {
-            const int64_t nv = (p0 + mi + 1) / compress_ratio;
-            n_blocks_r[r] = nv < max_blocks ? static_cast<int>(nv) : max_blocks;
+            const int nv = qsa_committed_blocks(p0, mi, compress_ratio, committed_only);
+            n_blocks_r[r] = nv < max_blocks ? nv : max_blocks;
         } else {
             n_blocks_r[r] = 0;
         }
@@ -986,7 +985,7 @@ __device__ __forceinline__ void select_topk_cta(
 __global__ void __launch_bounds__(k_topk_nt, 4)
 qsa_select_topk_kernel(const float* __restrict__ scores, int compress_ratio, int top_blocks,
                        int64_t pos0_val, const int64_t* __restrict__ pos_dev, int max_blocks,
-                       int32_t* __restrict__ selected_blocks,
+                       bool committed_only, int32_t* __restrict__ selected_blocks,
                        int32_t* __restrict__ selected_counts) {
     __shared__ __align__(16) TopkShared s_buf;
     __shared__ __align__(16) uint32_t s_hist1[k_topk_h1_bins];
@@ -1001,9 +1000,8 @@ qsa_select_topk_kernel(const float* __restrict__ scores, int compress_ratio, int
     const int lane = tid & 31;
 
     const int64_t p0 = pos_dev != nullptr ? *pos_dev : pos0_val;
-    const int64_t n_vis = (p0 + mi + 1) / compress_ratio;
-    const int n_blocks =
-        n_vis <= 0 ? 0 : (n_vis < max_blocks ? static_cast<int>(n_vis) : max_blocks);
+    const int n_vis = qsa_committed_blocks(p0, mi, compress_ratio, committed_only);
+    const int n_blocks = n_vis <= 0 ? 0 : (n_vis < max_blocks ? n_vis : max_blocks);
     const int k = n_blocks < top_blocks ? n_blocks : top_blocks;
     if (tid == 0 && selected_counts != nullptr) selected_counts[mi] = k > 0 ? k : 0;
 
@@ -1024,7 +1022,7 @@ qsa_select_topk_kernel(const float* __restrict__ scores, int compress_ratio, int
 __global__ void __launch_bounds__(k_topk_nt, 4)
 qsa_select_topk_stage1_kernel(const float* __restrict__ scores, int compress_ratio, int top_blocks,
                               int64_t pos0_val, const int64_t* __restrict__ pos_dev, int max_blocks,
-                              int max_splits, uint32_t* __restrict__ cand_keys,
+                              bool committed_only, int max_splits, uint32_t* __restrict__ cand_keys,
                               int32_t* __restrict__ cand_idxs,
                               int32_t* __restrict__ selected_blocks,
                               int32_t* __restrict__ selected_counts) {
@@ -1042,9 +1040,8 @@ qsa_select_topk_stage1_kernel(const float* __restrict__ scores, int compress_rat
     const int lane = tid & 31;
 
     const int64_t p0 = pos_dev != nullptr ? *pos_dev : pos0_val;
-    const int64_t n_vis = (p0 + mi + 1) / compress_ratio;
-    const int n_blocks =
-        n_vis <= 0 ? 0 : (n_vis < max_blocks ? static_cast<int>(n_vis) : max_blocks);
+    const int n_vis = qsa_committed_blocks(p0, mi, compress_ratio, committed_only);
+    const int n_blocks = n_vis <= 0 ? 0 : (n_vis < max_blocks ? n_vis : max_blocks);
     const int eff_splits = compute_topk_eff_splits(n_blocks, top_blocks, max_splits);
     if (split_idx >= eff_splits) return;
 
@@ -1086,7 +1083,8 @@ __global__ void __launch_bounds__(k_topk_nt, 4)
 qsa_select_topk_stage2_kernel(const uint32_t* __restrict__ cand_keys,
                               const int32_t* __restrict__ cand_idxs, int compress_ratio,
                               int top_blocks, int64_t pos0_val, const int64_t* __restrict__ pos_dev,
-                              int max_blocks, int max_splits, int32_t* __restrict__ selected_blocks,
+                              int max_blocks, bool committed_only, int max_splits,
+                              int32_t* __restrict__ selected_blocks,
                               int32_t* __restrict__ selected_counts) {
     __shared__ __align__(16) TopkShared s_buf;
     __shared__ __align__(16) uint32_t s_hist1[k_topk_h1_bins];
@@ -1101,9 +1099,8 @@ qsa_select_topk_stage2_kernel(const uint32_t* __restrict__ cand_keys,
     const int lane = tid & 31;
 
     const int64_t p0 = pos_dev != nullptr ? *pos_dev : pos0_val;
-    const int64_t n_vis = (p0 + mi + 1) / compress_ratio;
-    const int n_blocks =
-        n_vis <= 0 ? 0 : (n_vis < max_blocks ? static_cast<int>(n_vis) : max_blocks);
+    const int n_vis = qsa_committed_blocks(p0, mi, compress_ratio, committed_only);
+    const int n_blocks = n_vis <= 0 ? 0 : (n_vis < max_blocks ? n_vis : max_blocks);
     const int eff_splits = compute_topk_eff_splits(n_blocks, top_blocks, max_splits);
     if (eff_splits <= 1) return;
 
@@ -1540,7 +1537,7 @@ __device__ __forceinline__ void stage_qsa_q_head_strided(uint16_t* dst,
 __global__ void __launch_bounds__(k_score_nt)
 qsa_score_blocks_batched_kernel(const uint16_t* __restrict__ q_idx, int q_row_stride, int q_heads,
                                 int compress_ratio, int m_stride, int max_blocks,
-                                const AttnLaneControl* __restrict__ lanes_dev,
+                                bool committed_only, const AttnLaneControl* __restrict__ lanes_dev,
                                 const AttnSlotPointers* __restrict__ slots_dev, void* scratch,
                                 std::size_t lane_scratch_bytes) {
     __shared__ float s_q[k_max_qsa_heads][k_qsa_head_dim];
@@ -1558,8 +1555,8 @@ qsa_score_blocks_batched_kernel(const uint16_t* __restrict__ q_idx, int q_row_st
 
     const int lane_cap =
         (ctrl.qsa_blocks > 0 && ctrl.qsa_blocks < max_blocks) ? ctrl.qsa_blocks : max_blocks;
-    const int64_t n_vis = (ctrl.pos0 + mi + 1) / compress_ratio;
-    const int n_blocks = n_vis < lane_cap ? static_cast<int>(n_vis) : lane_cap;
+    const int n_vis = qsa_committed_blocks(ctrl.pos0, mi, compress_ratio, committed_only);
+    const int n_blocks = n_vis < lane_cap ? n_vis : lane_cap;
     if (b_base >= n_blocks) return;
 
     const int tid = static_cast<int>(threadIdx.x);
@@ -1604,7 +1601,8 @@ qsa_score_blocks_batched_kernel(const uint16_t* __restrict__ q_idx, int q_row_st
 __device__ __forceinline__ void qsa_score_blocks_tc_cta(
     const uint16_t* __restrict__ q_idx_lane, int q_row_stride,
     const uint8_t* __restrict__ k_pool_fp8, int m, int q_heads, int compress_ratio, int64_t p0,
-    int lane_cap, int max_blocks, int b_base, int m_base, float* __restrict__ scores_lane) {
+    int lane_cap, int max_blocks, bool committed_only, int b_base, int m_base,
+    float* __restrict__ scores_lane) {
     __shared__ __align__(128) uint16_t s_k[k_score_tc_bn * k_qsa_head_dim];
     __shared__ __align__(128) uint16_t s_q[2][k_score_tc_bm * k_qsa_head_dim];
 
@@ -1615,8 +1613,8 @@ __device__ __forceinline__ void qsa_score_blocks_tc_cta(
     const int t4 = lane & 3;
 
     const int m_end = m_base + k_score_tc_bm < m ? (m_base + k_score_tc_bm) : m;
-    const int64_t n_vis_max = (p0 + m_end) / compress_ratio;
-    const int n_blocks_max = n_vis_max < lane_cap ? static_cast<int>(n_vis_max) : lane_cap;
+    const int n_vis_max = qsa_committed_blocks(p0, m_end - 1, compress_ratio, committed_only);
+    const int n_blocks_max = n_vis_max < lane_cap ? n_vis_max : lane_cap;
     if (b_base >= n_blocks_max) return;
 
     stage_qsa_q_head_strided(s_q[0], q_idx_lane, q_row_stride, m_base, m, 0, tid);
@@ -1685,8 +1683,8 @@ __device__ __forceinline__ void qsa_score_blocks_tc_cta(
     for (int r = 0; r < 2; ++r) {
         const int mi = m_base + gid + r * 8;
         if (mi < m) {
-            const int64_t nv = (p0 + mi + 1) / compress_ratio;
-            n_blocks_r[r] = nv < lane_cap ? static_cast<int>(nv) : lane_cap;
+            const int nv = qsa_committed_blocks(p0, mi, compress_ratio, committed_only);
+            n_blocks_r[r] = nv < lane_cap ? nv : lane_cap;
         } else {
             n_blocks_r[r] = 0;
         }
@@ -1710,6 +1708,7 @@ __device__ __forceinline__ void qsa_score_blocks_tc_cta(
 __global__ void __launch_bounds__(k_score_tc_nt, 4)
 qsa_score_blocks_tc_batched_kernel(const uint16_t* __restrict__ q_idx, int q_row_stride,
                                    int m_stride, int q_heads, int compress_ratio, int max_blocks,
+                                   bool committed_only,
                                    const AttnLaneControl* __restrict__ lanes_dev,
                                    const AttnSlotPointers* __restrict__ slots_dev, void* scratch,
                                    std::size_t lane_scratch_bytes) {
@@ -1734,13 +1733,14 @@ qsa_score_blocks_tc_batched_kernel(const uint16_t* __restrict__ q_idx, int q_row
         static_cast<char*>(scratch) + static_cast<std::size_t>(lane_b) * lane_scratch_bytes);
 
     qsa_score_blocks_tc_cta(q_idx_lane, q_row_stride, k_pool_fp8, m_lane, q_heads, compress_ratio,
-                            ctrl.pos0, lane_cap, max_blocks, b_base, m_base, scores_lane);
+                            ctrl.pos0, lane_cap, max_blocks, committed_only, b_base, m_base,
+                            scores_lane);
 }
 
 __global__ void __launch_bounds__(k_topk_nt, 4)
 qsa_select_topk_batched_kernel(const void* __restrict__ scratch, std::size_t lane_scratch_bytes,
                                int m_stride, int compress_ratio, int top_blocks, int max_blocks,
-                               const AttnLaneControl* __restrict__ lanes_dev,
+                               bool committed_only, const AttnLaneControl* __restrict__ lanes_dev,
                                int32_t* __restrict__ selected_blocks,
                                int32_t* __restrict__ selected_counts) {
     __shared__ __align__(16) TopkShared s_buf;
@@ -1767,9 +1767,8 @@ qsa_select_topk_batched_kernel(const void* __restrict__ scratch, std::size_t lan
 
     const int lane_cap =
         (ctrl.qsa_blocks > 0 && ctrl.qsa_blocks < max_blocks) ? ctrl.qsa_blocks : max_blocks;
-    const int64_t n_vis = (ctrl.pos0 + mi + 1) / compress_ratio;
-    const int n_blocks =
-        n_vis <= 0 ? 0 : (n_vis < lane_cap ? static_cast<int>(n_vis) : lane_cap);
+    const int n_vis = qsa_committed_blocks(ctrl.pos0, mi, compress_ratio, committed_only);
+    const int n_blocks = n_vis <= 0 ? 0 : (n_vis < lane_cap ? n_vis : lane_cap);
     const int k = n_blocks < top_blocks ? n_blocks : top_blocks;
     if (tid == 0 && selected_counts != nullptr) selected_counts[global_row] = k > 0 ? k : 0;
 
@@ -1792,7 +1791,7 @@ __global__ void __launch_bounds__(k_topk_nt, 4)
 qsa_select_topk_stage1_batched_kernel(void* scratch, std::size_t lane_scratch_bytes,
                                       std::size_t aligned_scores_bytes, std::size_t topk_half,
                                       int m_stride, int compress_ratio, int top_blocks,
-                                      int max_blocks, int max_splits,
+                                      int max_blocks, bool committed_only, int max_splits,
                                       const AttnLaneControl* __restrict__ lanes_dev,
                                       int32_t* __restrict__ selected_blocks,
                                       int32_t* __restrict__ selected_counts) {
@@ -1824,9 +1823,8 @@ qsa_select_topk_stage1_batched_kernel(void* scratch, std::size_t lane_scratch_by
 
     const int lane_cap =
         (ctrl.qsa_blocks > 0 && ctrl.qsa_blocks < max_blocks) ? ctrl.qsa_blocks : max_blocks;
-    const int64_t n_vis = (ctrl.pos0 + mi + 1) / compress_ratio;
-    const int n_blocks =
-        n_vis <= 0 ? 0 : (n_vis < lane_cap ? static_cast<int>(n_vis) : lane_cap);
+    const int n_vis = qsa_committed_blocks(ctrl.pos0, mi, compress_ratio, committed_only);
+    const int n_blocks = n_vis <= 0 ? 0 : (n_vis < lane_cap ? n_vis : lane_cap);
     const int eff_splits = compute_topk_eff_splits(n_blocks, top_blocks, max_splits);
     if (split_idx >= eff_splits) return;
 
@@ -1876,7 +1874,7 @@ qsa_select_topk_stage2_batched_kernel(const void* __restrict__ scratch,
                                       std::size_t lane_scratch_bytes,
                                       std::size_t aligned_scores_bytes, std::size_t topk_half,
                                       int m_stride, int compress_ratio, int top_blocks,
-                                      int max_blocks, int max_splits,
+                                      int max_blocks, bool committed_only, int max_splits,
                                       const AttnLaneControl* __restrict__ lanes_dev,
                                       int32_t* __restrict__ selected_blocks,
                                       int32_t* __restrict__ selected_counts) {
@@ -1898,9 +1896,8 @@ qsa_select_topk_stage2_batched_kernel(const void* __restrict__ scratch,
 
     const int lane_cap =
         (ctrl.qsa_blocks > 0 && ctrl.qsa_blocks < max_blocks) ? ctrl.qsa_blocks : max_blocks;
-    const int64_t n_vis = (ctrl.pos0 + mi + 1) / compress_ratio;
-    const int n_blocks =
-        n_vis <= 0 ? 0 : (n_vis < lane_cap ? static_cast<int>(n_vis) : lane_cap);
+    const int n_vis = qsa_committed_blocks(ctrl.pos0, mi, compress_ratio, committed_only);
+    const int n_blocks = n_vis <= 0 ? 0 : (n_vis < lane_cap ? n_vis : lane_cap);
     const int eff_splits = compute_topk_eff_splits(n_blocks, top_blocks, max_splits);
     if (eff_splits <= 1) return;
 
@@ -2007,13 +2004,14 @@ void qsa_select_topk(const QsaSelectTopk& args, Stream stream) {
             const dim3 grid1(static_cast<unsigned>(max_splits), static_cast<unsigned>(args.m));
             qsa_select_topk_stage1_kernel<<<grid1, k_topk_nt, 0, s>>>(
                 args.scores, args.compress_ratio, args.top_blocks, args.pos0, args.pos_dev,
-                args.max_blocks, max_splits, sv.keys, sv.idxs, args.selected_blocks,
-                args.selected_counts);
+                args.max_blocks, args.committed_only, max_splits, sv.keys, sv.idxs,
+                args.selected_blocks, args.selected_counts);
             CUDA_CHECK(cudaGetLastError());
 
             qsa_select_topk_stage2_kernel<<<static_cast<unsigned>(args.m), k_topk_nt, 0, s>>>(
                 sv.keys, sv.idxs, args.compress_ratio, args.top_blocks, args.pos0, args.pos_dev,
-                args.max_blocks, max_splits, args.selected_blocks, args.selected_counts);
+                args.max_blocks, args.committed_only, max_splits, args.selected_blocks,
+                args.selected_counts);
             CUDA_CHECK(cudaGetLastError());
             return;
         }
@@ -2023,7 +2021,7 @@ void qsa_select_topk(const QsaSelectTopk& args, Stream stream) {
 
     qsa_select_topk_kernel<<<static_cast<unsigned>(args.m), k_topk_nt, 0, s>>>(
         args.scores, args.compress_ratio, args.top_blocks, args.pos0, args.pos_dev, args.max_blocks,
-        args.selected_blocks, args.selected_counts);
+        args.committed_only, args.selected_blocks, args.selected_counts);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -2045,7 +2043,7 @@ void qsa_index_select(const QsaIndexSelect& args, Stream stream) {
     const int max_blocks =
         args.max_blocks > 0
             ? args.max_blocks
-            : static_cast<int>((args.pos0 + args.m) / args.compress_ratio);
+            : qsa_committed_blocks(args.pos0, args.m - 1, args.compress_ratio, args.committed_only);
     auto s = static_cast<cudaStream_t>(stream);
     const int hinted_blocks =
         (args.max_blocks_hint > 0 && args.max_blocks_hint < max_blocks) ? args.max_blocks_hint
@@ -2053,8 +2051,9 @@ void qsa_index_select(const QsaIndexSelect& args, Stream stream) {
     const int grid_blocks =
         args.pos_dev != nullptr
             ? hinted_blocks
-            : std::min<int>(max_blocks,
-                            static_cast<int>((args.pos0 + args.m) / args.compress_ratio));
+            : std::min<int>(max_blocks, qsa_committed_blocks(args.pos0, args.m - 1,
+                                                             args.compress_ratio,
+                                                             args.committed_only));
     SEPPIA_CHECK(args.pos_dev != nullptr || args.max_blocks_hint == 0 ||
                      args.max_blocks_hint >= grid_blocks,
                  "qsa_index_select: max_blocks_hint < visible blocks");
@@ -2062,9 +2061,10 @@ void qsa_index_select(const QsaIndexSelect& args, Stream stream) {
     const std::size_t u16_bytes =
         static_cast<std::size_t>(args.m) * qsa_prefill_u16_row_bytes(max_blocks);
     const bool aligned_u16_ws = (reinterpret_cast<std::uintptr_t>(args.scratch) & 15u) == 0u;
-    if (args.m >= k_qsa_u16_min_m && args.q_heads <= k_qsa_u16_max_q_heads &&
-        top_blocks <= k_qsa_u16_max_top_blocks && max_blocks > 0 && args.scratch != nullptr &&
-        aligned_u16_ws && args.scratch_bytes >= u16_bytes) {
+    if (!args.committed_only && args.m >= k_qsa_u16_min_m &&
+        args.q_heads <= k_qsa_u16_max_q_heads && top_blocks <= k_qsa_u16_max_top_blocks &&
+        max_blocks > 0 && args.scratch != nullptr && aligned_u16_ws &&
+        args.scratch_bytes >= u16_bytes) {
         qsa_u16::launch_qsa_prefill_u16_impl(args, max_blocks, grid_blocks, top_blocks, s);
         return;
     }
@@ -2082,7 +2082,8 @@ void qsa_index_select(const QsaIndexSelect& args, Stream stream) {
                 static_cast<unsigned>((args.m + k_score_tc_bm - 1) / k_score_tc_bm));
             qsa_score_blocks_tc_kernel<<<grid, k_score_tc_nt, 0, s>>>(
                 static_cast<const uint16_t*>(args.q_idx), args.k_pool_fp8, args.m, args.q_heads,
-                args.compress_ratio, args.pos0, args.pos_dev, max_blocks, scores);
+                args.compress_ratio, args.pos0, args.pos_dev, max_blocks, args.committed_only,
+                scores);
         } else {
             const dim3 grid(
                 static_cast<unsigned>((grid_blocks + k_score_blocks_per_cta - 1) /
@@ -2090,7 +2091,8 @@ void qsa_index_select(const QsaIndexSelect& args, Stream stream) {
                 static_cast<unsigned>(args.m));
             qsa_score_blocks_kernel<<<grid, k_score_nt, 0, s>>>(
                 static_cast<const uint16_t*>(args.q_idx), args.k_pool_fp8, args.q_heads,
-                args.compress_ratio, args.pos0, args.pos_dev, max_blocks, scores);
+                args.compress_ratio, args.pos0, args.pos_dev, max_blocks, args.committed_only,
+                scores);
         }
         CUDA_CHECK(cudaGetLastError());
     }
@@ -2119,6 +2121,7 @@ void qsa_index_select(const QsaIndexSelect& args, Stream stream) {
     topk.selected_counts = args.selected_counts;
     topk.topk_scratch = topk_ws;
     topk.topk_scratch_bytes = topk_ws_bytes;
+    topk.committed_only = args.committed_only;
     qsa_select_topk(topk, stream);
 }
 
@@ -2346,16 +2349,16 @@ void qsa_index_select_batched(const QsaIndexSelectBatched& args, Stream stream) 
                 static_cast<unsigned>(args.b_bucket));
             qsa_score_blocks_tc_batched_kernel<<<grid, k_score_tc_nt, 0, s>>>(
                 static_cast<const uint16_t*>(args.q_idx), q_rs, args.m_stride, args.q_heads,
-                args.compress_ratio, max_blocks, args.lanes_dev, args.slots_dev, args.scratch,
-                lane_scratch_bytes);
+                args.compress_ratio, max_blocks, args.committed_only, args.lanes_dev,
+                args.slots_dev, args.scratch, lane_scratch_bytes);
         } else {
             const dim3 grid(
                 static_cast<unsigned>(math::ceil_div(max_blocks, k_score_blocks_per_cta)),
                 static_cast<unsigned>(args.m_stride), static_cast<unsigned>(args.b_bucket));
             qsa_score_blocks_batched_kernel<<<grid, k_score_nt, 0, s>>>(
                 static_cast<const uint16_t*>(args.q_idx), q_rs, args.q_heads, args.compress_ratio,
-                args.m_stride, max_blocks, args.lanes_dev, args.slots_dev, args.scratch,
-                lane_scratch_bytes);
+                args.m_stride, max_blocks, args.committed_only, args.lanes_dev, args.slots_dev,
+                args.scratch, lane_scratch_bytes);
         }
         CUDA_CHECK(cudaGetLastError());
     }
@@ -2379,16 +2382,16 @@ void qsa_index_select_batched(const QsaIndexSelectBatched& args, Stream stream) 
                              static_cast<unsigned>(args.b_bucket));
             qsa_select_topk_stage1_batched_kernel<<<grid1, k_topk_nt, 0, s>>>(
                 args.scratch, lane_scratch_bytes, aligned_scores, topk_half, args.m_stride,
-                args.compress_ratio, top_blocks, max_blocks, max_splits, args.lanes_dev,
-                args.selected_blocks, args.selected_counts);
+                args.compress_ratio, top_blocks, max_blocks, args.committed_only, max_splits,
+                args.lanes_dev, args.selected_blocks, args.selected_counts);
             CUDA_CHECK(cudaGetLastError());
 
             const dim3 grid2(static_cast<unsigned>(args.m_stride),
                              static_cast<unsigned>(args.b_bucket));
             qsa_select_topk_stage2_batched_kernel<<<grid2, k_topk_nt, 0, s>>>(
                 args.scratch, lane_scratch_bytes, aligned_scores, topk_half, args.m_stride,
-                args.compress_ratio, top_blocks, max_blocks, max_splits, args.lanes_dev,
-                args.selected_blocks, args.selected_counts);
+                args.compress_ratio, top_blocks, max_blocks, args.committed_only, max_splits,
+                args.lanes_dev, args.selected_blocks, args.selected_counts);
             CUDA_CHECK(cudaGetLastError());
             return;
         }
@@ -2400,7 +2403,8 @@ void qsa_index_select_batched(const QsaIndexSelectBatched& args, Stream stream) 
                            static_cast<unsigned>(args.b_bucket));
     qsa_select_topk_batched_kernel<<<grid_single, k_topk_nt, 0, s>>>(
         args.scratch, lane_scratch_bytes, args.m_stride, args.compress_ratio, top_blocks,
-        max_blocks, args.lanes_dev, args.selected_blocks, args.selected_counts);
+        max_blocks, args.committed_only, args.lanes_dev, args.selected_blocks,
+        args.selected_counts);
     CUDA_CHECK(cudaGetLastError());
 }
 

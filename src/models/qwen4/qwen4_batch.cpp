@@ -1770,7 +1770,7 @@ bool Qwen4Runtime::try_step_batch_tree(std::span<const int> run_slots,
             const int pos0 = round_pos_arr[bu];
             const int rope_pos0 = rope_pos_arr[bu];
             const int end_pos = pos0 + mv;
-            const int qsa_blocks = math::ceil_div(end_pos, idx_ratio);
+            const int qsa_blocks = kernels::attn::qsa_committed_blocks(pos0, 0, idx_ratio, true);
             int eff_splits = 1;
             if (batch_sparse) {
                 const int eff_keys =

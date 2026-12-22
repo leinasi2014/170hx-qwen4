@@ -5774,6 +5774,281 @@ void test_gqa_tree_decode_and_compact(const GpuContext& gpu) {
     }
 }
 
+void test_gqa_seal4_m1_sparse_tree_deferred_qsa(const GpuContext& gpu) {
+    SEPPIA_TEST_EQ(attn::qsa_committed_blocks(2051, 0, k_qsa_r, true), 512);
+    SEPPIA_TEST_EQ(attn::qsa_committed_blocks(2051, 0, k_qsa_r, false), 513);
+    SEPPIA_TEST_EQ(attn::qsa_committed_blocks(2051, 3, k_qsa_r, true), 512);
+    SEPPIA_TEST_EQ(attn::qsa_committed_blocks(2051, 3, k_qsa_r, false), 513);
+    SEPPIA_TEST_EQ(attn::qsa_committed_blocks(2052, 0, k_qsa_r, true), 513);
+    SEPPIA_TEST_EQ(attn::qsa_committed_blocks(2052, 0, k_qsa_r, false), 513);
+
+    Rng rng(1501);
+    const attn::GqaShape shape{.q_heads = k_hq, .kv_heads = k_hkv, .head_dim = k_d};
+    constexpr int k_p0 = 2051;
+    constexpr int k_ctx = k_p0 + 1;
+    constexpr int k_committed = k_p0 / k_qsa_r;
+    constexpr int k_max_blocks = k_committed + 1;
+    constexpr int k_rotary = 64;
+    constexpr float k_theta = 10000000.0f;
+    constexpr float k_eps = 1e-6f;
+    const int gqa = shape.gqa();
+
+    auto k_all = randn_bf16(rng, static_cast<std::size_t>(k_ctx) * k_hkv * k_d, 0.45);
+    auto v_all = randn_bf16(rng, static_cast<std::size_t>(k_ctx) * k_hkv * k_d, 0.45);
+    const auto q_dec = randn_bf16(rng, static_cast<std::size_t>(k_hq) * k_d, 0.45);
+    for (int g = 0; g < k_hkv; ++g) {
+        const std::size_t k_off = (static_cast<std::size_t>(k_p0) * k_hkv + g) * k_d;
+        const std::size_t q_off = static_cast<std::size_t>(g * gqa) * k_d;
+        for (int d = 0; d < k_d; ++d) {
+            k_all[k_off + d] = round_bf16_f32(2.5f * q_dec[q_off + d]);
+            v_all[k_off + d] = round_bf16_f32(4.0f * v_all[k_off + d] + ((d & 1) ? 1.5f : -1.5f));
+        }
+    }
+
+    const auto k_idx_raw = randn_bf16(rng, static_cast<std::size_t>(k_p0) * k_qsa_d, 0.6);
+    const auto k_norm_w = randn(rng, k_qsa_d, 0.25, 1.0);
+    auto q_idx = randn_bf16(rng, static_cast<std::size_t>(k_qsa_hq) * k_qsa_d, 0.6);
+    for (float& x : q_idx) x = round_bf16_f32(std::abs(x) + 0.35f);
+
+    DeviceArray<uint16_t> d_k_idx_raw(to_bf16(k_idx_raw));
+    DeviceArray<float> d_k_norm_w(k_norm_w);
+    DeviceArray<float> d_k_tail(static_cast<std::size_t>(k_qsa_r) * k_qsa_d);
+    DeviceArray<uint8_t> d_k_pool_poison(static_cast<std::size_t>(k_max_blocks) * k_qsa_d);
+    DeviceArray<uint8_t> d_k_pool_clean(static_cast<std::size_t>(k_max_blocks) * k_qsa_d);
+
+    attn::QsaIndexAppend app{};
+    app.k_raw = d_k_idx_raw.get();
+    app.k_norm_weight = d_k_norm_w.get();
+    app.norm_eps = k_eps;
+    app.rotary_dim = k_rotary;
+    app.rope_theta = k_theta;
+    app.head_dim = k_qsa_d;
+    app.compress_ratio = k_qsa_r;
+    app.tokens = k_p0;
+    app.pos0 = 0;
+    app.k_raw_tail = d_k_tail.get();
+    app.k_pool_fp8 = d_k_pool_poison.get();
+    attn::qsa_index_append(app, gpu.stream.get());
+    gpu.sync();
+
+    auto h_pool_poison = d_k_pool_poison.download();
+    auto h_pool_clean = h_pool_poison;
+    std::fill_n(h_pool_poison.data() + static_cast<std::size_t>(k_committed) * k_qsa_d, k_qsa_d,
+                uint8_t{0x7Eu});
+    std::fill_n(h_pool_clean.data() + static_cast<std::size_t>(k_committed) * k_qsa_d, k_qsa_d,
+                uint8_t{0x00u});
+    d_k_pool_poison.upload(h_pool_poison);
+    d_k_pool_clean.upload(h_pool_clean);
+
+    DeviceArray<uint16_t> d_k_in(to_bf16(k_all));
+    DeviceArray<uint16_t> d_v_in(to_bf16(v_all));
+    DeviceArray<uint16_t> d_q_dec(to_bf16(q_dec));
+    DeviceArray<uint16_t> d_q_idx(to_bf16(q_idx));
+    DeviceArray<int64_t> d_pos(std::vector<int64_t>{k_p0});
+    DeviceArray<uint64_t> d_mask(std::vector<uint64_t>{1ULL});
+    DeviceArray<int32_t> d_depth(std::vector<int32_t>{0});
+
+    PackedKv kv_buf(kv::Format::seal4, k_ctx, k_hkv, k_d);
+    kv_buf.pack_all(gpu, kv::Format::seal4, d_k_in.get(), d_v_in.get(), k_ctx, shape);
+
+    const std::size_t dec_ws_b = attn::gqa_decode_scratch_bytes(1, shape);
+    DeviceArray<uint8_t> d_dec_ws(dec_ws_b);
+    DeviceArray<uint16_t> d_out_dense(static_cast<std::size_t>(k_hq) * k_d);
+    {
+        attn::GqaDecode dense_dec{};
+        dense_dec.q = d_q_dec.get();
+        dense_dec.m = 1;
+        dense_dec.format = kv::Format::seal4;
+        kv_buf.bind(dense_dec);
+        dense_dec.pos_dev = d_pos.get();
+        dense_dec.max_ctx_tokens = k_ctx;
+        dense_dec.scratch = d_dec_ws.get();
+        dense_dec.scratch_bytes = dec_ws_b;
+        dense_dec.out = d_out_dense.get();
+        dense_dec.shape = shape;
+        attn::gqa_decode(dense_dec, gpu.stream.get());
+        gpu.sync();
+    }
+    const auto got_dense = bf16_download(d_out_dense);
+
+    for (int budget : {2048, 1024}) {
+        const int top_blocks = budget / k_qsa_r;
+        const std::size_t sel_ws_b = attn::qsa_index_select_scratch_bytes(1, k_max_blocks);
+        DeviceArray<uint8_t> d_sel_ws(sel_ws_b);
+        DeviceArray<int32_t> d_sel_poison(top_blocks);
+        DeviceArray<int32_t> d_sel_clean(top_blocks);
+        DeviceArray<int32_t> d_cnt_poison(1);
+        DeviceArray<int32_t> d_cnt_clean(1);
+
+        attn::QsaIndexSelect sel{};
+        sel.q_idx = d_q_idx.get();
+        sel.k_pool_fp8 = d_k_pool_poison.get();
+        sel.m = 1;
+        sel.q_heads = k_qsa_hq;
+        sel.head_dim = k_qsa_d;
+        sel.compress_ratio = k_qsa_r;
+        sel.budget_tokens = budget;
+        sel.pos_dev = d_pos.get();
+        sel.max_blocks = k_max_blocks;
+        sel.scratch = d_sel_ws.get();
+        sel.scratch_bytes = sel_ws_b;
+        sel.selected_blocks = d_sel_poison.get();
+        sel.selected_counts = d_cnt_poison.get();
+        sel.committed_only = true;
+        attn::qsa_index_select(sel, gpu.stream.get());
+
+        sel.k_pool_fp8 = d_k_pool_clean.get();
+        sel.selected_blocks = d_sel_clean.get();
+        sel.selected_counts = d_cnt_clean.get();
+        attn::qsa_index_select(sel, gpu.stream.get());
+
+        DeviceArray<uint16_t> d_out_tree(static_cast<std::size_t>(k_hq) * k_d);
+        attn::GqaDecode tree_dec{};
+        tree_dec.q = d_q_dec.get();
+        tree_dec.m = 1;
+        tree_dec.format = kv::Format::seal4;
+        kv_buf.bind(tree_dec);
+        tree_dec.pos_dev = d_pos.get();
+        tree_dec.max_ctx_tokens = k_ctx;
+        tree_dec.selected_blocks = d_sel_poison.get();
+        tree_dec.top_blocks = top_blocks;
+        tree_dec.compress_ratio = k_qsa_r;
+        tree_dec.budget_tokens = budget;
+        tree_dec.scratch = d_dec_ws.get();
+        tree_dec.scratch_bytes = dec_ws_b;
+        tree_dec.out = d_out_tree.get();
+        tree_dec.shape = shape;
+        tree_dec.tree_ancestor_masks = d_mask.get();
+        tree_dec.tree_depths = d_depth.get();
+        attn::gqa_decode(tree_dec, gpu.stream.get());
+        gpu.sync();
+
+        const auto got_sel = d_sel_poison.download();
+        const auto ref_sel = d_sel_clean.download();
+        const auto got_cnt = d_cnt_poison.download();
+        const auto ref_cnt = d_cnt_clean.download();
+        SEPPIA_TEST_EQ(got_cnt[0], top_blocks);
+        SEPPIA_TEST_EQ(ref_cnt[0], top_blocks);
+        for (int i = 0; i < top_blocks; ++i) {
+            SEPPIA_TEST_CHECK(got_sel[static_cast<std::size_t>(i)] >= 0 &&
+                              got_sel[static_cast<std::size_t>(i)] < k_committed);
+            SEPPIA_TEST_EQ(got_sel[static_cast<std::size_t>(i)],
+                           ref_sel[static_cast<std::size_t>(i)]);
+        }
+
+        std::vector<std::vector<int>> ref_keys(1);
+        for (int i = 0; i < top_blocks; ++i) {
+            const int blk = got_sel[static_cast<std::size_t>(i)];
+            for (int r = 0; r < k_qsa_r; ++r) ref_keys[0].push_back(blk * k_qsa_r + r);
+        }
+        for (int t = k_committed * k_qsa_r; t < k_ctx; ++t) ref_keys[0].push_back(t);
+
+        const auto ref_cpu = cpu_gqa_ref(q_dec, k_all, v_all, nullptr, k_d, k_hq * k_d, 1, k_p0,
+                                         k_hq, k_hkv, k_d, &ref_keys);
+        const auto got_tree = bf16_download(d_out_tree);
+        const double rel = rel_l2_err(got_tree, ref_cpu);
+        const double cos = cosine_sim(got_tree, ref_cpu);
+        check_gqa_accuracy(kv::Format::seal4, rel, cos);
+        if (budget == 2048) {
+            const double dense_rel = rel_l2_err(got_tree, got_dense);
+            SEPPIA_TEST_CHECK(dense_rel < 5e-3);
+        }
+
+        constexpr int k_b = 2;
+        std::vector<attn::AttnLaneControl> h_lanes(k_b);
+        h_lanes[0] = attn::AttnLaneControl{
+            0, 1, k_p0, k_p0, 1, attn::qsa_committed_blocks(k_p0, 0, k_qsa_r, true), 2, 0};
+        h_lanes[1] = attn::AttnLaneControl{0, 0, 0, 0, 0, 0, 1, 0};
+        std::vector<attn::AttnSlotPointers> h_slots(1);
+        h_slots[0].k_cache = kv_buf.k_cache;
+        h_slots[0].v_cache = kv_buf.v_cache;
+        h_slots[0].aux_cache = kv_buf.aux_cache;
+        h_slots[0].k_sink = kv_buf.k_sink;
+        h_slots[0].v_sink = kv_buf.v_sink;
+        h_slots[0].k_win = kv_buf.k_win;
+        h_slots[0].v_win = kv_buf.v_win;
+        h_slots[0].qsa_pool_fp8 = d_k_pool_poison.get();
+
+        std::vector<float> h_q_idx_b(static_cast<std::size_t>(k_b) * k_qsa_hq * k_qsa_d, 0.0f);
+        std::copy(q_idx.begin(), q_idx.end(), h_q_idx_b.begin());
+        std::vector<float> h_q_b(static_cast<std::size_t>(k_b) * k_hq * k_d, 0.0f);
+        std::copy(q_dec.begin(), q_dec.end(), h_q_b.begin());
+        DeviceArray<uint16_t> d_q_idx_b(to_bf16(h_q_idx_b));
+        DeviceArray<uint16_t> d_q_b(to_bf16(h_q_b));
+        DeviceArray<attn::AttnLaneControl> d_lanes(h_lanes);
+        DeviceArray<attn::AttnSlotPointers> d_slots(h_slots);
+        DeviceArray<uint64_t> d_bmasks(std::vector<uint64_t>{1ULL, 1ULL});
+        DeviceArray<int32_t> d_bdepths(std::vector<int32_t>{0, 0});
+
+        const std::size_t bsel_ws_b =
+            attn::qsa_batch_index_select_scratch_bytes(k_b, 1, k_max_blocks);
+        DeviceArray<uint8_t> d_bsel_ws(bsel_ws_b);
+        DeviceArray<int32_t> d_bsel(static_cast<std::size_t>(k_b) * top_blocks);
+        DeviceArray<int32_t> d_bcnt(k_b);
+        attn::QsaIndexSelectBatched bsel{};
+        bsel.q_idx = d_q_idx_b.get();
+        bsel.b_bucket = k_b;
+        bsel.m_stride = 1;
+        bsel.q_heads = k_qsa_hq;
+        bsel.head_dim = k_qsa_d;
+        bsel.compress_ratio = k_qsa_r;
+        bsel.budget_tokens = budget;
+        bsel.max_qsa_blocks = k_max_blocks;
+        bsel.lanes_dev = d_lanes.get();
+        bsel.slots_dev = d_slots.get();
+        bsel.scratch = d_bsel_ws.get();
+        bsel.scratch_bytes = bsel_ws_b;
+        bsel.selected_blocks = d_bsel.get();
+        bsel.selected_counts = d_bcnt.get();
+        bsel.committed_only = true;
+        attn::qsa_index_select_batched(bsel, gpu.stream.get());
+
+        const std::size_t bdec_ws_b = attn::gqa_batch_decode_scratch_bytes(k_b, 1, shape);
+        DeviceArray<uint8_t> d_bdec_ws(bdec_ws_b);
+        DeviceArray<uint16_t> d_bout(static_cast<std::size_t>(k_b) * k_hq * k_d);
+        attn::GqaDecodeBatched bdec{};
+        bdec.q = d_q_b.get();
+        bdec.b_bucket = k_b;
+        bdec.m_stride = 1;
+        bdec.format = kv::Format::seal4;
+        bdec.lanes_dev = d_lanes.get();
+        bdec.slots_dev = d_slots.get();
+        bdec.max_ctx_tokens = k_ctx;
+        bdec.sparse_qsa = true;
+        bdec.selected_blocks = d_bsel.get();
+        bdec.top_blocks = top_blocks;
+        bdec.compress_ratio = k_qsa_r;
+        bdec.budget_tokens = budget;
+        bdec.max_splits = 2;
+        bdec.scratch = d_bdec_ws.get();
+        bdec.scratch_bytes = bdec_ws_b;
+        bdec.out = d_bout.get();
+        bdec.shape = shape;
+        bdec.tree_ancestor_masks = d_bmasks.get();
+        bdec.tree_depths = d_bdepths.get();
+        bdec.tree_stride = 1;
+        attn::gqa_decode_batched(bdec, gpu.stream.get());
+        gpu.sync();
+
+        const auto got_bsel = d_bsel.download();
+        const auto got_bcnt = d_bcnt.download();
+        SEPPIA_TEST_EQ(got_bcnt[0], top_blocks);
+        for (int i = 0; i < top_blocks; ++i) {
+            SEPPIA_TEST_EQ(got_bsel[static_cast<std::size_t>(i)],
+                           got_sel[static_cast<std::size_t>(i)]);
+        }
+        const auto got_bout_all = bf16_download(d_bout);
+        const std::vector<float> got_bout(got_bout_all.begin(),
+                                          got_bout_all.begin() + static_cast<std::ptrdiff_t>(k_hq * k_d));
+        const double brel = rel_l2_err(got_bout, ref_cpu);
+        const double bcos = cosine_sim(got_bout, ref_cpu);
+        check_gqa_accuracy(kv::Format::seal4, brel, bcos);
+        SEPPIA_TEST_CHECK(rel_l2_err(got_bout, got_tree) < 5e-3);
+        std::printf("  gqa_seal4_m1_sparse_tree_deferred p0=%d budget=%d: rel=%.5f cos=%.6f brel=%.5f\n",
+                    k_p0, budget, rel, cos, brel);
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -5850,6 +6125,7 @@ int main(int argc, char** argv) {
     test_qsa_prefill_u16_parity(gpu, 970);
     test_gqa_prefill_sparse_grouped_u8_parity(gpu, 980);
     test_gqa_tree_decode_and_compact(gpu);
+    test_gqa_seal4_m1_sparse_tree_deferred_qsa(gpu);
 
     std::printf("PASS: kernels_gqa_qsa\n");
     return 0;

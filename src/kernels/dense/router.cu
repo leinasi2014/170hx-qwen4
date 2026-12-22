@@ -519,7 +519,6 @@ router_softmax_256_mma_fused_kernel(const __nv_bfloat16* __restrict__ x,
             return;
         }
 
-        pdl_launch_dependents();
         if (warp < active_m) {
             const int live_rows =
                 active_rows_dev != nullptr ? load_gpu_relaxed_i32(active_rows_dev) : active_m;
@@ -534,6 +533,8 @@ router_softmax_256_mma_fused_kernel(const __nv_bfloat16* __restrict__ x,
                                          wts + static_cast<std::size_t>(warp) * 8);
             }
         }
+        __syncthreads();
+        pdl_launch_dependents();
     }
 }
 
