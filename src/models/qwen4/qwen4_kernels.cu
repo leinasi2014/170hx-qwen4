@@ -30,6 +30,10 @@ struct alignas(16) Bf16x8 {
 };
 static_assert(sizeof(Bf16x8) == 16 && alignof(Bf16x8) == 16);
 
+inline bool is_aligned_8(const void* p) noexcept {
+    return (reinterpret_cast<std::uintptr_t>(p) & 7u) == 0u;
+}
+
 inline bool is_aligned_16(const void* p) noexcept {
     return (reinterpret_cast<std::uintptr_t>(p) & 15u) == 0u;
 }
@@ -2270,6 +2274,482 @@ qsa_idx_prep_bf16_batched_kernel(const __nv_bfloat16* qk_src, int src_row_stride
                                           neg_2_log_theta_over_d, pos, true, smem, s_rot);
 }
 
+template <int k_head_dim>
+__device__ __forceinline__ void copy_head_warp(const __nv_bfloat16* src, __nv_bfloat16* dst,
+                                               int lane) {
+    static_assert(k_head_dim == 128 || k_head_dim == 256);
+    constexpr int k_chunks = k_head_dim / 64;
+#pragma unroll
+    for (int c = 0; c < k_chunks; ++c) {
+        *reinterpret_cast<uint32_t*>(dst + c * 64 + 2 * lane) =
+            *reinterpret_cast<const uint32_t*>(src + c * 64 + 2 * lane);
+    }
+}
+
+template <int k_head_dim>
+__device__ __forceinline__ void zero_head_warp(__nv_bfloat16* dst, int lane) {
+    static_assert(k_head_dim == 128 || k_head_dim == 256);
+    constexpr int k_chunks = k_head_dim / 64;
+#pragma unroll
+    for (int c = 0; c < k_chunks; ++c) {
+        *reinterpret_cast<uint32_t*>(dst + c * 64 + 2 * lane) = 0u;
+    }
+}
+
+template <int k_head_dim, int k_rotary_mode>
+__device__ __forceinline__ void rmsnorm_neox_rope_warp(
+    const __nv_bfloat16* src, const float* __restrict__ norm_w, __nv_bfloat16* dst, float eps,
+    float neg_2_log_theta_over_d, int64_t pos, int lane) {
+    static_assert((k_head_dim == 128 &&
+                   (k_rotary_mode == 0 || k_rotary_mode == 64 || k_rotary_mode == 128)) ||
+                  (k_head_dim == 256 && (k_rotary_mode == 0 || k_rotary_mode == 64)));
+    constexpr int k_chunks = k_head_dim / 64;
+    float f[2 * k_chunks];
+    float ss_loc = 0.0f;
+#pragma unroll
+    for (int c = 0; c < k_chunks; ++c) {
+        const uint32_t raw = *reinterpret_cast<const uint32_t*>(src + c * 64 + 2 * lane);
+        const float f0 = seppia::kernels::bf16_lo_to_f32(raw);
+        const float f1 = seppia::kernels::bf16_hi_to_f32(raw);
+        f[2 * c + 0] = f0;
+        f[2 * c + 1] = f1;
+        ss_loc = fmaf(f0, f0, fmaf(f1, f1, ss_loc));
+    }
+    const float ss = seppia::kernels::warp_reduce_sum(ss_loc);
+    const float inv_rms = rsqrtf(ss * (1.0f / static_cast<float>(k_head_dim)) + eps);
+
+    uint32_t out[k_chunks];
+#pragma unroll
+    for (int c = 0; c < k_chunks; ++c) {
+        const float2 w = (norm_w != nullptr)
+                             ? *reinterpret_cast<const float2*>(norm_w + c * 64 + 2 * lane)
+                             : make_float2(1.0f, 1.0f);
+        out[c] = seppia::kernels::pack_bf16x2(f[2 * c + 0] * inv_rms * w.x,
+                                              f[2 * c + 1] * inv_rms * w.y);
+    }
+
+    if constexpr (k_rotary_mode == 128) {
+        float s0 = 0.0f, c0 = 0.0f, s1 = 0.0f, c1 = 0.0f;
+        rope_sincos_cody_waite(2 * lane, pos, neg_2_log_theta_over_d, s0, c0);
+        rope_sincos_cody_waite(2 * lane + 1, pos, neg_2_log_theta_over_d, s1, c1);
+        const float xa0 = seppia::kernels::bf16_lo_to_f32(out[0]);
+        const float xa1 = seppia::kernels::bf16_hi_to_f32(out[0]);
+        const float xb0 = seppia::kernels::bf16_lo_to_f32(out[1]);
+        const float xb1 = seppia::kernels::bf16_hi_to_f32(out[1]);
+        out[0] = seppia::kernels::pack_bf16x2(fmaf(xa0, c0, -xb0 * s0), fmaf(xa1, c1, -xb1 * s1));
+        out[1] = seppia::kernels::pack_bf16x2(fmaf(xa0, s0, xb0 * c0), fmaf(xa1, s1, xb1 * c1));
+    } else if constexpr (k_rotary_mode == 64) {
+        const uint32_t my_bits = out[0];
+        const uint32_t peer_bits = __shfl_xor_sync(0xFFFFFFFFu, my_bits, 16);
+        const bool is_hi = (lane >= 16);
+        const int p0 = 2 * (lane & 15);
+        float s0 = 0.0f, c0 = 0.0f, s1 = 0.0f, c1 = 0.0f;
+        rope_sincos_cody_waite(p0, pos, neg_2_log_theta_over_d, s0, c0);
+        rope_sincos_cody_waite(p0 + 1, pos, neg_2_log_theta_over_d, s1, c1);
+        const uint32_t lo_bits = is_hi ? peer_bits : my_bits;
+        const uint32_t hi_bits = is_hi ? my_bits : peer_bits;
+        const float xa0 = seppia::kernels::bf16_lo_to_f32(lo_bits);
+        const float xa1 = seppia::kernels::bf16_hi_to_f32(lo_bits);
+        const float xb0 = seppia::kernels::bf16_lo_to_f32(hi_bits);
+        const float xb1 = seppia::kernels::bf16_hi_to_f32(hi_bits);
+        const float r0 = is_hi ? fmaf(xa0, s0, xb0 * c0) : fmaf(xa0, c0, -xb0 * s0);
+        const float r1 = is_hi ? fmaf(xa1, s1, xb1 * c1) : fmaf(xa1, c1, -xb1 * s1);
+        out[0] = seppia::kernels::pack_bf16x2(r0, r1);
+    } else {
+        (void)neg_2_log_theta_over_d;
+        (void)pos;
+    }
+
+#pragma unroll
+    for (int c = 0; c < k_chunks; ++c) {
+        *reinterpret_cast<uint32_t*>(dst + c * 64 + 2 * lane) = out[c];
+    }
+}
+
+template <int k_head_dim, int k_rotary_mode>
+__global__ void __launch_bounds__(128)
+qsa_qkv_prep_bf16_warp_kernel(const __nv_bfloat16* __restrict__ qg, int qg_row_stride,
+                              const __nv_bfloat16* k_src, int k_row_stride,
+                              const __nv_bfloat16* __restrict__ v_src, int v_row_stride,
+                              const float* __restrict__ q_norm_w,
+                              const float* __restrict__ k_norm_w,
+                              __nv_bfloat16* __restrict__ q_out, __nv_bfloat16* k_out,
+                              __nv_bfloat16* __restrict__ v_out, int q_heads, int kv_heads,
+                              int total_slots, int total_head_slots, float eps,
+                              float neg_2_log_theta_over_d, int64_t pos0,
+                              const int64_t* __restrict__ pos_dev) {
+    const int tid = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31;
+    const int head_slot = static_cast<int>(blockIdx.x) * 4 + (tid >> 5);
+    if (head_slot >= total_head_slots) return;
+
+    const int token = head_slot / total_slots;
+    const int slot = head_slot - token * total_slots;
+    if (slot >= q_heads + kv_heads) {
+        const int vh = slot - q_heads - kv_heads;
+        const __nv_bfloat16* const src = v_src + static_cast<std::size_t>(token) * v_row_stride +
+                                         static_cast<std::size_t>(vh) * k_head_dim;
+        __nv_bfloat16* const dst =
+            v_out + (static_cast<std::size_t>(token) * kv_heads + vh) * k_head_dim;
+        copy_head_warp<k_head_dim>(src, dst, lane);
+        return;
+    }
+
+    const bool is_q = (slot < q_heads);
+    const int kh = slot - q_heads;
+    const __nv_bfloat16* const src =
+        is_q ? (qg + static_cast<std::size_t>(token) * qg_row_stride +
+                static_cast<std::size_t>(slot) * (2 * k_head_dim))
+             : (k_src + static_cast<std::size_t>(token) * k_row_stride +
+                static_cast<std::size_t>(kh) * k_head_dim);
+    __nv_bfloat16* const dst =
+        is_q ? (q_out + (static_cast<std::size_t>(token) * q_heads + slot) * k_head_dim)
+             : (k_out + (static_cast<std::size_t>(token) * kv_heads + kh) * k_head_dim);
+    const float* const norm_w = is_q ? q_norm_w : k_norm_w;
+    int64_t pos = 0;
+    if constexpr (k_rotary_mode != 0) {
+        pos = pos_dev != nullptr ? (pos_dev[0] + token) : (pos0 + token);
+    } else {
+        (void)pos0;
+        (void)pos_dev;
+    }
+    rmsnorm_neox_rope_warp<k_head_dim, k_rotary_mode>(src, norm_w, dst, eps,
+                                                      neg_2_log_theta_over_d, pos, lane);
+}
+
+template <int k_head_dim, int k_rotary_mode>
+__global__ void __launch_bounds__(128)
+qsa_qkv_prep_bf16_batched_warp_kernel(const __nv_bfloat16* __restrict__ qg, int qg_row_stride,
+                                      const __nv_bfloat16* k_src, int k_row_stride,
+                                      const __nv_bfloat16* __restrict__ v_src, int v_row_stride,
+                                      const float* __restrict__ q_norm_w,
+                                      const float* __restrict__ k_norm_w,
+                                      __nv_bfloat16* __restrict__ q_out, __nv_bfloat16* k_out,
+                                      __nv_bfloat16* __restrict__ v_out,
+                                      const Qwen4BatchLaneDesc* __restrict__ lanes, int m_stride,
+                                      int q_heads, int kv_heads, int total_slots,
+                                      int total_head_slots, float eps,
+                                      float neg_2_log_theta_over_d) {
+    const int tid = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31;
+    const int head_slot = static_cast<int>(blockIdx.x) * 4 + (tid >> 5);
+    if (head_slot >= total_head_slots) return;
+
+    const int b = static_cast<int>(blockIdx.z);
+    const int m = head_slot / total_slots;
+    const int slot = head_slot - m * total_slots;
+    const int token = b * m_stride + m;
+    const Qwen4BatchLaneDesc desc = lanes[b];
+    const bool valid = (desc.active != 0) && (m < desc.m_valid);
+
+    if (slot >= q_heads + kv_heads) {
+        const int vh = slot - q_heads - kv_heads;
+        __nv_bfloat16* const dst =
+            v_out + (static_cast<std::size_t>(token) * kv_heads + vh) * k_head_dim;
+        if (!valid) {
+            zero_head_warp<k_head_dim>(dst, lane);
+            return;
+        }
+        const __nv_bfloat16* const src = v_src + static_cast<std::size_t>(token) * v_row_stride +
+                                         static_cast<std::size_t>(vh) * k_head_dim;
+        copy_head_warp<k_head_dim>(src, dst, lane);
+        return;
+    }
+
+    const bool is_q = (slot < q_heads);
+    const int kh = slot - q_heads;
+    __nv_bfloat16* const dst =
+        is_q ? (q_out + (static_cast<std::size_t>(token) * q_heads + slot) * k_head_dim)
+             : (k_out + (static_cast<std::size_t>(token) * kv_heads + kh) * k_head_dim);
+    if (!valid) {
+        zero_head_warp<k_head_dim>(dst, lane);
+        return;
+    }
+
+    const __nv_bfloat16* const src =
+        is_q ? (qg + static_cast<std::size_t>(token) * qg_row_stride +
+                static_cast<std::size_t>(slot) * (2 * k_head_dim))
+             : (k_src + static_cast<std::size_t>(token) * k_row_stride +
+                static_cast<std::size_t>(kh) * k_head_dim);
+    const float* const norm_w = is_q ? q_norm_w : k_norm_w;
+    const int64_t pos = (k_rotary_mode != 0) ? (desc.rope_pos + m) : 0;
+    rmsnorm_neox_rope_warp<k_head_dim, k_rotary_mode>(src, norm_w, dst, eps,
+                                                      neg_2_log_theta_over_d, pos, lane);
+}
+
+template <int k_rotary_mode>
+__global__ void __launch_bounds__(128)
+qsa_idx_prep_bf16_hd128_warp_kernel(const __nv_bfloat16* qk_src, int src_row_stride,
+                                    const float* __restrict__ q_norm_w, __nv_bfloat16* q_out,
+                                    __nv_bfloat16* __restrict__ k_out, int idx_q_heads,
+                                    int idx_kv_heads, int q_slots, int total_slots,
+                                    int total_head_slots, float eps, float neg_2_log_theta_over_d,
+                                    int64_t pos0, const int64_t* __restrict__ pos_dev) {
+    const int tid = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31;
+    const int head_slot = static_cast<int>(blockIdx.x) * 4 + (tid >> 5);
+    if (head_slot >= total_head_slots) return;
+
+    const int token = head_slot / total_slots;
+    const int slot = head_slot - token * total_slots;
+    if (slot >= q_slots) {
+        const int kh = slot - q_slots;
+        const __nv_bfloat16* const src = qk_src + static_cast<std::size_t>(token) * src_row_stride +
+                                         static_cast<std::size_t>(idx_q_heads + kh) * 128u;
+        __nv_bfloat16* const dst =
+            k_out + (static_cast<std::size_t>(token) * idx_kv_heads + kh) * 128u;
+        copy_head_warp<128>(src, dst, lane);
+        return;
+    }
+
+    const __nv_bfloat16* const src = qk_src + static_cast<std::size_t>(token) * src_row_stride +
+                                     static_cast<std::size_t>(slot) * 128u;
+    __nv_bfloat16* const dst = q_out + (static_cast<std::size_t>(token) * idx_q_heads + slot) * 128u;
+    int64_t pos = 0;
+    if constexpr (k_rotary_mode != 0) {
+        pos = pos_dev != nullptr ? (pos_dev[0] + token) : (pos0 + token);
+    } else {
+        (void)pos0;
+        (void)pos_dev;
+    }
+    rmsnorm_neox_rope_warp<128, k_rotary_mode>(src, q_norm_w, dst, eps, neg_2_log_theta_over_d, pos,
+                                               lane);
+}
+
+template <int k_rotary_mode>
+__global__ void __launch_bounds__(128)
+qsa_idx_prep_bf16_hd128_batched_warp_kernel(const __nv_bfloat16* qk_src, int src_row_stride,
+                                            const float* __restrict__ q_norm_w,
+                                            __nv_bfloat16* q_out,
+                                            __nv_bfloat16* __restrict__ k_out,
+                                            const Qwen4BatchLaneDesc* __restrict__ lanes,
+                                            int m_stride, int idx_q_heads, int idx_kv_heads,
+                                            int q_slots, int total_slots, int total_head_slots,
+                                            float eps, float neg_2_log_theta_over_d) {
+    const int tid = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31;
+    const int head_slot = static_cast<int>(blockIdx.x) * 4 + (tid >> 5);
+    if (head_slot >= total_head_slots) return;
+
+    const int b = static_cast<int>(blockIdx.z);
+    const int m = head_slot / total_slots;
+    const int slot = head_slot - m * total_slots;
+    const int token = b * m_stride + m;
+    const Qwen4BatchLaneDesc desc = lanes[b];
+    const bool valid = (desc.active != 0) && (m < desc.m_valid);
+
+    if (slot >= q_slots) {
+        const int kh = slot - q_slots;
+        __nv_bfloat16* const dst =
+            k_out + (static_cast<std::size_t>(token) * idx_kv_heads + kh) * 128u;
+        if (!valid) {
+            zero_head_warp<128>(dst, lane);
+            return;
+        }
+        const __nv_bfloat16* const src = qk_src + static_cast<std::size_t>(token) * src_row_stride +
+                                         static_cast<std::size_t>(idx_q_heads + kh) * 128u;
+        copy_head_warp<128>(src, dst, lane);
+        return;
+    }
+
+    __nv_bfloat16* const dst = q_out + (static_cast<std::size_t>(token) * idx_q_heads + slot) * 128u;
+    if (!valid) {
+        zero_head_warp<128>(dst, lane);
+        return;
+    }
+    const __nv_bfloat16* const src = qk_src + static_cast<std::size_t>(token) * src_row_stride +
+                                     static_cast<std::size_t>(slot) * 128u;
+    const int64_t pos = (k_rotary_mode != 0) ? (desc.pos0 + m) : 0;
+    rmsnorm_neox_rope_warp<128, k_rotary_mode>(src, q_norm_w, dst, eps, neg_2_log_theta_over_d, pos,
+                                               lane);
+}
+
+inline bool qsa_qkv_warp_supported(const __nv_bfloat16* qg, int qg_row_stride,
+                                   const __nv_bfloat16* k_src, int k_row_stride,
+                                   const __nv_bfloat16* v_src, int v_row_stride,
+                                   const float* q_norm_w, const float* k_norm_w,
+                                   const __nv_bfloat16* q_out, const __nv_bfloat16* k_out,
+                                   const __nv_bfloat16* v_out, bool copy_v, int head_dim,
+                                   int rot_mode) noexcept {
+    const bool shape_ok =
+        (head_dim == 128 && (rot_mode == 0 || rot_mode == 64 || rot_mode == 128)) ||
+        (head_dim == 256 && (rot_mode == 0 || rot_mode == 64));
+    return shape_ok && is_aligned_8(qg) && (qg_row_stride & 3) == 0 && is_aligned_8(k_src) &&
+           (k_row_stride & 3) == 0 && is_aligned_8(q_out) && is_aligned_8(k_out) &&
+           (q_norm_w == nullptr || is_aligned_8(q_norm_w)) &&
+           (k_norm_w == nullptr || is_aligned_8(k_norm_w)) &&
+           (!copy_v || (is_aligned_8(v_src) && (v_row_stride & 3) == 0 && is_aligned_8(v_out)));
+}
+
+inline bool qsa_idx_warp_supported(const __nv_bfloat16* qk_src, int src_row_stride,
+                                   const float* q_norm_w, const __nv_bfloat16* q_out,
+                                   const __nv_bfloat16* k_out, bool prepare_q, bool copy_k,
+                                   int head_dim, int rot_mode) noexcept {
+    return head_dim == 128 && (rot_mode == 0 || rot_mode == 64 || rot_mode == 128) &&
+           is_aligned_8(qk_src) && (src_row_stride & 3) == 0 &&
+           (q_norm_w == nullptr || is_aligned_8(q_norm_w)) &&
+           (!prepare_q || is_aligned_8(q_out)) && (!copy_k || is_aligned_8(k_out));
+}
+
+bool try_launch_qsa_qkv_prep_warp(const __nv_bfloat16* qg, int qg_row_stride,
+                                  const __nv_bfloat16* k_src, int k_row_stride,
+                                  const __nv_bfloat16* v_src, int v_row_stride,
+                                  const float* q_norm_w, const float* k_norm_w,
+                                  __nv_bfloat16* q_out, __nv_bfloat16* k_out, __nv_bfloat16* v_out,
+                                  bool copy_v, int tokens, int q_heads, int kv_heads,
+                                  int total_slots, int head_dim, int rot_mode, float eps,
+                                  float neg_2_log_theta_over_d, int64_t pos0,
+                                  const int64_t* pos_dev, cudaStream_t stream) {
+    if (!qsa_qkv_warp_supported(qg, qg_row_stride, k_src, k_row_stride, v_src, v_row_stride,
+                                q_norm_w, k_norm_w, q_out, k_out, v_out, copy_v, head_dim,
+                                rot_mode)) {
+        return false;
+    }
+    const int total_head_slots = tokens * total_slots;
+    const unsigned warp_grid = static_cast<unsigned>(math::ceil_div(total_head_slots, 4));
+    if (head_dim == 128) {
+        if (rot_mode == 128) {
+            qsa_qkv_prep_bf16_warp_kernel<128, 128><<<warp_grid, 128, 0, stream>>>(
+                qg, qg_row_stride, k_src, k_row_stride, v_src, v_row_stride, q_norm_w, k_norm_w,
+                q_out, k_out, v_out, q_heads, kv_heads, total_slots, total_head_slots, eps,
+                neg_2_log_theta_over_d, pos0, pos_dev);
+        } else if (rot_mode == 64) {
+            qsa_qkv_prep_bf16_warp_kernel<128, 64><<<warp_grid, 128, 0, stream>>>(
+                qg, qg_row_stride, k_src, k_row_stride, v_src, v_row_stride, q_norm_w, k_norm_w,
+                q_out, k_out, v_out, q_heads, kv_heads, total_slots, total_head_slots, eps,
+                neg_2_log_theta_over_d, pos0, pos_dev);
+        } else {
+            qsa_qkv_prep_bf16_warp_kernel<128, 0><<<warp_grid, 128, 0, stream>>>(
+                qg, qg_row_stride, k_src, k_row_stride, v_src, v_row_stride, q_norm_w, k_norm_w,
+                q_out, k_out, v_out, q_heads, kv_heads, total_slots, total_head_slots, eps,
+                neg_2_log_theta_over_d, pos0, pos_dev);
+        }
+    } else if (rot_mode == 64) {
+        qsa_qkv_prep_bf16_warp_kernel<256, 64><<<warp_grid, 128, 0, stream>>>(
+            qg, qg_row_stride, k_src, k_row_stride, v_src, v_row_stride, q_norm_w, k_norm_w, q_out,
+            k_out, v_out, q_heads, kv_heads, total_slots, total_head_slots, eps,
+            neg_2_log_theta_over_d, pos0, pos_dev);
+    } else {
+        qsa_qkv_prep_bf16_warp_kernel<256, 0><<<warp_grid, 128, 0, stream>>>(
+            qg, qg_row_stride, k_src, k_row_stride, v_src, v_row_stride, q_norm_w, k_norm_w, q_out,
+            k_out, v_out, q_heads, kv_heads, total_slots, total_head_slots, eps,
+            neg_2_log_theta_over_d, pos0, pos_dev);
+    }
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+}
+
+bool try_launch_qsa_qkv_prep_batched_warp(const __nv_bfloat16* qg, int qg_row_stride,
+                                          const __nv_bfloat16* k_src, int k_row_stride,
+                                          const __nv_bfloat16* v_src, int v_row_stride,
+                                          const float* q_norm_w, const float* k_norm_w,
+                                          __nv_bfloat16* q_out, __nv_bfloat16* k_out,
+                                          __nv_bfloat16* v_out, bool copy_v,
+                                          const Qwen4BatchLaneDesc* lanes_dev, int b_bucket,
+                                          int m_stride, int q_heads, int kv_heads, int total_slots,
+                                          int head_dim, int rot_mode, float eps,
+                                          float neg_2_log_theta_over_d, cudaStream_t stream) {
+    if (!qsa_qkv_warp_supported(qg, qg_row_stride, k_src, k_row_stride, v_src, v_row_stride,
+                                q_norm_w, k_norm_w, q_out, k_out, v_out, copy_v, head_dim,
+                                rot_mode)) {
+        return false;
+    }
+    const int total_head_slots = m_stride * total_slots;
+    const dim3 warp_grid(static_cast<unsigned>(math::ceil_div(total_head_slots, 4)), 1u,
+                         static_cast<unsigned>(b_bucket));
+    if (head_dim == 128) {
+        if (rot_mode == 128) {
+            qsa_qkv_prep_bf16_batched_warp_kernel<128, 128><<<warp_grid, 128, 0, stream>>>(
+                qg, qg_row_stride, k_src, k_row_stride, v_src, v_row_stride, q_norm_w, k_norm_w,
+                q_out, k_out, v_out, lanes_dev, m_stride, q_heads, kv_heads, total_slots,
+                total_head_slots, eps, neg_2_log_theta_over_d);
+        } else if (rot_mode == 64) {
+            qsa_qkv_prep_bf16_batched_warp_kernel<128, 64><<<warp_grid, 128, 0, stream>>>(
+                qg, qg_row_stride, k_src, k_row_stride, v_src, v_row_stride, q_norm_w, k_norm_w,
+                q_out, k_out, v_out, lanes_dev, m_stride, q_heads, kv_heads, total_slots,
+                total_head_slots, eps, neg_2_log_theta_over_d);
+        } else {
+            qsa_qkv_prep_bf16_batched_warp_kernel<128, 0><<<warp_grid, 128, 0, stream>>>(
+                qg, qg_row_stride, k_src, k_row_stride, v_src, v_row_stride, q_norm_w, k_norm_w,
+                q_out, k_out, v_out, lanes_dev, m_stride, q_heads, kv_heads, total_slots,
+                total_head_slots, eps, neg_2_log_theta_over_d);
+        }
+    } else if (rot_mode == 64) {
+        qsa_qkv_prep_bf16_batched_warp_kernel<256, 64><<<warp_grid, 128, 0, stream>>>(
+            qg, qg_row_stride, k_src, k_row_stride, v_src, v_row_stride, q_norm_w, k_norm_w, q_out,
+            k_out, v_out, lanes_dev, m_stride, q_heads, kv_heads, total_slots, total_head_slots,
+            eps, neg_2_log_theta_over_d);
+    } else {
+        qsa_qkv_prep_bf16_batched_warp_kernel<256, 0><<<warp_grid, 128, 0, stream>>>(
+            qg, qg_row_stride, k_src, k_row_stride, v_src, v_row_stride, q_norm_w, k_norm_w, q_out,
+            k_out, v_out, lanes_dev, m_stride, q_heads, kv_heads, total_slots, total_head_slots,
+            eps, neg_2_log_theta_over_d);
+    }
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+}
+
+bool try_launch_qsa_idx_prep_warp(const __nv_bfloat16* qk_src, int src_row_stride,
+                                  const float* q_norm_w, __nv_bfloat16* q_out, __nv_bfloat16* k_out,
+                                  bool prepare_q, bool copy_k, int tokens, int idx_q_heads,
+                                  int idx_kv_heads, int q_slots, int total_slots, int head_dim,
+                                  int rot_mode, float eps, float neg_2_log_theta_over_d,
+                                  int64_t pos0, const int64_t* pos_dev, cudaStream_t stream) {
+    if (!qsa_idx_warp_supported(qk_src, src_row_stride, q_norm_w, q_out, k_out, prepare_q, copy_k,
+                                head_dim, rot_mode)) {
+        return false;
+    }
+    const int total_head_slots = tokens * total_slots;
+    const unsigned warp_grid = static_cast<unsigned>(math::ceil_div(total_head_slots, 4));
+    if (rot_mode == 128) {
+        qsa_idx_prep_bf16_hd128_warp_kernel<128><<<warp_grid, 128, 0, stream>>>(
+            qk_src, src_row_stride, q_norm_w, q_out, k_out, idx_q_heads, idx_kv_heads, q_slots,
+            total_slots, total_head_slots, eps, neg_2_log_theta_over_d, pos0, pos_dev);
+    } else if (rot_mode == 64) {
+        qsa_idx_prep_bf16_hd128_warp_kernel<64><<<warp_grid, 128, 0, stream>>>(
+            qk_src, src_row_stride, q_norm_w, q_out, k_out, idx_q_heads, idx_kv_heads, q_slots,
+            total_slots, total_head_slots, eps, neg_2_log_theta_over_d, pos0, pos_dev);
+    } else {
+        qsa_idx_prep_bf16_hd128_warp_kernel<0><<<warp_grid, 128, 0, stream>>>(
+            qk_src, src_row_stride, q_norm_w, q_out, k_out, idx_q_heads, idx_kv_heads, q_slots,
+            total_slots, total_head_slots, eps, neg_2_log_theta_over_d, pos0, pos_dev);
+    }
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+}
+
+bool try_launch_qsa_idx_prep_batched_warp(const __nv_bfloat16* qk_src, int src_row_stride,
+                                          const float* q_norm_w, __nv_bfloat16* q_out,
+                                          __nv_bfloat16* k_out, bool prepare_q, bool copy_k,
+                                          const Qwen4BatchLaneDesc* lanes_dev, int b_bucket,
+                                          int m_stride, int idx_q_heads, int idx_kv_heads,
+                                          int q_slots, int total_slots, int head_dim, int rot_mode,
+                                          float eps, float neg_2_log_theta_over_d,
+                                          cudaStream_t stream) {
+    if (!qsa_idx_warp_supported(qk_src, src_row_stride, q_norm_w, q_out, k_out, prepare_q, copy_k,
+                                head_dim, rot_mode)) {
+        return false;
+    }
+    const int total_head_slots = m_stride * total_slots;
+    const dim3 warp_grid(static_cast<unsigned>(math::ceil_div(total_head_slots, 4)), 1u,
+                         static_cast<unsigned>(b_bucket));
+    if (rot_mode == 128) {
+        qsa_idx_prep_bf16_hd128_batched_warp_kernel<128><<<warp_grid, 128, 0, stream>>>(
+            qk_src, src_row_stride, q_norm_w, q_out, k_out, lanes_dev, m_stride, idx_q_heads,
+            idx_kv_heads, q_slots, total_slots, total_head_slots, eps, neg_2_log_theta_over_d);
+    } else if (rot_mode == 64) {
+        qsa_idx_prep_bf16_hd128_batched_warp_kernel<64><<<warp_grid, 128, 0, stream>>>(
+            qk_src, src_row_stride, q_norm_w, q_out, k_out, lanes_dev, m_stride, idx_q_heads,
+            idx_kv_heads, q_slots, total_slots, total_head_slots, eps, neg_2_log_theta_over_d);
+    } else {
+        qsa_idx_prep_bf16_hd128_batched_warp_kernel<0><<<warp_grid, 128, 0, stream>>>(
+            qk_src, src_row_stride, q_norm_w, q_out, k_out, lanes_dev, m_stride, idx_q_heads,
+            idx_kv_heads, q_slots, total_slots, total_head_slots, eps, neg_2_log_theta_over_d);
+    }
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+}
+
 constexpr int k_gdn_prefill_tile_t = 32;
 constexpr int k_gdn_decode_max_tokens = 16;
 
@@ -3587,11 +4067,19 @@ void qsa_qkv_prep_bf16(const __nv_bfloat16* qg, int qg_row_stride, const __nv_bf
                  "qwen4::qsa_qkv_prep_bf16: invalid rope_theta");
     const bool copy_v = (v_out != nullptr && v_src != nullptr && v_out != v_src);
     const int total_slots = q_heads + kv_heads + (copy_v ? kv_heads : 0);
+    if (total_slots <= 0) return;
+    const bool do_rope = apply_rope && (rotary_dim > 0);
     const float neg_2_log_theta_over_d =
-        (apply_rope && rotary_dim > 0)
-            ? static_cast<float>(-2.0 * std::log(static_cast<double>(rope_theta)) /
-                                 static_cast<double>(rotary_dim))
-            : 0.0f;
+        do_rope ? static_cast<float>(-2.0 * std::log(static_cast<double>(rope_theta)) /
+                                     static_cast<double>(rotary_dim))
+                : 0.0f;
+    const int rot_mode = do_rope ? rotary_dim : 0;
+    if (try_launch_qsa_qkv_prep_warp(qg, qg_row_stride, k_src, k_row_stride, v_src, v_row_stride,
+                                     q_norm_w, k_norm_w, q_out, k_out, v_out, copy_v, tokens,
+                                     q_heads, kv_heads, total_slots, head_dim, rot_mode, eps,
+                                     neg_2_log_theta_over_d, pos0, pos_dev, stream)) {
+        return;
+    }
     const unsigned grid = static_cast<unsigned>(tokens * total_slots);
     qsa_qkv_prep_bf16_kernel<<<grid, k_threads, 0, stream>>>(
         qg, qg_row_stride, k_src, k_row_stride, v_src, v_row_stride, q_norm_w, k_norm_w, q_out,
@@ -3618,11 +4106,18 @@ void qsa_idx_prep_bf16(const __nv_bfloat16* qk_src, int src_row_stride, const fl
                  "qwen4::qsa_idx_prep_bf16: invalid head_dim or rotary_dim");
     SEPPIA_CHECK(!prepare_q || rotary_dim == 0 || rope_theta > 1.0f,
                  "qwen4::qsa_idx_prep_bf16: invalid rope_theta");
+    const bool do_rope = prepare_q && (rotary_dim > 0);
     const float neg_2_log_theta_over_d =
-        (prepare_q && rotary_dim > 0)
-            ? static_cast<float>(-2.0 * std::log(static_cast<double>(rope_theta)) /
-                                 static_cast<double>(rotary_dim))
-            : 0.0f;
+        do_rope ? static_cast<float>(-2.0 * std::log(static_cast<double>(rope_theta)) /
+                                     static_cast<double>(rotary_dim))
+                : 0.0f;
+    const int rot_mode = do_rope ? rotary_dim : 0;
+    if (try_launch_qsa_idx_prep_warp(qk_src, src_row_stride, q_norm_w, q_out, k_out, prepare_q,
+                                     copy_k, tokens, idx_q_heads, idx_kv_heads, q_slots,
+                                     total_slots, head_dim, rot_mode, eps, neg_2_log_theta_over_d,
+                                     pos0, pos_dev, stream)) {
+        return;
+    }
     const unsigned grid = static_cast<unsigned>(tokens * total_slots);
     qsa_idx_prep_bf16_kernel<<<grid, k_idx_threads, 0, stream>>>(
         qk_src, src_row_stride, q_norm_w, q_out, k_out, idx_q_heads, idx_kv_heads, q_slots,
@@ -3753,11 +4248,20 @@ void qsa_qkv_prep_bf16_batched(const __nv_bfloat16* qg, int qg_row_stride,
                  "qwen4::qsa_qkv_prep_bf16_batched: invalid rope_theta");
     const bool copy_v = (v_out != nullptr && v_src != nullptr && v_out != v_src);
     const int total_slots = q_heads + kv_heads + (copy_v ? kv_heads : 0);
+    if (total_slots <= 0) return;
+    const bool do_rope = apply_rope && (rotary_dim > 0);
     const float neg_2_log_theta_over_d =
-        (apply_rope && rotary_dim > 0)
-            ? static_cast<float>(-2.0 * std::log(static_cast<double>(rope_theta)) /
-                                 static_cast<double>(rotary_dim))
-            : 0.0f;
+        do_rope ? static_cast<float>(-2.0 * std::log(static_cast<double>(rope_theta)) /
+                                     static_cast<double>(rotary_dim))
+                : 0.0f;
+    const int rot_mode = do_rope ? rotary_dim : 0;
+    if (try_launch_qsa_qkv_prep_batched_warp(qg, qg_row_stride, k_src, k_row_stride, v_src,
+                                             v_row_stride, q_norm_w, k_norm_w, q_out, k_out, v_out,
+                                             copy_v, lanes_dev, b_bucket, m_stride, q_heads,
+                                             kv_heads, total_slots, head_dim, rot_mode, eps,
+                                             neg_2_log_theta_over_d, stream)) {
+        return;
+    }
     const dim3 grid(static_cast<unsigned>(m_stride * total_slots), 1u,
                     static_cast<unsigned>(b_bucket));
     qsa_qkv_prep_bf16_batched_kernel<<<grid, k_threads, 0, stream>>>(
@@ -3786,11 +4290,19 @@ void qsa_idx_prep_bf16_batched(const __nv_bfloat16* qk_src, int src_row_stride,
                  "qwen4::qsa_idx_prep_bf16_batched: invalid head_dim or rotary_dim");
     SEPPIA_CHECK(!prepare_q || rotary_dim == 0 || rope_theta > 1.0f,
                  "qwen4::qsa_idx_prep_bf16_batched: invalid rope_theta");
+    const bool do_rope = prepare_q && (rotary_dim > 0);
     const float neg_2_log_theta_over_d =
-        (prepare_q && rotary_dim > 0)
-            ? static_cast<float>(-2.0 * std::log(static_cast<double>(rope_theta)) /
-                                 static_cast<double>(rotary_dim))
-            : 0.0f;
+        do_rope ? static_cast<float>(-2.0 * std::log(static_cast<double>(rope_theta)) /
+                                     static_cast<double>(rotary_dim))
+                : 0.0f;
+    const int rot_mode = do_rope ? rotary_dim : 0;
+    if (try_launch_qsa_idx_prep_batched_warp(qk_src, src_row_stride, q_norm_w, q_out, k_out,
+                                             prepare_q, copy_k, lanes_dev, b_bucket, m_stride,
+                                             idx_q_heads, idx_kv_heads, q_slots, total_slots,
+                                             head_dim, rot_mode, eps, neg_2_log_theta_over_d,
+                                             stream)) {
+        return;
+    }
     const dim3 grid(static_cast<unsigned>(m_stride * total_slots), 1u,
                     static_cast<unsigned>(b_bucket));
     qsa_idx_prep_bf16_batched_kernel<<<grid, k_idx_threads, 0, stream>>>(

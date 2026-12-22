@@ -203,13 +203,22 @@ pack_gqa_fp8_kernel(const uint16_t* __restrict__ k_src, const uint16_t* __restri
 }
 
 template <int B>
-__global__ void __launch_bounds__(k_pack_nt, 2)
+constexpr std::size_t pack_seal_blocks_smem_bytes() noexcept {
+    return (B == 2) ? static_cast<std::size_t>(k_pack_nw * seal_viterbi_b2_smem_bytes<80>())
+                    : static_cast<std::size_t>(GqaPackBlockSmem<B>::k_bytes);
+}
+
+template <int B>
+__global__ void __launch_bounds__(k_pack_nt, B == 2 ? 4 : 2)
 pack_gqa_seal_blocks_kernel(const uint16_t* __restrict__ k_src, const uint16_t* __restrict__ k_win,
                             const uint16_t* __restrict__ v_src, const uint16_t* __restrict__ v_win,
                             int kv_heads, int64_t pos0, int64_t b_start, int n_blocks, int kv_base,
                             char* __restrict__ k_cache, char* __restrict__ v_cache,
                             char* __restrict__ aux_cache) {
     using S = GqaPackBlockSmem<B>;
+    constexpr int k_b2_smem_rows = 80;
+    constexpr int k_b2_warp_bytes = seal_viterbi_b2_smem_bytes<k_b2_smem_rows>();
+    static_assert(B != 2 || k_pack_nw * k_b2_warp_bytes >= k_seal_blk * 128 * 2 + 128 * 4);
     constexpr std::size_t k_blk_bytes = static_cast<std::size_t>(B * 256 + 32);
 
     extern __shared__ __align__(16) char smc[];
@@ -231,22 +240,35 @@ pack_gqa_seal_blocks_kernel(const uint16_t* __restrict__ k_src, const uint16_t* 
     auto* const s_rows = reinterpret_cast<uint16_t*>(smc + S::k_rows_off);
     auto* const s_mu = reinterpret_cast<float*>(smc + S::k_mu_off);
 
-    for (int slot = warp; slot < k_seal_blk; slot += k_pack_nw) {
+    auto load_slot = [&](int slot) -> uint2 {
         const int64_t t = bi * k_seal_blk + slot;
+        uint2 u;
         if (t < pos0) {
             const int rslot = static_cast<int>((t - k_seal_sink) & (k_seal_ring - 1));
-            const uint2 u = *reinterpret_cast<const uint2*>(
+            u = *reinterpret_cast<const uint2*>(
                 win + (static_cast<std::size_t>(g) * k_seal_ring + rslot) * k_gqa_d + h * 128 +
                 4 * lane);
-            *reinterpret_cast<uint2*>(s_rows + slot * 128 + 4 * lane) = u;
         } else {
             float x[4];
             load_bf16x4(src + (static_cast<std::size_t>(t - pos0) * kv_heads + g) * k_gqa_d +
                             h * 128 + 4 * lane,
                         x);
             rotate_seal(x, lane);
-            store_bf16x4(s_rows + slot * 128 + 4 * lane, x);
+            u = make_uint2(pack_bf16x2(x[0], x[1]), pack_bf16x2(x[2], x[3]));
         }
+        *reinterpret_cast<uint2*>(s_rows + slot * 128 + 4 * lane) = u;
+        return u;
+    };
+
+    uint2 r0{}, r1{}, r2{}, r3{};
+    if constexpr (B == 2) {
+        // Keep each warp's 4 rows in scalar registers (0 stack frame) so s_rows aliases vit_smem.
+        r0 = load_slot(warp + 0);
+        r1 = load_slot(warp + 4);
+        r2 = load_slot(warp + 8);
+        r3 = load_slot(warp + 12);
+    } else {
+        for (int slot = warp; slot < k_seal_blk; slot += k_pack_nw) (void)load_slot(slot);
     }
     __syncthreads();
 
@@ -268,18 +290,27 @@ pack_gqa_seal_blocks_kernel(const uint16_t* __restrict__ k_src, const uint16_t* 
     for (int e = 0; e < 4; ++e) mu_hat[e] = s_mu[4 * lane + e];
 
     char* const blk = cache + hb * k_blk_bytes;
-    char* const vit_smem = smc + S::k_vit_off + warp * ViterbiWarpSmem<B>::k_bytes;
     if constexpr (B == 2) {
-        for (int slot = warp; slot < k_seal_blk; slot += k_pack_nw) {
-            float x[4], z[4];
-            load_bf16x4(s_rows + slot * 128 + 4 * lane, x);
+        // Drain s_mu reads across all warps before aliasing vit_smem onto smc[0..].
+        __syncthreads();
+        float cb_f[32];
+        seal_precompute_cb_f32_b2(cb_f, lane);
+        char* const vit_smem = smc + warp * k_b2_warp_bytes;
+#pragma unroll 1
+        for (int si = 0; si < 4; ++si) {
+            const uint2 ru = (si == 0) ? r0 : ((si == 1) ? r1 : ((si == 2) ? r2 : r3));
+            const int slot = warp + si * 4;
+            float x[4] = {bf16_lo_to_f32(ru.x), bf16_hi_to_f32(ru.x), bf16_lo_to_f32(ru.y),
+                          bf16_hi_to_f32(ru.y)};
+            float z[4];
             uint16_t a_bf16 = 0u;
             prepare_residual(x, mu_hat, z, a_bf16);
-            auto* const dst_words = reinterpret_cast<uint32_t*>(blk + slot * B * 16);
-            seal_viterbi_warp<2>(z, dst_words, vit_smem, lane);
-            if (lane == 0) reinterpret_cast<uint16_t*>(blk + B * 256)[slot] = a_bf16;
+            auto* const dst_words = reinterpret_cast<uint32_t*>(blk + slot * 32);
+            seal_viterbi_warp_b2<k_b2_smem_rows>(z, cb_f, dst_words, vit_smem, lane);
+            if (lane == 0) reinterpret_cast<uint16_t*>(blk + 512)[slot] = a_bf16;
         }
     } else {
+        char* const vit_smem = smc + S::k_vit_off + warp * ViterbiWarpSmem<B>::k_bytes;
         float cb_f32[32];
         predecode_viterbi_cb<B>(lane, cb_f32);
         for (int slot = warp; slot < k_seal_blk; slot += k_pack_nw) {
@@ -539,16 +570,18 @@ __global__ void __launch_bounds__(32, 8) gqa_seal_step_kernel(const GqaSealStepP
         static_cast<const uint16_t*>(p.win[kv_slot][li]) +
         (static_cast<std::size_t>(g) * k_seal_ring + rbase) * k_gqa_d + h * 128;
 
-    float mu[4], mu_hat[4];
-    pairwise_mean_16_strided(win_blk, k_gqa_d, lane, mu);
-    uint16_t m_bf16 = 0u;
-    uint16_t u_pack = 0u;
-    quantize_bms_mean(mu, m_bf16, u_pack, mu_hat);
-
     const std::size_t hb = (static_cast<std::size_t>(bi) * p.kv_heads + g) * k_gqa_halves + h;
-    if (slot == 0) {
-        write_bms_aux(static_cast<char*>(p.aux[li]) + hb * k_seal_aux_bytes, kv, u_pack, m_bf16,
-                      lane);
+    char* const aux_blk = static_cast<char*>(p.aux[li]) + hb * k_seal_aux_bytes;
+    float mu_hat[4];
+    if (k < slot) {
+        decode_seal_half_aux(aux_blk, kv, lane, mu_hat);
+    } else {
+        float mu[4];
+        pairwise_mean_16_strided(win_blk, k_gqa_d, lane, mu);
+        uint16_t m_bf16 = 0u;
+        uint16_t u_pack = 0u;
+        quantize_bms_mean(mu, m_bf16, u_pack, mu_hat);
+        if (slot == 0) write_bms_aux(aux_blk, kv, u_pack, m_bf16, lane);
     }
 
     float x[4], z[4];
@@ -558,7 +591,7 @@ __global__ void __launch_bounds__(32, 8) gqa_seal_step_kernel(const GqaSealStepP
 
     char* const blk = static_cast<char*>(p.cache[kv_slot][li]) + hb * k_blk_bytes;
     auto* const dst_words = reinterpret_cast<uint32_t*>(blk + slot * B * 16);
-    seal_viterbi_warp<B>(z, dst_words, smc, lane);
+    seal_step_viterbi_encode<B>(z, dst_words, smc, 0, lane);
     if (lane == 0) reinterpret_cast<uint16_t*>(blk + B * 256)[slot] = a_bf16;
 }
 
@@ -619,7 +652,7 @@ __global__ void __launch_bounds__(32, 8) gqa_seal_blocks_kernel(const GqaSealBlo
 
     char* const blk = static_cast<char*>(p.cache[kv_slot][li]) + hb * k_blk_bytes;
     auto* const dst_words = reinterpret_cast<uint32_t*>(blk + slot * B * 16);
-    seal_viterbi_warp<B>(z, dst_words, smc, lane);
+    seal_step_viterbi_encode<B>(z, dst_words, smc, 0, lane);
     if (lane == 0) reinterpret_cast<uint16_t*>(blk + B * 256)[slot] = a_bf16;
 }
 
@@ -2931,7 +2964,7 @@ gqa_reduce_splits_batched_kernel(const float* __restrict__ partials,
 
 template <int B>
 void ensure_pack_seal_blocks_smem() {
-    constexpr std::size_t k_smem = static_cast<std::size_t>(GqaPackBlockSmem<B>::k_bytes);
+    constexpr std::size_t k_smem = pack_seal_blocks_smem_bytes<B>();
     static cuda::DeviceCache<bool> attr_ok;
     (void)attr_ok.get([] {
         configure_max_smem(pack_gqa_seal_blocks_kernel<B>, k_smem);
@@ -2941,7 +2974,7 @@ void ensure_pack_seal_blocks_smem() {
 
 template <int B>
 void ensure_seal_step_smem() {
-    constexpr std::size_t k_smem = static_cast<std::size_t>(ViterbiWarpSmem<B>::k_bytes);
+    constexpr std::size_t k_smem = static_cast<std::size_t>(seal_step_viterbi_warp_bytes<B>());
     static cuda::DeviceCache<bool> attr_ok;
     (void)attr_ok.get([] {
         configure_max_smem(gqa_seal_step_kernel<B>, k_smem);
@@ -2951,7 +2984,7 @@ void ensure_seal_step_smem() {
 
 template <int B>
 void ensure_seal_blocks_smem() {
-    constexpr std::size_t k_smem = static_cast<std::size_t>(ViterbiWarpSmem<B>::k_bytes);
+    constexpr std::size_t k_smem = static_cast<std::size_t>(seal_step_viterbi_warp_bytes<B>());
     static cuda::DeviceCache<bool> attr_ok;
     (void)attr_ok.get([] {
         configure_max_smem(gqa_seal_blocks_kernel<B>, k_smem);
@@ -3011,7 +3044,7 @@ void launch_pack_gqa_seal_blocks(const uint16_t* k_src, const uint16_t* k_win,
                                  int64_t pos0, int64_t b_start, int n_blocks, int kv_base,
                                  int kv_count, char* k_cache, char* v_cache, char* aux_cache,
                                  cudaStream_t stream) {
-    constexpr std::size_t k_smem = static_cast<std::size_t>(GqaPackBlockSmem<B>::k_bytes);
+    constexpr std::size_t k_smem = pack_seal_blocks_smem_bytes<B>();
     ensure_pack_seal_blocks_smem<B>();
     const dim3 grid(static_cast<unsigned>(n_blocks * kv_heads * k_gqa_halves),
                     static_cast<unsigned>(kv_count));
@@ -3067,7 +3100,7 @@ void run_pack_gqa_seal(const GqaPackKv& args, cudaStream_t stream) {
 
 template <int B>
 void launch_gqa_seal_step(const GqaSealStepParams& p, int kv_count, cudaStream_t stream) {
-    constexpr std::size_t k_smem = static_cast<std::size_t>(ViterbiWarpSmem<B>::k_bytes);
+    constexpr std::size_t k_smem = static_cast<std::size_t>(seal_step_viterbi_warp_bytes<B>());
     ensure_seal_step_smem<B>();
     const int total_warps = p.m * p.count * p.kv_heads * k_gqa_halves;
     const dim3 grid(static_cast<unsigned>(total_warps), static_cast<unsigned>(kv_count));
@@ -3121,7 +3154,7 @@ void run_gqa_seal_step(const GqaSealStep& args, cudaStream_t stream) {
 
 template <int B>
 void launch_gqa_seal_blocks(const GqaSealBlocksParams& p, int kv_count, cudaStream_t stream) {
-    constexpr std::size_t k_smem = static_cast<std::size_t>(ViterbiWarpSmem<B>::k_bytes);
+    constexpr std::size_t k_smem = static_cast<std::size_t>(seal_step_viterbi_warp_bytes<B>());
     ensure_seal_blocks_smem<B>();
     const int total_warps = p.n_blocks * k_seal_blk * p.count * p.kv_heads * k_gqa_halves;
     const dim3 grid(static_cast<unsigned>(total_warps), static_cast<unsigned>(kv_count));
@@ -3606,7 +3639,7 @@ void gqa_pack_kv(const GqaPackKv& args, Stream stream) {
 void gqa_seal_step(const GqaSealStep& args, Stream stream) {
     if (args.m <= 0 || args.layers <= 0) return;
     validate_gqa_shape(args.shape, "gqa_seal_step: invalid shape");
-    SEPPIA_CHECK(args.pos != nullptr && args.m <= k_gqa_max_m &&
+    SEPPIA_CHECK(args.pos != nullptr && args.m <= k_gqa_max_seal_step_m &&
                      args.layers <= kv::k_max_full_visits,
                  "gqa_seal_step: invalid args");
     auto s = static_cast<cudaStream_t>(stream);

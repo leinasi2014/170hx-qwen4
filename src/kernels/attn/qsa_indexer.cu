@@ -386,10 +386,23 @@ static_assert(sizeof(TopkShared) == 16384u);
 static_assert(8 * k_qsa_max_top_blocks * sizeof(int32_t) == sizeof(TopkShared));
 static_assert(k_topk_cand_cap <= 8 * 8 * 32);
 
+struct alignas(8) TopkOutPtrs {
+    uint32_t* keys;
+    int32_t* idxs;
+};
+
 __device__ __forceinline__ uint32_t float_to_ordered_u32(float x) {
     const uint32_t raw = __float_as_uint(x);
-    const uint32_t u = (raw == 0x80000000u) ? 0u : raw;
-    return (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);
+    const bool is_nan = (raw & 0x7FFFFFFFu) > 0x7F800000u;
+    const uint32_t ord = (raw > 0x80000000u) ? ~raw : (raw | 0x80000000u);
+    return is_nan ? 0u : ord;
+}
+
+__device__ __forceinline__ uint32_t merge_eq_state(uint32_t a, uint32_t b) {
+    if (a == 0u) return b;
+    if (b == 0u) return a;
+    const uint32_t diff = (((a ^ b) & 0xFFFFFu) != 0u) ? 0x40000000u : 0u;
+    return a | (b & 0x40000000u) | diff;
 }
 
 template <int kBins>
@@ -455,8 +468,7 @@ __device__ __forceinline__ int compute_topk_eff_splits(int n_blocks, int top_blo
 template <int kShift, class Source, bool EmitKeys>
 __device__ __forceinline__ void emit_ascending_ge(
     Source src, int n, uint32_t thresh, int32_t (*s_warp_out)[k_qsa_max_top_blocks],
-    uint32_t* s_warp_cnt, uint32_t* __restrict__ out_keys, int32_t* __restrict__ out_idxs,
-    int warp, int lane) {
+    uint32_t* s_warp_cnt, const TopkOutPtrs& s_out, int warp, int lane) {
     const int w_chunk = (((n + 7) >> 3) + 31) & ~31;
     const int b_lo = (warp * w_chunk < n) ? (warp * w_chunk) : n;
     const int b_hi = (b_lo + w_chunk < n) ? (b_lo + w_chunk) : n;
@@ -498,6 +510,8 @@ __device__ __forceinline__ void emit_ascending_ge(
     for (int w = 0; w < 8; ++w) {
         if (w < warp) w_base += s_warp_cnt[w];
     }
+    int32_t* const out_idxs = s_out.idxs;
+    uint32_t* const out_keys = EmitKeys ? s_out.keys : nullptr;
     for (uint32_t i = static_cast<uint32_t>(lane); i < w_cnt; i += 32u) {
         const int pos = s_warp_out[warp][i];
         out_idxs[w_base + i] = src.id(pos);
@@ -527,6 +541,7 @@ __device__ __forceinline__ void find_hist_pivot_desc(const uint32_t* hist, uint3
         w_sum += __shfl_xor_sync(0xFFFFFFFFu, w_sum, o);
     }
     if (lane == 0) s_warp_cnt[warp] = w_sum;
+    if (warp == 0 && lane < 4) s_out[lane] = 0u;
     __syncthreads();
 
     uint32_t w_pref = 0u;
@@ -570,7 +585,13 @@ template <class Source, bool EmitKeys>
 __device__ __forceinline__ void select_topk_cta(
     Source src, int n, int k, TopkShared& s_buf, uint32_t (&s_hist1)[k_topk_h1_bins],
     int32_t (&s_sel)[k_qsa_max_top_blocks], uint32_t (&s_warp_cnt)[2][8], uint32_t (&s_meta)[4],
-    uint32_t* __restrict__ out_keys, int32_t* __restrict__ out_idxs, int tid, int warp, int lane) {
+    TopkOutPtrs& s_out, uint32_t* __restrict__ out_keys, int32_t* __restrict__ out_idxs, int tid,
+    int warp, int lane) {
+    // Stage CTA-uniform output pointers in SMEM to keep peak register pressure <= 64 GPRs.
+    if (tid == 0) {
+        s_out.keys = out_keys;
+        s_out.idxs = out_idxs;
+    }
     zero_u32x4<k_topk_h0_bins>(s_buf.hist0, tid);
     zero_u32x4<k_topk_h1_bins>(s_hist1, tid);
     __syncthreads();
@@ -602,7 +623,7 @@ __device__ __forceinline__ void select_topk_cta(
 
     if (pcnt0 == rem0) {
         emit_ascending_ge<20, Source, EmitKeys>(src, n, pivot0, s_buf.warp_out, s_warp_cnt[0],
-                                                out_keys, out_idxs, warp, lane);
+                                                s_out, warp, lane);
         return;
     }
 
@@ -781,75 +802,101 @@ __device__ __forceinline__ void select_topk_cta(
             s_buf.warp_out[0][rank] = val;
         }
         __syncthreads();
+        int32_t* const dst_idxs = s_out.idxs;
+        uint32_t* const dst_keys = EmitKeys ? s_out.keys : nullptr;
         for (int i = tid; i < k; i += k_topk_nt) {
             const int idx = s_buf.warp_out[0][i];
-            out_idxs[i] = src.id(idx);
+            dst_idxs[i] = src.id(idx);
             if constexpr (EmitKeys) {
-                if (out_keys != nullptr) out_keys[i] = src.key(idx);
+                if (dst_keys != nullptr) dst_keys[i] = src.key(idx);
             } else {
-                (void)out_keys;
+                (void)dst_keys;
             }
         }
         return;
     }
 
-    for (int base = 0; base < n; base += 4 * k_topk_nt) {
-        uint32_t k4[4];
+    uint32_t eq_state = 0u;
+    for (int base = 0; base < n; base += 2 * k_topk_nt) {
+        uint32_t k2[2];
 #pragma unroll
-        for (int s = 0; s < 4; ++s) {
+        for (int s = 0; s < 2; ++s) {
             const int b = base + s * k_topk_nt + tid;
-            k4[s] = (b < n) ? src.key(b) : 0u;
+            k2[s] = (b < n) ? src.key(b) : 0u;
         }
 #pragma unroll
-        for (int s = 0; s < 4; ++s) {
+        for (int s = 0; s < 2; ++s) {
             const int b = base + s * k_topk_nt + tid;
-            const bool match = (b < n) && ((k4[s] >> 20) == pivot0);
+            const bool match = (b < n) && ((k2[s] >> 20) == pivot0);
             const uint32_t mmask = __ballot_sync(0xFFFFFFFFu, match);
-            if (match) hist_add_masked(s_hist1, (k4[s] >> 10) & 0x3FFu, mmask, lane);
+            if (match) {
+                hist_add_masked(s_hist1, (k2[s] >> 10) & 0x3FFu, mmask, lane);
+                eq_state = merge_eq_state(eq_state, 0x80000000u | (k2[s] & 0xFFFFFu));
+            }
         }
     }
-    __syncthreads();
-
-    find_hist_pivot_desc<k_topk_h1_bins>(s_hist1, rem0, s_warp_cnt[0], s_meta, warp, lane);
-    const uint32_t pivot1 = s_meta[0];
-    const uint32_t rem1 = s_meta[2];
-    const uint32_t pcnt1 = s_meta[3];
-    const uint32_t prefix22 = (pivot0 << 10) | pivot1;
-
-    if (pcnt1 == rem1) {
-        emit_ascending_ge<10, Source, EmitKeys>(src, n, prefix22, s_buf.warp_out, s_warp_cnt[0],
-                                                out_keys, out_idxs, warp, lane);
-        return;
-    }
-
-    zero_u32x4<k_topk_h1_bins>(s_hist1, tid);
-    __syncthreads();
-    for (int base = 0; base < n; base += 4 * k_topk_nt) {
-        uint32_t k4[4];
 #pragma unroll
-        for (int s = 0; s < 4; ++s) {
-            const int b = base + s * k_topk_nt + tid;
-            k4[s] = (b < n) ? src.key(b) : 0u;
-        }
-#pragma unroll
-        for (int s = 0; s < 4; ++s) {
-            const int b = base + s * k_topk_nt + tid;
-            const bool match = (b < n) && ((k4[s] >> 10) == prefix22);
-            const uint32_t mmask = __ballot_sync(0xFFFFFFFFu, match);
-            if (match) hist_add_masked(s_hist1, k4[s] & 0x3FFu, mmask, lane);
-        }
+    for (int o = 16; o > 0; o >>= 1) {
+        eq_state = merge_eq_state(eq_state, __shfl_xor_sync(0xFFFFFFFFu, eq_state, o));
     }
+    if (lane == 0) s_warp_cnt[0][warp] = eq_state;
     __syncthreads();
 
-    find_hist_pivot_desc<k_topk_h1_bins>(s_hist1, rem1, s_warp_cnt[0], s_meta, warp, lane);
-    const uint32_t thresh = (prefix22 << 10) | s_meta[0];
-    const uint32_t need_eq = s_meta[2];
-    const uint32_t eq_cnt = s_meta[3];
+    uint32_t cta_eq = s_warp_cnt[0][0];
+#pragma unroll
+    for (int w = 1; w < 8; ++w) {
+        cta_eq = merge_eq_state(cta_eq, s_warp_cnt[0][w]);
+    }
+    // SMEM WAR barrier: drain s_warp_cnt reads before next phase overwrites s_warp_cnt.
+    __syncthreads();
 
-    if (eq_cnt == need_eq) {
-        emit_ascending_ge<0, Source, EmitKeys>(src, n, thresh, s_buf.warp_out, s_warp_cnt[0],
-                                               out_keys, out_idxs, warp, lane);
-        return;
+    uint32_t thresh = 0u;
+    uint32_t need_eq = 0u;
+    if ((cta_eq & 0xC0000000u) == 0x80000000u) {
+        thresh = (pivot0 << 20) | (cta_eq & 0xFFFFFu);
+        need_eq = rem0;
+    } else {
+        find_hist_pivot_desc<k_topk_h1_bins>(s_hist1, rem0, s_warp_cnt[0], s_meta, warp, lane);
+        const uint32_t pivot1 = s_meta[0];
+        const uint32_t rem1 = s_meta[2];
+        const uint32_t pcnt1 = s_meta[3];
+        const uint32_t prefix22 = (pivot0 << 10) | pivot1;
+
+        if (pcnt1 == rem1) {
+            emit_ascending_ge<10, Source, EmitKeys>(src, n, prefix22, s_buf.warp_out,
+                                                    s_warp_cnt[0], s_out, warp, lane);
+            return;
+        }
+
+        zero_u32x4<k_topk_h1_bins>(s_hist1, tid);
+        __syncthreads();
+        for (int base = 0; base < n; base += 2 * k_topk_nt) {
+            uint32_t k2[2];
+#pragma unroll
+            for (int s = 0; s < 2; ++s) {
+                const int b = base + s * k_topk_nt + tid;
+                k2[s] = (b < n) ? src.key(b) : 0u;
+            }
+#pragma unroll
+            for (int s = 0; s < 2; ++s) {
+                const int b = base + s * k_topk_nt + tid;
+                const bool match = (b < n) && ((k2[s] >> 10) == prefix22);
+                const uint32_t mmask = __ballot_sync(0xFFFFFFFFu, match);
+                if (match) hist_add_masked(s_hist1, k2[s] & 0x3FFu, mmask, lane);
+            }
+        }
+        __syncthreads();
+
+        find_hist_pivot_desc<k_topk_h1_bins>(s_hist1, rem1, s_warp_cnt[0], s_meta, warp, lane);
+        thresh = (prefix22 << 10) | s_meta[0];
+        need_eq = s_meta[2];
+        const uint32_t eq_cnt = s_meta[3];
+
+        if (eq_cnt == need_eq) {
+            emit_ascending_ge<0, Source, EmitKeys>(src, n, thresh, s_buf.warp_out, s_warp_cnt[0],
+                                                   s_out, warp, lane);
+            return;
+        }
     }
 
     const int w_chunk = (((n + 7) >> 3) + 31) & ~31;
@@ -922,13 +969,15 @@ __device__ __forceinline__ void select_topk_cta(
         eq_cur += static_cast<uint32_t>(__popc(eq_bal));
     }
     __syncwarp();
+    int32_t* const dst_idxs = s_out.idxs;
+    uint32_t* const dst_keys = EmitKeys ? s_out.keys : nullptr;
     for (uint32_t i = static_cast<uint32_t>(lane); i < w_cnt; i += 32u) {
         const int idx = s_buf.warp_out[warp][i];
-        out_idxs[out_off + i] = src.id(idx);
+        dst_idxs[out_off + i] = src.id(idx);
         if constexpr (EmitKeys) {
-            if (out_keys != nullptr) out_keys[out_off + i] = src.key(idx);
+            if (dst_keys != nullptr) dst_keys[out_off + i] = src.key(idx);
         } else {
-            (void)out_keys;
+            (void)dst_keys;
         }
     }
 }
@@ -943,6 +992,7 @@ qsa_select_topk_kernel(const float* __restrict__ scores, int compress_ratio, int
     __shared__ __align__(16) int32_t s_sel[k_qsa_max_top_blocks];
     __shared__ uint32_t s_warp_cnt[2][8];
     __shared__ uint32_t s_meta[4];
+    __shared__ TopkOutPtrs s_out;
 
     const int mi = static_cast<int>(blockIdx.x);
     const int tid = static_cast<int>(threadIdx.x);
@@ -967,7 +1017,7 @@ qsa_select_topk_kernel(const float* __restrict__ scores, int compress_ratio, int
     const float* const score_row = scores + static_cast<std::size_t>(mi) * max_blocks;
     const ScoreSliceSource src{score_row, 0};
     select_topk_cta<ScoreSliceSource, false>(src, n_blocks, k, s_buf, s_hist1, s_sel, s_warp_cnt,
-                                             s_meta, nullptr, out_row, tid, warp, lane);
+                                             s_meta, s_out, nullptr, out_row, tid, warp, lane);
 }
 
 __global__ void __launch_bounds__(k_topk_nt, 4)
@@ -982,6 +1032,7 @@ qsa_select_topk_stage1_kernel(const float* __restrict__ scores, int compress_rat
     __shared__ __align__(16) int32_t s_sel[k_qsa_max_top_blocks];
     __shared__ uint32_t s_warp_cnt[2][8];
     __shared__ uint32_t s_meta[4];
+    __shared__ TopkOutPtrs s_out;
 
     const int split_idx = static_cast<int>(blockIdx.x);
     const int mi = static_cast<int>(blockIdx.y);
@@ -1026,8 +1077,8 @@ qsa_select_topk_stage1_kernel(const float* __restrict__ scores, int compress_rat
     const float* const score_row = scores + static_cast<std::size_t>(mi) * max_blocks;
     const ScoreSliceSource src{score_row + slice_lo, slice_lo};
     select_topk_cta<ScoreSliceSource, true>(src, slice_len, top_blocks, s_buf, s_hist1, s_sel,
-                                            s_warp_cnt, s_meta, out_keys, out_idxs, tid, warp,
-                                            lane);
+                                            s_warp_cnt, s_meta, s_out, out_keys, out_idxs, tid,
+                                            warp, lane);
 }
 
 __global__ void __launch_bounds__(k_topk_nt, 4)
@@ -1041,6 +1092,7 @@ qsa_select_topk_stage2_kernel(const uint32_t* __restrict__ cand_keys,
     __shared__ __align__(16) int32_t s_sel[k_qsa_max_top_blocks];
     __shared__ uint32_t s_warp_cnt[2][8];
     __shared__ uint32_t s_meta[4];
+    __shared__ TopkOutPtrs s_out;
 
     const int mi = static_cast<int>(blockIdx.x);
     const int tid = static_cast<int>(threadIdx.x);
@@ -1064,7 +1116,8 @@ qsa_select_topk_stage2_kernel(const uint32_t* __restrict__ cand_keys,
         selected_blocks + static_cast<std::size_t>(mi) * static_cast<std::size_t>(top_blocks);
     const CandSource src{cand_keys + row_off, cand_idxs + row_off};
     select_topk_cta<CandSource, false>(src, total_cands, top_blocks, s_buf, s_hist1, s_sel,
-                                       s_warp_cnt, s_meta, nullptr, out_row, tid, warp, lane);
+                                       s_warp_cnt, s_meta, s_out, nullptr, out_row, tid, warp,
+                                       lane);
 }
 
 constexpr int k_prep_nw = 4;
@@ -1694,6 +1747,7 @@ qsa_select_topk_batched_kernel(const void* __restrict__ scratch, std::size_t lan
     __shared__ __align__(16) int32_t s_sel[k_qsa_max_top_blocks];
     __shared__ uint32_t s_warp_cnt[2][8];
     __shared__ uint32_t s_meta[4];
+    __shared__ TopkOutPtrs s_out;
 
     const int mi = static_cast<int>(blockIdx.x);
     const int lane_b = static_cast<int>(blockIdx.y);
@@ -1730,7 +1784,7 @@ qsa_select_topk_batched_kernel(const void* __restrict__ scratch, std::size_t lan
     const float* const score_row = scores_lane + static_cast<std::size_t>(mi) * max_blocks;
     const ScoreSliceSource src{score_row, 0};
     select_topk_cta<ScoreSliceSource, false>(src, n_blocks, k, s_buf, s_hist1, s_sel, s_warp_cnt,
-                                             s_meta, nullptr, out_row, tid, warp, lane);
+                                             s_meta, s_out, nullptr, out_row, tid, warp, lane);
 }
 
 __global__ void __launch_bounds__(k_topk_nt, 4)
@@ -1746,6 +1800,7 @@ qsa_select_topk_stage1_batched_kernel(void* scratch, std::size_t lane_scratch_by
     __shared__ __align__(16) int32_t s_sel[k_qsa_max_top_blocks];
     __shared__ uint32_t s_warp_cnt[2][8];
     __shared__ uint32_t s_meta[4];
+    __shared__ TopkOutPtrs s_out;
 
     const int split_idx = static_cast<int>(blockIdx.x);
     const int mi = static_cast<int>(blockIdx.y);
@@ -1777,9 +1832,6 @@ qsa_select_topk_stage1_batched_kernel(void* scratch, std::size_t lane_scratch_by
     char* const lane_ws =
         static_cast<char*>(scratch) + static_cast<std::size_t>(lane_b) * lane_scratch_bytes;
     const auto* const scores_lane = reinterpret_cast<const float*>(lane_ws);
-    auto* const cand_keys = reinterpret_cast<uint32_t*>(lane_ws + aligned_scores_bytes);
-    auto* const cand_idxs =
-        reinterpret_cast<int32_t*>(lane_ws + aligned_scores_bytes + topk_half);
 
     int slice_lo = 0;
     int slice_len = n_blocks;
@@ -1796,6 +1848,9 @@ qsa_select_topk_stage1_batched_kernel(void* scratch, std::size_t lane_scratch_by
             return;
         }
     } else {
+        auto* const cand_keys = reinterpret_cast<uint32_t*>(lane_ws + aligned_scores_bytes);
+        auto* const cand_idxs =
+            reinterpret_cast<int32_t*>(lane_ws + aligned_scores_bytes + topk_half);
         const int base_len = n_blocks / eff_splits;
         const int rem = n_blocks - base_len * eff_splits;
         slice_lo = split_idx * base_len + (split_idx < rem ? split_idx : rem);
@@ -1811,8 +1866,8 @@ qsa_select_topk_stage1_batched_kernel(void* scratch, std::size_t lane_scratch_by
     const float* const score_row = scores_lane + static_cast<std::size_t>(mi) * max_blocks;
     const ScoreSliceSource src{score_row + slice_lo, slice_lo};
     select_topk_cta<ScoreSliceSource, true>(src, slice_len, top_blocks, s_buf, s_hist1, s_sel,
-                                            s_warp_cnt, s_meta, out_keys, out_idxs, tid, warp,
-                                            lane);
+                                            s_warp_cnt, s_meta, s_out, out_keys, out_idxs, tid,
+                                            warp, lane);
 }
 
 __global__ void __launch_bounds__(k_topk_nt, 4)
@@ -1829,6 +1884,7 @@ qsa_select_topk_stage2_batched_kernel(const void* __restrict__ scratch,
     __shared__ __align__(16) int32_t s_sel[k_qsa_max_top_blocks];
     __shared__ uint32_t s_warp_cnt[2][8];
     __shared__ uint32_t s_meta[4];
+    __shared__ TopkOutPtrs s_out;
 
     const int mi = static_cast<int>(blockIdx.x);
     const int lane_b = static_cast<int>(blockIdx.y);
@@ -1865,7 +1921,8 @@ qsa_select_topk_stage2_batched_kernel(const void* __restrict__ scratch,
         selected_blocks + static_cast<std::size_t>(global_row) * static_cast<std::size_t>(top_blocks);
     const CandSource src{cand_keys + row_off, cand_idxs + row_off};
     select_topk_cta<CandSource, false>(src, total_cands, top_blocks, s_buf, s_hist1, s_sel,
-                                       s_warp_cnt, s_meta, nullptr, out_row, tid, warp, lane);
+                                       s_warp_cnt, s_meta, s_out, nullptr, out_row, tid, warp,
+                                       lane);
 }
 
 }  // namespace
