@@ -161,4 +161,133 @@ void apply_penalties(float* logits, int rows, int vocab, int64_t logits_stride_e
                      const uint32_t* penalty_state, const int32_t* draft_tokens,
                      const PenaltyParams& params, Stream stream);
 
+inline constexpr int k_max_tree_verify_nodes = 64;
+inline constexpr int k_max_tree_topk = 64;
+
+#ifdef _MSC_VER
+#pragma warning(push)
+#pragma warning(disable : 4324)
+#endif
+struct alignas(16) TreeVerifyResult {
+    int32_t accepted_count = 0;
+    int32_t path_len = 1;
+    int32_t bonus_token = 0;
+    int32_t reserved = 0;
+    int32_t accepted_path_nodes[k_max_tree_verify_nodes]{};
+    int32_t accepted_tokens[k_max_tree_verify_nodes]{};
+};
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
+
+static_assert(std::is_trivially_copyable_v<TreeVerifyResult>);
+static_assert(!std::is_polymorphic_v<TreeVerifyResult>);
+
+struct VerifyTreeGreedyArgs {
+    const int32_t* target_argmax_dev = nullptr;
+    const float* target_logits_dev = nullptr;
+    int vocab = 0;
+    int64_t logits_stride_elems = 0;
+    const int32_t* tree_tokens_dev = nullptr;
+    const int32_t* tree_parents_dev = nullptr;
+    int num_nodes = 0;
+    const int32_t* num_nodes_dev = nullptr;
+    TreeVerifyResult* out = nullptr;
+};
+
+struct VerifyTreeStochasticTopkArgs {
+    const int32_t* target_topk_ids_dev = nullptr;
+    const float* target_topk_probs_dev = nullptr;
+    int top_k = 0;
+    int topk_stride = 0;
+    const int32_t* tree_tokens_dev = nullptr;
+    const int32_t* tree_parents_dev = nullptr;
+    const float* draft_probs_dev = nullptr;
+    const int32_t* draft_topk_ids_dev = nullptr;
+    int draft_top_k = 0;
+    int draft_topk_stride = 0;
+    bool draft_probs_indexed_by_parent = false;
+    int num_nodes = 0;
+    const int32_t* num_nodes_dev = nullptr;
+    uint64_t rng_seed = 0;
+    uint64_t rng_counter = 0;
+    const uint64_t* rng_counter_dev = nullptr;
+    TreeVerifyResult* out = nullptr;
+    const uint64_t* rng_seed_dev = nullptr;
+    bool input_is_logits = false;
+    SamplingParams params{};
+};
+
+struct VerifyTreeStochasticArgs {
+    const float* target_logits_dev = nullptr;
+    int vocab = 0;
+    int64_t target_stride_elems = 0;
+    SamplingParams params{};
+    const int32_t* tree_tokens_dev = nullptr;
+    const int32_t* tree_parents_dev = nullptr;
+    const float* draft_probs_dev = nullptr;
+    int64_t draft_stride_elems = 0;
+    bool draft_probs_indexed_by_parent = false;
+    int num_nodes = 0;
+    const int32_t* num_nodes_dev = nullptr;
+    uint64_t rng_seed = 0;
+    uint64_t rng_counter = 0;
+    const uint64_t* rng_counter_dev = nullptr;
+    float* scratch_probs_f32 = nullptr;
+    float* scratch_resid_f32 = nullptr;
+    TreeVerifyResult* out = nullptr;
+    Workspace ws{};
+    const uint64_t* rng_seed_dev = nullptr;
+};
+
+struct VerifyTreeGreedyBatchedArgs {
+    const int32_t* target_argmax_dev = nullptr;
+    const int32_t* tree_tokens_dev = nullptr;
+    const int32_t* tree_parents_dev = nullptr;
+    const int32_t* num_nodes_dev = nullptr;
+    const int32_t* active_dev = nullptr;
+    int b_bucket = 0;
+    int m_stride = 0;
+    TreeVerifyResult* out = nullptr;
+};
+
+struct VerifyTreeStochasticBatchedArgs {
+    const int32_t* target_topk_ids_dev = nullptr;
+    const float* target_topk_probs_dev = nullptr;
+    int top_k = 0;
+    int topk_stride = 0;
+    const int32_t* tree_tokens_dev = nullptr;
+    const int32_t* tree_parents_dev = nullptr;
+    const float* draft_probs_dev = nullptr;
+    const int32_t* draft_topk_ids_dev = nullptr;
+    int draft_top_k = 0;
+    int draft_topk_stride = 0;
+    bool draft_probs_indexed_by_parent = false;
+    const int32_t* num_nodes_dev = nullptr;
+    const int32_t* active_dev = nullptr;
+    const float* temperatures_dev = nullptr;
+    const uint64_t* rng_seeds_dev = nullptr;
+    const uint64_t* rng_counters_dev = nullptr;
+    uint64_t rng_seed = 0;
+    uint64_t rng_counter = 0;
+    int b_bucket = 0;
+    int m_stride = 0;
+    TreeVerifyResult* out = nullptr;
+    const uint64_t* rng_seed_dev = nullptr;
+    bool input_is_logits = false;
+    SamplingParams params{};
+};
+
+static_assert(std::is_trivially_copyable_v<VerifyTreeGreedyArgs>);
+static_assert(std::is_trivially_copyable_v<VerifyTreeStochasticTopkArgs>);
+static_assert(std::is_trivially_copyable_v<VerifyTreeStochasticArgs>);
+static_assert(std::is_trivially_copyable_v<VerifyTreeGreedyBatchedArgs>);
+static_assert(std::is_trivially_copyable_v<VerifyTreeStochasticBatchedArgs>);
+
+void verify_tree_greedy(const VerifyTreeGreedyArgs& args, Stream stream);
+void verify_tree_stochastic_topk(const VerifyTreeStochasticTopkArgs& args, Stream stream);
+void verify_tree_stochastic(const VerifyTreeStochasticArgs& args, Stream stream);
+void verify_tree_greedy_batched(const VerifyTreeGreedyBatchedArgs& args, Stream stream);
+void verify_tree_stochastic_batched(const VerifyTreeStochasticBatchedArgs& args, Stream stream);
+
 }  // namespace seppia::kernels::head

@@ -1,4 +1,5 @@
 #include "kernels/attn/gqa_common.cuh"
+#include "kernels/attn/gqa_prefill_sparse_i8tc.cuh"
 
 #include "core/cuda/check.h"
 #include "core/cuda/memory.h"
@@ -3416,6 +3417,118 @@ void run_seal_sparse_waves(const GqaPrefill& args, int dense_tokens, int sparse_
 }
 
 template <class Tag>
+__device__ __forceinline__ void quantize_seal_half_store_i8(
+    const float (&xk)[4], const float (&xv)[4], int kv_heads, int g, int h, int dst_t, int lane,
+    uint8_t* __restrict__ k_out, uint8_t* __restrict__ v_out, uint16_t* __restrict__ aux_out) {
+    float ak = fmaxf(fmaxf(fabsf(xk[0]), fabsf(xk[1])), fmaxf(fabsf(xk[2]), fabsf(xk[3])));
+    ak = fmaxf(ak, __shfl_xor_sync(0xFFFFFFFFu, ak, 1));
+    ak = fmaxf(ak, __shfl_xor_sync(0xFFFFFFFFu, ak, 2));
+    ak = fmaxf(ak, __shfl_xor_sync(0xFFFFFFFFu, ak, 4));
+    const float raw_sk = (ak > 1e-30f && isfinite(ak)) ? (ak * (1.0f / 127.0f)) : 0.0f;
+    const __half hk = __float2half_rn(raw_sk);
+    const float sk = __half2float(hk);
+    const float inv_sk = (sk > 0.0f) ? (1.0f / sk) : 0.0f;
+
+    float av = fmaxf(fmaxf(fabsf(xv[0]), fabsf(xv[1])), fmaxf(fabsf(xv[2]), fabsf(xv[3])));
+    av = fmaxf(av, __shfl_xor_sync(0xFFFFFFFFu, av, 1));
+    av = fmaxf(av, __shfl_xor_sync(0xFFFFFFFFu, av, 2));
+    av = fmaxf(av, __shfl_xor_sync(0xFFFFFFFFu, av, 4));
+    const float raw_sv = (av > 1e-30f && isfinite(av)) ? (av * (1.0f / 127.0f)) : 0.0f;
+    const __half hv = __float2half_rn(raw_sv);
+    const float sv = __half2float(hv);
+    const float inv_sv = (sv > 0.0f) ? (1.0f / sv) : 0.0f;
+
+    const std::size_t tok_h = static_cast<std::size_t>(dst_t) * kv_heads + g;
+    const std::size_t dst_off = tok_h * k_gqa_d + h * 128 + 4 * lane;
+    *reinterpret_cast<uint32_t*>(k_out + dst_off) =
+        i8tc::pack_f32x4_to_i8x4(xk[0], xk[1], xk[2], xk[3], inv_sk);
+    *reinterpret_cast<uint32_t*>(v_out + dst_off) =
+        i8tc::pack_f32x4_to_i8x4(xv[0], xv[1], xv[2], xv[3], inv_sv);
+    if ((lane & 7) == 0) {
+        const std::size_t aux_base = tok_h * (2 * i8tc::k_i8_groups);
+        const int grp = h * 4 + (lane >> 3);
+        aux_out[aux_base + grp] = __half_as_ushort(hk);
+        aux_out[aux_base + i8tc::k_i8_groups + grp] = __half_as_ushort(hv);
+    }
+}
+
+template <class Tag>
+__global__ void __launch_bounds__(k_unpack_nt, 4)
+seal_unpack_range_to_i8_kernel(const void* __restrict__ k_cache, const void* __restrict__ v_cache,
+                               const void* __restrict__ aux_cache, const void* __restrict__ k_sink,
+                               const void* __restrict__ v_sink, const void* __restrict__ k_win,
+                               const void* __restrict__ v_win, int kv_heads, int bi_start,
+                               int kv_end, int boundary, uint8_t* __restrict__ k_out,
+                               uint8_t* __restrict__ v_out, uint16_t* __restrict__ aux_out) {
+    __shared__ alignas(4) uint16_t s_lut[seal_lut_bytes<2>() / sizeof(uint16_t)];
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int dst_bi = static_cast<int>(blockIdx.x);
+    const int bi = bi_start + dst_bi;
+    const int g = static_cast<int>(blockIdx.y);
+    const int h = static_cast<int>(blockIdx.z);
+    const int t0 = bi * k_seal_blk;
+    if (t0 >= kv_end) return;
+    const int dst_t0 = dst_bi * k_seal_blk;
+
+    if (t0 < k_seal_sink) {
+        const auto* const ks = static_cast<const uint16_t*>(k_sink) +
+                               static_cast<std::size_t>(g) * k_seal_sink * k_gqa_d + h * 128;
+        const auto* const vs = static_cast<const uint16_t*>(v_sink) +
+                               static_cast<std::size_t>(g) * k_seal_sink * k_gqa_d + h * 128;
+        for (int slot = warp; slot < k_seal_blk; slot += k_unpack_nw) {
+            const int t = t0 + slot;
+            if (t >= kv_end) break;
+            float xk[4], xv[4];
+            load_bf16x4(ks + static_cast<std::size_t>(t) * k_gqa_d + 4 * lane, xk);
+            load_bf16x4(vs + static_cast<std::size_t>(t) * k_gqa_d + 4 * lane, xv);
+            quantize_seal_half_store_i8<Tag>(xk, xv, kv_heads, g, h, dst_t0 + slot, lane, k_out,
+                                             v_out, aux_out);
+        }
+        return;
+    }
+
+    if (t0 >= boundary) {
+        const auto* const kw = static_cast<const uint16_t*>(k_win) +
+                               static_cast<std::size_t>(g) * k_seal_ring * k_gqa_d + h * 128;
+        const auto* const vw = static_cast<const uint16_t*>(v_win) +
+                               static_cast<std::size_t>(g) * k_seal_ring * k_gqa_d + h * 128;
+        for (int slot = warp; slot < k_seal_blk; slot += k_unpack_nw) {
+            const int t = t0 + slot;
+            if (t >= kv_end) break;
+            const std::size_t rslot =
+                static_cast<std::size_t>((t - k_seal_sink) & (k_seal_ring - 1));
+            float xk[4], xv[4];
+            load_bf16x4(kw + rslot * k_gqa_d + 4 * lane, xk);
+            load_bf16x4(vw + rslot * k_gqa_d + 4 * lane, xv);
+            quantize_seal_half_store_i8<Tag>(xk, xv, kv_heads, g, h, dst_t0 + slot, lane, k_out,
+                                             v_out, aux_out);
+        }
+        return;
+    }
+
+    fill_seal_lut<2>(s_lut, tid, k_unpack_nt);
+    __syncthreads();
+
+    constexpr std::size_t k_kblk_bytes = static_cast<std::size_t>(Tag::k_bk * 256 + 32);
+    constexpr std::size_t k_vblk_bytes = static_cast<std::size_t>(Tag::k_bv * 256 + 32);
+    const std::size_t hb = (static_cast<std::size_t>(bi) * kv_heads + g) * k_gqa_halves + h;
+    const char* const k_blk = static_cast<const char*>(k_cache) + hb * k_kblk_bytes;
+    const char* const v_blk = static_cast<const char*>(v_cache) + hb * k_vblk_bytes;
+    const char* const a_blk = static_cast<const char*>(aux_cache) + hb * k_seal_aux_bytes;
+
+    for (int slot = warp; slot < k_seal_blk; slot += k_unpack_nw) {
+        float xk[4], xv[4];
+        decode_seal_half_token<Tag::k_bk, 2>(k_blk, a_blk, 0, slot, s_lut, lane, xk);
+        decode_seal_half_token<Tag::k_bv, 2>(v_blk, a_blk, 1, slot, s_lut, lane, xv);
+        quantize_seal_half_store_i8<Tag>(xk, xv, kv_heads, g, h, dst_t0 + slot, lane, k_out, v_out,
+                                         aux_out);
+    }
+}
+
+template <class Tag>
 void run_seal_unpack_prefill(const GqaPrefill& args, int kv_len, int gate_hs, int gate_rs,
                              float scale_log2e, const SealPrefillScratchLayout& layout,
                              void* scratch, cudaStream_t stream) {
@@ -3429,6 +3542,36 @@ void run_seal_unpack_prefill(const GqaPrefill& args, int kv_len, int gate_hs, in
         (sparse_tokens > 0) && (layout.total_sblks <= k_unpack_wave_blocks) &&
         ((static_cast<int64_t>(sparse_tokens) * static_cast<int64_t>(args.top_blocks)) >=
          static_cast<int64_t>(layout.total_sblks));
+    const bool use_seal_i8tc =
+        direct_single_wave && (sparse_tokens > 4) && can_group_sparse(args) &&
+        ((kv_len / args.compress_ratio) <= i8tc::k_i8_max_bm_blocks);
+
+    if (use_seal_i8tc) {
+        if (dense_tokens > 0) {
+            run_seal_dense_waves<Tag>(args, dense_tokens, kv_len, boundary, gate_hs, gate_rs,
+                                      scale_log2e, views, stream);
+        }
+        const std::size_t i8_kv_bytes = math::align_up(
+            static_cast<std::size_t>(layout.wave_sblks) * k_seal_blk *
+                static_cast<std::size_t>(args.shape.kv_heads) * k_gqa_d,
+            std::size_t{256});
+        auto* const k_i8 = reinterpret_cast<uint8_t*>(views.k_compact);
+        auto* const aux_i8 =
+            reinterpret_cast<uint16_t*>(reinterpret_cast<char*>(views.k_compact) + i8_kv_bytes);
+        auto* const v_i8 = reinterpret_cast<uint8_t*>(views.v_compact);
+
+        const dim3 unpack_grid(static_cast<unsigned>(layout.total_sblks),
+                               static_cast<unsigned>(args.shape.kv_heads),
+                               static_cast<unsigned>(k_gqa_halves));
+        seal_unpack_range_to_i8_kernel<Tag><<<unpack_grid, k_unpack_nt, 0, stream>>>(
+            args.k_cache, args.v_cache, args.aux_cache, args.k_sink, args.v_sink, args.k_win,
+            args.v_win, args.shape.kv_heads, 0, kv_len, boundary, k_i8, v_i8, aux_i8);
+        CUDA_CHECK(cudaGetLastError());
+
+        i8tc::launch_i8tc_sparse<true>(args, k_i8, v_i8, aux_i8, dense_tokens, sparse_tokens,
+                                       kv_len, gate_hs, gate_rs, scale_log2e, stream);
+        return;
+    }
 
     if (direct_single_wave) {
         const dim3 unpack_grid(static_cast<unsigned>(layout.total_sblks),

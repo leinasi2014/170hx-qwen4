@@ -10,6 +10,7 @@
 namespace seppia::kernels::attn {
 
 inline constexpr int k_gqa_max_m = 8;
+inline constexpr int k_gqa_max_tree_m = 16;
 inline constexpr int k_gqa_max_seal_step_m = 128;
 inline constexpr int k_max_batch_lanes = 8;
 inline constexpr int k_gqa_head_dim = 256;
@@ -234,6 +235,8 @@ struct GqaDecode {
     float* out_q8_ds = nullptr;
     void* sparse_union_scratch = nullptr;
     std::size_t sparse_union_scratch_bytes = 0;
+    const uint64_t* tree_ancestor_masks = nullptr;
+    const int32_t* tree_depths = nullptr;
 };
 static_assert(std::is_trivially_copyable_v<GqaDecode>);
 static_assert(!std::is_polymorphic_v<GqaDecode>);
@@ -461,6 +464,9 @@ struct GqaDecodeBatched {
     float* out_q8_ds = nullptr;
     void* sparse_union_scratch = nullptr;
     std::size_t sparse_union_scratch_bytes = 0;
+    const uint64_t* tree_ancestor_masks = nullptr;
+    const int32_t* tree_depths = nullptr;
+    int tree_stride = 0;
 };
 static_assert(std::is_trivially_copyable_v<GqaDecodeBatched>);
 static_assert(!std::is_polymorphic_v<GqaDecodeBatched>);
@@ -475,5 +481,62 @@ constexpr std::size_t gqa_batch_sparse_union_scratch_bytes(int max_batch, int ma
 std::size_t gqa_batch_decode_scratch_bytes(int max_batch, int max_m,
                                            const GqaShape& shape = {}) noexcept;
 void gqa_decode_batched(const GqaDecodeBatched& args, Stream stream);
+
+struct GqaCompactTreeKv {
+    kv::Format format = kv::Format::bf16;
+    int64_t pos0 = 0;
+    const int64_t* pos_dev = nullptr;
+    const int32_t* path_nodes_dev = nullptr;
+    const int32_t* path_len_dev = nullptr;
+    int path_len = 0;
+    int max_nodes = 0;
+    void* k_cache = nullptr;
+    void* v_cache = nullptr;
+    void* k_sink = nullptr;
+    void* v_sink = nullptr;
+    void* k_win = nullptr;
+    void* v_win = nullptr;
+    GqaShape shape{};
+};
+static_assert(std::is_trivially_copyable_v<GqaCompactTreeKv>);
+static_assert(!std::is_polymorphic_v<GqaCompactTreeKv>);
+
+struct GqaCompactTreeKvMulti {
+    kv::Format format = kv::Format::bf16;
+    int64_t pos0 = 0;
+    const int64_t* pos_dev = nullptr;
+    const int32_t* path_nodes_dev = nullptr;
+    const int32_t* path_len_dev = nullptr;
+    int path_len = 0;
+    int max_nodes = 0;
+    int layers = 1;
+    void* k_cache[kv::k_max_full_visits]{};
+    void* v_cache[kv::k_max_full_visits]{};
+    void* k_sink[kv::k_max_full_visits]{};
+    void* v_sink[kv::k_max_full_visits]{};
+    void* k_win[kv::k_max_full_visits]{};
+    void* v_win[kv::k_max_full_visits]{};
+    GqaShape shape{};
+};
+static_assert(std::is_trivially_copyable_v<GqaCompactTreeKvMulti>);
+static_assert(!std::is_polymorphic_v<GqaCompactTreeKvMulti>);
+
+struct GqaCompactTreeKvBatched {
+    kv::Format format = kv::Format::bf16;
+    int b_bucket = 1;
+    int m_stride = 1;
+    int path_stride = 0;
+    const AttnLaneControl* lanes_dev = nullptr;
+    const AttnSlotPointers* slots_dev = nullptr;
+    const int32_t* path_nodes_dev = nullptr;
+    const int32_t* path_lens_dev = nullptr;
+    GqaShape shape{};
+};
+static_assert(std::is_trivially_copyable_v<GqaCompactTreeKvBatched>);
+static_assert(!std::is_polymorphic_v<GqaCompactTreeKvBatched>);
+
+void gqa_compact_tree_kv(const GqaCompactTreeKv& args, Stream stream);
+void gqa_compact_tree_kv_multi(const GqaCompactTreeKvMulti& args, Stream stream);
+void gqa_compact_tree_kv_batched(const GqaCompactTreeKvBatched& args, Stream stream);
 
 }

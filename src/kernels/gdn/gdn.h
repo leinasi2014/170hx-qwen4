@@ -183,6 +183,71 @@ static_assert(!std::is_polymorphic_v<ReplayCommitParams>);
 void commit_replay_ssm(const ReplayCommitParams& params, int commit_len,
                        const int32_t* commit_len_dev, cudaStream_t stream);
 
+inline constexpr int k_max_tree_verify_tokens = 16;
+inline constexpr int k_max_batched_tree_tokens = 8;
+
+struct TreeDeferredFold {
+    const float* conv_state_prev = nullptr;
+    float* conv_state_out = nullptr;
+    const __nv_bfloat16* prev_conv_in = nullptr;
+    const __nv_bfloat16* prev_conv_out = nullptr;
+    const __nv_bfloat16* prev_a = nullptr;
+    const __nv_bfloat16* prev_b = nullptr;
+    int prev_ba_stride = 0;
+    const int32_t* prev_path_nodes_dev = nullptr;
+    const int32_t* prev_path_len_dev = nullptr;
+    int prev_path_len = 0;
+    int prev_max_nodes = 0;
+};
+
+static_assert(std::is_trivially_copyable_v<TreeDeferredFold>);
+static_assert(!std::is_polymorphic_v<TreeDeferredFold>);
+
+struct TreeReplayCommitParams {
+    Shape shape;
+    int num_layers = 0;
+    int max_nodes = 0;
+    int ba_stride = 0;
+    bool a_is_neg_exp = false;
+    bool commit_conv = false;
+    float* const* rec_states_dev = nullptr;
+    float* const* conv_states_dev = nullptr;
+    const float* const* conv_snapshots_dev = nullptr;
+    const __nv_bfloat16* const* conv_in_dev = nullptr;
+    const __nv_bfloat16* const* conv_out_dev = nullptr;
+    const __nv_bfloat16* const* a_dev = nullptr;
+    const __nv_bfloat16* const* b_dev = nullptr;
+    const float* const* a_log_dev = nullptr;
+    const float* const* dt_bias_dev = nullptr;
+    const int32_t* ba_stride_dev = nullptr;
+    const int32_t* path_nodes_dev = nullptr;
+    const int32_t* path_len_dev = nullptr;
+    int path_len = 0;
+};
+
+static_assert(std::is_trivially_copyable_v<TreeReplayCommitParams>);
+static_assert(!std::is_polymorphic_v<TreeReplayCommitParams>);
+
+bool conv1d_recurrent_verify_tree_norm_gated(
+    const Shape& shape, const __nv_bfloat16* qkv_raw, int qkv_stride, const float* conv_w,
+    const float* conv_state_in, float* conv_snapshots, __nv_bfloat16* qkv_conv_stash,
+    __nv_bfloat16* conv_in_stash, const __nv_bfloat16* a, const __nv_bfloat16* b,
+    const float* a_log, const float* dt_bias, bool a_is_neg_exp, const float* rec_state_in,
+    const __nv_bfloat16* z, int z_stride, const float* norm_w, __nv_bfloat16* out, int32_t* q8_qs,
+    float* q8_ds, int32_t* head_counters, int tokens, const int32_t* tree_parents_dev,
+    cudaStream_t stream, int ba_stride = 0);
+
+bool conv1d_recurrent_verify_tree_norm_gated(
+    const Shape& shape, const __nv_bfloat16* qkv_raw, int qkv_stride, const float* conv_w,
+    const TreeDeferredFold& fold, float* conv_snapshots, __nv_bfloat16* qkv_conv_stash,
+    __nv_bfloat16* conv_in_stash, const __nv_bfloat16* a, const __nv_bfloat16* b,
+    const float* a_log, const float* dt_bias, bool a_is_neg_exp, float* rec_state_io,
+    const __nv_bfloat16* z, int z_stride, const float* norm_w, __nv_bfloat16* out, int32_t* q8_qs,
+    float* q8_ds, int32_t* head_counters, int tokens, const int32_t* tree_parents_dev,
+    cudaStream_t stream, int ba_stride = 0);
+
+void commit_replay_tree(const TreeReplayCommitParams& params, cudaStream_t stream);
+
 void recurrent_step_batched(const Shape& shape, const __nv_bfloat16* q, const __nv_bfloat16* k,
                             const __nv_bfloat16* v, int q_stride, int k_stride, int v_stride,
                             const float* g, const float* beta, const BatchSlotPointers* slots_dev,
@@ -282,6 +347,42 @@ void commit_replay_batched(const Shape& shape, const __nv_bfloat16* k, const __n
                            int ba_stride = 0);
 
 void commit_replay_batched(const BatchReplayCommitParams& params, cudaStream_t stream);
+
+struct BatchTreeReplayCommitParams {
+    Shape shape;
+    int num_layers = 0;
+    int b_bucket = 0;
+    int m_stride = 0;
+    int path_stride = 0;
+    int ba_stride = 0;
+    bool a_is_neg_exp = false;
+    bool commit_conv = false;
+    const BatchSlotPointers* const* slots_dev = nullptr;
+    const BatchLaneControl* lanes_dev = nullptr;
+    const int32_t* path_nodes_dev = nullptr;
+    const int32_t* path_lens_dev = nullptr;
+    const __nv_bfloat16* const* conv_in_dev = nullptr;
+    const __nv_bfloat16* const* conv_out_dev = nullptr;
+    const __nv_bfloat16* const* a_dev = nullptr;
+    const __nv_bfloat16* const* b_dev = nullptr;
+    const float* const* a_log_dev = nullptr;
+    const float* const* dt_bias_dev = nullptr;
+    const int32_t* ba_stride_dev = nullptr;
+};
+
+static_assert(std::is_trivially_copyable_v<BatchTreeReplayCommitParams>);
+static_assert(!std::is_polymorphic_v<BatchTreeReplayCommitParams>);
+
+bool conv1d_recurrent_verify_tree_norm_gated_batched(
+    const Shape& shape, const __nv_bfloat16* qkv_raw, int qkv_stride, const float* conv_w,
+    __nv_bfloat16* qkv_conv_stash, __nv_bfloat16* conv_in_stash, const __nv_bfloat16* a,
+    const __nv_bfloat16* b, const float* a_log, const float* dt_bias, bool a_is_neg_exp,
+    const BatchSlotPointers* slots_dev, const BatchLaneControl* lanes_dev, const __nv_bfloat16* z,
+    int z_stride, const float* norm_w, __nv_bfloat16* out, int32_t* q8_qs, float* q8_ds,
+    int b_bucket, int m_stride, const int32_t* tree_parents_dev, cudaStream_t stream,
+    bool save_conv_snapshots = true, int ba_stride = 0, int tree_stride = 0);
+
+void commit_replay_tree_batched(const BatchTreeReplayCommitParams& params, cudaStream_t stream);
 
 [[nodiscard]] std::size_t prefill_workspace_bytes(const Shape& shape, int tokens) noexcept;
 
