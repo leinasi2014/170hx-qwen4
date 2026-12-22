@@ -212,8 +212,11 @@ Qwen4Runtime::Qwen4Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
                      : 1;
     state_->num_slots = num_slots_;
     state_->dummy_slot = num_slots_;
-    state_->max_decode_rows = max_batch_bucket(num_slots_) * k_max_decode_m;
+    const bool solo_tree_cap = (!is_tp() && specs.size() == 1);
+    state_->max_decode_rows = std::max(max_batch_bucket(num_slots_) * k_max_decode_m,
+                                       solo_tree_cap ? k_max_solo_tree_nodes : k_max_decode_m);
     state_->slots.resize(static_cast<std::size_t>(num_slots_));
+    batch_draft_policy_.configure(false);
 
     const int iv = full_interval(model_);
     state_->stages.resize(specs.size());
@@ -232,6 +235,10 @@ Qwen4Runtime::Qwen4Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
         const cuda::ScopedDevice guard(st.spec.device);
         st.stream = cuda::OwnedStream::create(true);
         st.graphs = std::make_unique<model::GraphCache<GraphKey, std::monostate, 320>>();
+        st.solo_mega_graphs =
+            std::make_unique<model::GraphCache<SoloMegaGraphKey, std::monostate, 128>>();
+        st.solo_qsa_commit_graphs =
+            std::make_unique<model::GraphCache<QsaTreeCommitKey, std::monostate, 64>>();
         streams.push_back(st.stream.get());
     }
 
@@ -368,9 +375,10 @@ void Qwen4Runtime::clear_graphs() noexcept {
     int prev = -1;
     (void)cudaGetDevice(&prev);
     for (StageState& st : state_->stages) {
-        if (!st.graphs) continue;
         (void)cudaSetDevice(st.spec.device);
-        st.graphs->clear();
+        if (st.graphs) st.graphs->clear();
+        if (st.solo_mega_graphs) st.solo_mega_graphs->clear();
+        if (st.solo_qsa_commit_graphs) st.solo_qsa_commit_graphs->clear();
     }
     if (is_sharded_head()) {
         const std::size_t n = std::min(state_->stages.size(), sharded_unembed_.graphs.size());
@@ -479,10 +487,14 @@ std::size_t Qwen4Runtime::multi_slot_overhead_bytes(int slots) const noexcept {
             snap_slot_b +=
                 static_cast<std::size_t>(k_max_decode_m) * ple_conv_state_bytes(model_);
         }
-        gdn_ver_delta_b += ng * delta_m * qkv_dim * sizeof(__nv_bfloat16);
+        gdn_ver_delta_b += 2u * ng * delta_m * qkv_dim * sizeof(__nv_bfloat16);
         const std::size_t a_off_max = gdn_ver_ba_a_offset(gdn_vh, m_max);
         const std::size_t a_off_1 = gdn_ver_ba_a_offset(gdn_vh, k_max_decode_m);
         gdn_ver_delta_b += ng * 2 * (a_off_max - a_off_1) * sizeof(__nv_bfloat16);
+        if (num_taps_ > 0) {
+            gdn_ver_delta_b += static_cast<std::size_t>(m_max) * static_cast<std::size_t>(num_taps_) *
+                               static_cast<std::size_t>(model_.hidden) * sizeof(uint16_t);
+        }
     }
 
     const std::size_t sb = sealed ? kv::seal_sink_visit_bytes(local_model_) : 0;
@@ -1027,6 +1039,32 @@ void Qwen4Runtime::allocate_stage_state(StageState& st, int ctx_tokens) {
         st.batch_commit_h2d_done[i] = cuda::Event::create();
         st.batch_commit_h2d_in_flight[i] = false;
     }
+    for (std::size_t i = 0; i < st.solo_tree_h2d_done.size(); ++i) {
+        if (st.solo_tree_h2d_in_flight[i] && st.solo_tree_h2d_done[i]) {
+            st.solo_tree_h2d_done[i].sync();
+        }
+        st.solo_tree_h2d_done[i] = cuda::Event::create();
+        st.solo_tree_h2d_in_flight[i] = false;
+    }
+    for (std::size_t i = 0; i < st.batch_tree_h2d_done.size(); ++i) {
+        if (st.batch_tree_h2d_in_flight[i] && st.batch_tree_h2d_done[i]) {
+            st.batch_tree_h2d_done[i].sync();
+        }
+        st.batch_tree_h2d_done[i] = cuda::Event::create();
+        st.batch_tree_h2d_in_flight[i] = false;
+    }
+    for (std::size_t i = 0; i < st.batch_tree_commit_h2d_done.size(); ++i) {
+        if (st.batch_tree_commit_h2d_in_flight[i] && st.batch_tree_commit_h2d_done[i]) {
+            st.batch_tree_commit_h2d_done[i].sync();
+        }
+        st.batch_tree_commit_h2d_done[i] = cuda::Event::create();
+        st.batch_tree_commit_h2d_in_flight[i] = false;
+    }
+    if (st.solo_flush_h2d_in_flight && st.solo_flush_h2d_done) {
+        st.solo_flush_h2d_done.sync();
+    }
+    st.solo_flush_h2d_done = cuda::Event::create();
+    st.solo_flush_h2d_in_flight = false;
     if (st.penalty_h2d_in_flight && st.penalty_h2d_done) {
         st.penalty_h2d_done.sync();
     }
@@ -1057,13 +1095,15 @@ void Qwen4Runtime::allocate_stage_state(StageState& st, int ctx_tokens) {
     const std::size_t nf = st.full_layers.size();
     const std::size_t ng = st.gdn_layers.size();
     const bool spec_enabled = (drafter_ != nullptr || cfg_.enable_spec);
+    const bool tree_enabled = spec_enabled && !is_tp() && state_->stages.size() == 1;
     const auto num_gdn = static_cast<std::size_t>(state_->num_gdn);
     const auto num_full = static_cast<std::size_t>(state_->num_full);
     const auto n_live = static_cast<std::size_t>(num_slots_);
     const auto n_phys = n_live + 1u;
     state_->dummy_slot = num_slots_;
     const int b_bucket_max = max_batch_bucket(num_slots_);
-    state_->max_decode_rows = b_bucket_max * k_max_decode_m;
+    state_->max_decode_rows = std::max(b_bucket_max * k_max_decode_m,
+                                       tree_enabled ? k_max_solo_tree_nodes : k_max_decode_m);
     const int m_max = state_->max_decode_rows;
     const bool has_ple_stage = st.front && state_->has_ple;
     const Stream s = st.stream.get();
@@ -1080,10 +1120,25 @@ void Qwen4Runtime::allocate_stage_state(StageState& st, int ctx_tokens) {
     std::fill(std::begin(st.qsa_k_tail_snap), std::end(st.qsa_k_tail_snap), nullptr);
     std::fill(std::begin(st.qsa_k_pool), std::end(st.qsa_k_pool), nullptr);
     std::fill(std::begin(st.d_attn_slots), std::end(st.d_attn_slots), nullptr);
+    std::fill(std::begin(st.tree_k_idx_stash), std::end(st.tree_k_idx_stash), nullptr);
+    st.tree_k_idx_gathered = nullptr;
+    st.ple_conv_in_stash = nullptr;
+    st.dev_batch_taps_gathered = nullptr;
     st.gdn_conv.assign(num_gdn, nullptr);
     st.gdn_rec.assign(num_gdn, nullptr);
     st.gdn_replay_params = {};
     st.gdn_batch_replay_params = {};
+    st.gdn_tree_replay_params = {};
+    st.gdn_batch_tree_replay_params = {};
+    st.d_slot_gdn_rec_ptrs.clear();
+    st.d_slot_gdn_conv_ptrs.clear();
+    st.solo_gdn_conv_alt.clear();
+    for (int bk = 0; bk < 2; ++bk) {
+        st.gdn_ver_conv_out_bank[static_cast<std::size_t>(bk)].clear();
+        st.gdn_ver_conv_in_bank[static_cast<std::size_t>(bk)].clear();
+        st.gdn_ver_ba_bank[static_cast<std::size_t>(bk)].clear();
+    }
+    st.gdn_ver_ba_max_rows = {m_max, k_max_solo_tree_nodes};
     st.d_snap_copy_descs = nullptr;
     st.d_batch_snap_descs = nullptr;
     st.snap_copy_count = 0;
@@ -1097,6 +1152,16 @@ void Qwen4Runtime::allocate_stage_state(StageState& st, int ctx_tokens) {
         st.gdn_conv_snap.assign(num_gdn, nullptr);
         st.gdn_ver_conv_out.assign(num_gdn, nullptr);
         st.gdn_ver_ba.assign(num_gdn, nullptr);
+        if (tree_enabled) {
+            st.solo_gdn_conv_alt.assign(num_gdn, nullptr);
+            st.d_slot_gdn_rec_ptrs.assign(n_live, nullptr);
+            st.d_slot_gdn_conv_ptrs.assign(n_live, nullptr);
+            for (int bk = 0; bk < 2; ++bk) {
+                st.gdn_ver_conv_out_bank[static_cast<std::size_t>(bk)].assign(num_gdn, nullptr);
+                st.gdn_ver_conv_in_bank[static_cast<std::size_t>(bk)].assign(num_gdn, nullptr);
+                st.gdn_ver_ba_bank[static_cast<std::size_t>(bk)].assign(num_gdn, nullptr);
+            }
+        }
     } else {
         st.gdn_conv_snap.clear();
         st.gdn_ver_conv_out.clear();
@@ -1305,16 +1370,37 @@ void Qwen4Runtime::allocate_stage_state(StageState& st, int ctx_tokens) {
             static_cast<std::size_t>(m_max) * qkv_dim * sizeof(__nv_bfloat16);
         const std::size_t a_elem_off = gdn_ver_ba_a_offset(gdn_vh, m_max);
         const std::size_t ver_ba_b = 2 * a_elem_off * sizeof(__nv_bfloat16);
+        const std::size_t solo_conv_b =
+            static_cast<std::size_t>(k_max_solo_tree_nodes) * qkv_dim * sizeof(__nv_bfloat16);
+        const std::size_t a_elem_off_b1 = gdn_ver_ba_a_offset(gdn_vh, k_max_solo_tree_nodes);
+        const std::size_t solo_ba_b = 2 * a_elem_off_b1 * sizeof(__nv_bfloat16);
+        const std::size_t gdn_conv_single_b = gdn_conv_layer_elems(local_model_) * sizeof(float);
         const std::size_t qsa_snap_b = static_cast<std::size_t>(k_max_decode_m) * tail_b;
         const std::size_t ple_snap_b =
             has_ple_stage
                 ? static_cast<std::size_t>(k_max_decode_m) * ple_conv_state_bytes(model_)
+                : 0;
+        const int hc_count = model_.hc_count > 0 ? model_.hc_count : k_hc_count;
+        const std::size_t hc_dim = static_cast<std::size_t>(hc_count * model_.hidden);
+        const int idx_kv =
+            model_.indexer_kv_heads > 0 ? model_.indexer_kv_heads : k_idx_kv_heads;
+        const std::size_t tree_k_idx_b = static_cast<std::size_t>(m_max) *
+                                         static_cast<std::size_t>(idx_kv * idx_hd) *
+                                         sizeof(__nv_bfloat16);
+        const std::size_t batch_taps_b =
+            (tree_enabled && st.head && num_taps_ > 0 && num_slots_ > 1)
+                ? static_cast<std::size_t>(m_max) * static_cast<std::size_t>(num_taps_) *
+                      static_cast<std::size_t>(model_.hidden) * sizeof(uint16_t)
                 : 0;
         const std::size_t snap_copy_n = ng + nf + (has_ple_stage ? std::size_t{1} : std::size_t{0});
 
         ArenaPack b;
         std::vector<std::size_t> cs_off(n_phys * ng), qs_off(n_phys * nf), ps_off(n_phys, 0);
         std::vector<std::size_t> vc_off(ng), vb_off(ng);
+        std::vector<std::size_t> vci0_off(tree_enabled ? ng : 0), vc1_off(tree_enabled ? ng : 0),
+            vci1_off(tree_enabled ? ng : 0), vb1_off(tree_enabled ? ng : 0),
+            alt_conv_off(tree_enabled ? ng : 0);
+        std::vector<std::size_t> tk_off(tree_enabled ? nf : 0);
         for (std::size_t sl = 0; sl < n_phys; ++sl) {
             for (std::size_t i = 0; i < ng; ++i) {
                 cs_off[sl * ng + i] = b.add("gdn_conv_snap", conv_b, k_align);
@@ -1329,7 +1415,28 @@ void Qwen4Runtime::allocate_stage_state(StageState& st, int ctx_tokens) {
         for (std::size_t i = 0; i < ng; ++i) {
             vc_off[i] = b.add("gdn_ver_conv_out", ver_conv_b, k_align);
             vb_off[i] = b.add("gdn_ver_ba", ver_ba_b, k_align);
+            if (tree_enabled) {
+                vci0_off[i] = b.add("gdn_ver_conv_in0", ver_conv_b, k_align);
+                vc1_off[i] = b.add("gdn_ver_conv_out1", solo_conv_b, k_align);
+                vci1_off[i] = b.add("gdn_ver_conv_in1", solo_conv_b, k_align);
+                vb1_off[i] = b.add("gdn_ver_ba1", solo_ba_b, k_align);
+                alt_conv_off[i] = b.add("solo_gdn_conv_alt", gdn_conv_single_b, k_align);
+            }
         }
+        const std::size_t o_ple_in_stash =
+            (tree_enabled && has_ple_stage)
+                ? b.add("ple_conv_in_stash",
+                        static_cast<std::size_t>(m_max) * hc_dim * sizeof(__nv_bfloat16), k_align)
+                : 0;
+        if (tree_enabled) {
+            for (std::size_t i = 0; i < nf; ++i) {
+                tk_off[i] = b.add("tree_k_idx_stash", tree_k_idx_b, k_align);
+            }
+        }
+        const std::size_t o_tk_gathered =
+            (tree_enabled && nf > 0) ? b.add("tree_k_idx_gathered", tree_k_idx_b, k_align) : 0;
+        const std::size_t o_btaps_gathered =
+            batch_taps_b > 0 ? b.add("batch_taps_gathered", batch_taps_b, k_align) : 0;
         const std::size_t o_rec_ptrs =
             ng > 0 ? b.add("gdn_rec_ptrs", ng * sizeof(float*), k_align) : 0;
         const std::size_t o_vconv_ptrs =
@@ -1344,6 +1451,34 @@ void Qwen4Runtime::allocate_stage_state(StageState& st, int ctx_tokens) {
             ng > 0 ? b.add("gdn_dt_bias_ptrs", ng * sizeof(const float*), k_align) : 0;
         const std::size_t o_ba_strides =
             ng > 0 ? b.add("gdn_ba_strides", ng * sizeof(int32_t), k_align) : 0;
+        const std::size_t o_vconvin0_ptrs =
+            (tree_enabled && ng > 0)
+                ? b.add("gdn_ver_convin0_ptrs", ng * sizeof(const __nv_bfloat16*), k_align)
+                : 0;
+        const std::size_t o_vconv1_ptrs =
+            (tree_enabled && ng > 0)
+                ? b.add("gdn_ver_conv1_ptrs", ng * sizeof(const __nv_bfloat16*), k_align)
+                : 0;
+        const std::size_t o_vconvin1_ptrs =
+            (tree_enabled && ng > 0)
+                ? b.add("gdn_ver_convin1_ptrs", ng * sizeof(const __nv_bfloat16*), k_align)
+                : 0;
+        const std::size_t o_va1_ptrs =
+            (tree_enabled && ng > 0)
+                ? b.add("gdn_ver_a1_ptrs", ng * sizeof(const __nv_bfloat16*), k_align)
+                : 0;
+        const std::size_t o_vb1_ptrs =
+            (tree_enabled && ng > 0)
+                ? b.add("gdn_ver_b1_ptrs", ng * sizeof(const __nv_bfloat16*), k_align)
+                : 0;
+        std::vector<std::size_t> o_slot_rec_ptrs(tree_enabled && ng > 0 ? n_live : 0);
+        std::vector<std::size_t> o_slot_conv_ptrs(tree_enabled && ng > 0 ? n_live : 0);
+        if (tree_enabled && ng > 0) {
+            for (std::size_t sl = 0; sl < n_live; ++sl) {
+                o_slot_rec_ptrs[sl] = b.add("slot_gdn_rec_ptrs", ng * sizeof(float*), k_align);
+                o_slot_conv_ptrs[sl] = b.add("slot_gdn_conv_ptrs", ng * sizeof(float*), k_align);
+            }
+        }
         const std::size_t o_batch_descs =
             snap_copy_n > 0
                 ? b.add("batch_snap_descs",
@@ -1370,6 +1505,39 @@ void Qwen4Runtime::allocate_stage_state(StageState& st, int ctx_tokens) {
             const auto g = static_cast<std::size_t>(gdn_index(st.gdn_layers[i], iv));
             st.gdn_ver_conv_out[g] = reinterpret_cast<__nv_bfloat16*>(st.snap_arena.at(vc_off[i]));
             st.gdn_ver_ba[g] = reinterpret_cast<__nv_bfloat16*>(st.snap_arena.at(vb_off[i]));
+            if (tree_enabled) {
+                st.gdn_ver_conv_out_bank[0][g] = st.gdn_ver_conv_out[g];
+                st.gdn_ver_ba_bank[0][g] = st.gdn_ver_ba[g];
+                st.gdn_ver_conv_in_bank[0][g] =
+                    reinterpret_cast<__nv_bfloat16*>(st.snap_arena.at(vci0_off[i]));
+                st.gdn_ver_conv_out_bank[1][g] =
+                    reinterpret_cast<__nv_bfloat16*>(st.snap_arena.at(vc1_off[i]));
+                st.gdn_ver_conv_in_bank[1][g] =
+                    reinterpret_cast<__nv_bfloat16*>(st.snap_arena.at(vci1_off[i]));
+                st.gdn_ver_ba_bank[1][g] =
+                    reinterpret_cast<__nv_bfloat16*>(st.snap_arena.at(vb1_off[i]));
+                st.solo_gdn_conv_alt[g] =
+                    reinterpret_cast<float*>(st.snap_arena.at(alt_conv_off[i]));
+            }
+        }
+        if (tree_enabled && has_ple_stage) {
+            st.ple_conv_in_stash =
+                reinterpret_cast<__nv_bfloat16*>(st.snap_arena.at(o_ple_in_stash));
+        }
+        if (tree_enabled) {
+            for (std::size_t i = 0; i < nf; ++i) {
+                const auto f = static_cast<std::size_t>(full_attn_index(st.full_layers[i], iv));
+                st.tree_k_idx_stash[f] =
+                    reinterpret_cast<__nv_bfloat16*>(st.snap_arena.at(tk_off[i]));
+            }
+            if (nf > 0) {
+                st.tree_k_idx_gathered =
+                    reinterpret_cast<__nv_bfloat16*>(st.snap_arena.at(o_tk_gathered));
+            }
+            if (batch_taps_b > 0) {
+                st.dev_batch_taps_gathered =
+                    reinterpret_cast<uint16_t*>(st.snap_arena.at(o_btaps_gathered));
+            }
         }
 
         std::vector<float*> h_rec_ptrs;
@@ -1474,6 +1642,128 @@ void Qwen4Runtime::allocate_stage_state(StageState& st, int ctx_tokens) {
                 .dt_bias_dev = d_dt_ptrs,
                 .ba_stride_dev = d_ba_strides,
             };
+
+            if (tree_enabled) {
+                std::vector<const __nv_bfloat16*> h_convin0_ptrs(ng), h_conv1_ptrs(ng),
+                    h_convin1_ptrs(ng), h_a1_ptrs(ng), h_b1_ptrs(ng);
+                for (std::size_t i = 0; i < ng; ++i) {
+                    const int il = st.gdn_layers[i];
+                    const LayerWeights& lw = sw.layers[static_cast<std::size_t>(il)];
+                    const bool layer_merged_ba = (lw.gdn.ba.data != nullptr);
+                    const auto g = static_cast<std::size_t>(gdn_index(il, iv));
+                    const __nv_bfloat16* const ba1_base = st.gdn_ver_ba_bank[1][g];
+                    h_convin0_ptrs[i] = st.gdn_ver_conv_in_bank[0][g];
+                    h_conv1_ptrs[i] = st.gdn_ver_conv_out_bank[1][g];
+                    h_convin1_ptrs[i] = st.gdn_ver_conv_in_bank[1][g];
+                    h_b1_ptrs[i] = ba1_base;
+                    h_a1_ptrs[i] = layer_merged_ba ? (ba1_base + gdn_vh) : (ba1_base + a_elem_off_b1);
+                }
+                auto* d_convin0_ptrs =
+                    reinterpret_cast<const __nv_bfloat16**>(st.snap_arena.at(o_vconvin0_ptrs));
+                auto* d_conv1_ptrs =
+                    reinterpret_cast<const __nv_bfloat16**>(st.snap_arena.at(o_vconv1_ptrs));
+                auto* d_convin1_ptrs =
+                    reinterpret_cast<const __nv_bfloat16**>(st.snap_arena.at(o_vconvin1_ptrs));
+                auto* d_a1_ptrs =
+                    reinterpret_cast<const __nv_bfloat16**>(st.snap_arena.at(o_va1_ptrs));
+                auto* d_b1_ptrs =
+                    reinterpret_cast<const __nv_bfloat16**>(st.snap_arena.at(o_vb1_ptrs));
+                CUDA_CHECK(cudaMemcpyAsync(d_convin0_ptrs, h_convin0_ptrs.data(),
+                                           ng * sizeof(const __nv_bfloat16*),
+                                           cudaMemcpyHostToDevice, s));
+                CUDA_CHECK(cudaMemcpyAsync(d_conv1_ptrs, h_conv1_ptrs.data(),
+                                           ng * sizeof(const __nv_bfloat16*),
+                                           cudaMemcpyHostToDevice, s));
+                CUDA_CHECK(cudaMemcpyAsync(d_convin1_ptrs, h_convin1_ptrs.data(),
+                                           ng * sizeof(const __nv_bfloat16*),
+                                           cudaMemcpyHostToDevice, s));
+                CUDA_CHECK(cudaMemcpyAsync(d_a1_ptrs, h_a1_ptrs.data(),
+                                           ng * sizeof(const __nv_bfloat16*),
+                                           cudaMemcpyHostToDevice, s));
+                CUDA_CHECK(cudaMemcpyAsync(d_b1_ptrs, h_b1_ptrs.data(),
+                                           ng * sizeof(const __nv_bfloat16*),
+                                           cudaMemcpyHostToDevice, s));
+                std::vector<float*> h_sl_rec(ng), h_sl_conv(ng);
+                for (std::size_t sl = 0; sl < n_live; ++sl) {
+                    const StageSlotState& ss = st.slots[sl];
+                    for (std::size_t i = 0; i < ng; ++i) {
+                        const auto g = static_cast<std::size_t>(gdn_index(st.gdn_layers[i], iv));
+                        h_sl_rec[i] = ss.gdn_rec[g];
+                        h_sl_conv[i] = ss.gdn_conv[g];
+                    }
+                    st.d_slot_gdn_rec_ptrs[sl] =
+                        reinterpret_cast<float**>(st.snap_arena.at(o_slot_rec_ptrs[sl]));
+                    st.d_slot_gdn_conv_ptrs[sl] =
+                        reinterpret_cast<float**>(st.snap_arena.at(o_slot_conv_ptrs[sl]));
+                    CUDA_CHECK(cudaMemcpyAsync(st.d_slot_gdn_rec_ptrs[sl], h_sl_rec.data(),
+                                               ng * sizeof(float*), cudaMemcpyHostToDevice, s));
+                    CUDA_CHECK(cudaMemcpyAsync(st.d_slot_gdn_conv_ptrs[sl], h_sl_conv.data(),
+                                               ng * sizeof(float*), cudaMemcpyHostToDevice, s));
+                }
+                st.gdn_tree_replay_params[0] = kernels::gdn::TreeReplayCommitParams{
+                    .shape = gshape,
+                    .num_layers = static_cast<int>(ng),
+                    .max_nodes = k_max_solo_tree_nodes,
+                    .ba_stride = gdn_vh,
+                    .a_is_neg_exp = a_is_neg_exp,
+                    .commit_conv = true,
+                    .rec_states_dev = st.d_slot_gdn_rec_ptrs[0],
+                    .conv_states_dev = st.d_slot_gdn_conv_ptrs[0],
+                    .conv_snapshots_dev = nullptr,
+                    .conv_in_dev = d_convin0_ptrs,
+                    .conv_out_dev = d_conv_ptrs,
+                    .a_dev = d_a_ptrs,
+                    .b_dev = d_b_ptrs,
+                    .a_log_dev = d_alog_ptrs,
+                    .dt_bias_dev = d_dt_ptrs,
+                    .ba_stride_dev = d_ba_strides,
+                    .path_nodes_dev = nullptr,
+                    .path_len_dev = nullptr,
+                    .path_len = 0,
+                };
+                st.gdn_tree_replay_params[1] = kernels::gdn::TreeReplayCommitParams{
+                    .shape = gshape,
+                    .num_layers = static_cast<int>(ng),
+                    .max_nodes = k_max_solo_tree_nodes,
+                    .ba_stride = gdn_vh,
+                    .a_is_neg_exp = a_is_neg_exp,
+                    .commit_conv = true,
+                    .rec_states_dev = st.d_slot_gdn_rec_ptrs[0],
+                    .conv_states_dev = st.d_slot_gdn_conv_ptrs[0],
+                    .conv_snapshots_dev = nullptr,
+                    .conv_in_dev = d_convin1_ptrs,
+                    .conv_out_dev = d_conv1_ptrs,
+                    .a_dev = d_a1_ptrs,
+                    .b_dev = d_b1_ptrs,
+                    .a_log_dev = d_alog_ptrs,
+                    .dt_bias_dev = d_dt_ptrs,
+                    .ba_stride_dev = d_ba_strides,
+                    .path_nodes_dev = nullptr,
+                    .path_len_dev = nullptr,
+                    .path_len = 0,
+                };
+                st.gdn_batch_tree_replay_params = kernels::gdn::BatchTreeReplayCommitParams{
+                    .shape = gshape,
+                    .num_layers = static_cast<int>(ng),
+                    .b_bucket = 0,
+                    .m_stride = k_max_decode_m,
+                    .path_stride = k_max_decode_m,
+                    .ba_stride = gdn_vh,
+                    .a_is_neg_exp = a_is_neg_exp,
+                    .commit_conv = true,
+                    .slots_dev = nullptr,
+                    .lanes_dev = nullptr,
+                    .path_nodes_dev = nullptr,
+                    .path_lens_dev = nullptr,
+                    .conv_in_dev = d_convin0_ptrs,
+                    .conv_out_dev = d_conv_ptrs,
+                    .a_dev = d_a_ptrs,
+                    .b_dev = d_b_ptrs,
+                    .a_log_dev = d_alog_ptrs,
+                    .dt_bias_dev = d_dt_ptrs,
+                    .ba_stride_dev = d_ba_strides,
+                };
+            }
         }
 
         std::vector<kernels_q4::SnapCopyDesc> h_batch_descs;
@@ -1600,6 +1890,9 @@ void Qwen4Runtime::allocate_stage_state(StageState& st, int ctx_tokens) {
                 }
                 if (spec_enabled) {
                     st.gdn_batch_replay_params.slots_dev = st.d_gdn_slots_table;
+                    if (tree_enabled) {
+                        st.gdn_batch_tree_replay_params.slots_dev = st.d_gdn_slots_table;
+                    }
                 }
             }
 
@@ -1702,7 +1995,7 @@ void Qwen4Runtime::allocate_stage_state(StageState& st, int ctx_tokens) {
         const kernels::moe::Shape loc_mshape = kernels::moe::Shape::from(local_model_);
         kernels::moe::WorkspaceBytes mwb = kernels::moe::workspace_bytes(
             cfg_.facts, cfg_.profile.precision.paths, k_max_decode_m,
-            num_slots_ > 1 ? m_max : 0, loc_mshape);
+            m_max > k_max_decode_m ? m_max : 0, loc_mshape);
         if (st.head && is_tp()) {
             const kernels::moe::WorkspaceBytes full_mwb = kernels::moe::workspace_bytes(
                 cfg_.facts, cfg_.profile.precision.paths, k_max_decode_m, 0,
@@ -1726,14 +2019,28 @@ void Qwen4Runtime::allocate_stage_state(StageState& st, int ctx_tokens) {
         static_assert(hc_split_done_b >= 32 * sizeof(uint32_t));
         const int idx_budget = model_.indexer_budget > 0 ? model_.indexer_budget : k_idx_budget;
         const int top_blocks = std::max(k_idx_top_blocks, idx_budget / ratio);
-        const std::size_t qsa_union_b = std::max<std::size_t>(
+        const std::size_t qsa_union_b = std::max({
             std::size_t{32} << 10,
-            kernels::attn::gqa_batch_sparse_union_scratch_bytes(
-                b_bucket_max, k_max_decode_m, top_blocks));
+            kernels::attn::gqa_batch_sparse_union_scratch_bytes(b_bucket_max, k_max_decode_m,
+                                                                top_blocks),
+            kernels::attn::gqa_sparse_union_scratch_bytes(k_max_solo_tree_nodes, top_blocks),
+        });
 
         ArenaPack b;
         const std::size_t o_bin = b.add("batch_in", sizeof(BatchInputStageSlot), k_align);
         const std::size_t o_bcm = b.add("batch_cm", sizeof(BatchCommitStageSlot), k_align);
+        const std::size_t o_stree = b.add("solo_tree", sizeof(SoloTreeStageSlot), k_align);
+        const std::size_t o_btree = b.add("batch_tree", sizeof(BatchTreeStageSlot), k_align);
+        const std::size_t o_btcm = b.add("batch_tree_cm", sizeof(BatchTreeCommitSlot), k_align);
+        const std::size_t o_tver =
+            st.head ? b.add("tree_verify",
+                            static_cast<std::size_t>(kernels_q4::k_max_batch) *
+                                sizeof(kernels::head::TreeVerifyResult),
+                            k_align)
+                    : 0;
+        const std::size_t o_fpath =
+            b.add("flush_path", static_cast<std::size_t>(k_max_solo_tree_nodes) * sizeof(int32_t),
+                  k_align);
         const std::size_t o_tok =
             (st.front || st.head)
                 ? b.add("tok", static_cast<std::size_t>(m_max) * sizeof(int32_t), k_align)
@@ -1893,8 +2200,21 @@ void Qwen4Runtime::allocate_stage_state(StageState& st, int ctx_tokens) {
         st.fixed_io_arena.resize(b.finish());
         st.dev_batch_input = reinterpret_cast<BatchInputStageSlot*>(st.fixed_io_arena.at(o_bin));
         st.dev_batch_commit = reinterpret_cast<BatchCommitStageSlot*>(st.fixed_io_arena.at(o_bcm));
+        st.dev_solo_tree = reinterpret_cast<SoloTreeStageSlot*>(st.fixed_io_arena.at(o_stree));
+        st.dev_batch_tree = reinterpret_cast<BatchTreeStageSlot*>(st.fixed_io_arena.at(o_btree));
+        st.dev_batch_tree_commit =
+            reinterpret_cast<BatchTreeCommitSlot*>(st.fixed_io_arena.at(o_btcm));
+        st.dev_tree_verify =
+            st.head ? reinterpret_cast<kernels::head::TreeVerifyResult*>(st.fixed_io_arena.at(o_tver))
+                    : nullptr;
+        st.dev_flush_path_nodes = reinterpret_cast<int32_t*>(st.fixed_io_arena.at(o_fpath));
         if (spec_enabled && ng > 0) {
             st.gdn_batch_replay_params.lanes_dev = st.dev_batch_commit->gdn_lanes;
+            if (tree_enabled) {
+                st.gdn_batch_tree_replay_params.lanes_dev = st.dev_batch_tree_commit->gdn_lanes;
+                st.gdn_batch_tree_replay_params.path_nodes_dev = st.dev_batch_tree_commit->path_nodes;
+                st.gdn_batch_tree_replay_params.path_lens_dev = st.dev_batch_tree_commit->path_lens;
+            }
         }
         if (st.front || st.head) {
             st.dev_tokens = reinterpret_cast<int32_t*>(st.fixed_io_arena.at(o_tok));
@@ -2063,7 +2383,10 @@ void Qwen4Runtime::allocate_state(int ctx_tokens) {
                                           : draft::k_slot_suffix_hist_tokens;
         sl.suffix = draft::ConsensusSuffix(suf_cap, img_pad_id);
         sl.suffix_aimd.reset();
+        sl.draft_policy.configure(false);
     }
+    state_->pending_gdn_fold = PendingSoloGdnFold{};
+    batch_draft_policy_.reset();
 
     for (StageState& st : state_->stages) allocate_stage_state(st, ctx_tokens);
 
@@ -2108,6 +2431,32 @@ void Qwen4Runtime::allocate_state(int ctx_tokens) {
             pb.add("bcm_ring",
                    static_cast<std::size_t>(k_input_stage_slots) * sizeof(BatchCommitStageSlot),
                    k_align);
+        const std::size_t o_stree_ring =
+            pb.add("stree_ring",
+                   static_cast<std::size_t>(k_input_stage_slots) * sizeof(SoloTreeStageSlot),
+                   k_align);
+        const std::size_t o_btree_ring =
+            pb.add("btree_ring",
+                   static_cast<std::size_t>(k_input_stage_slots) * sizeof(BatchTreeStageSlot),
+                   k_align);
+        const std::size_t o_btcm_ring =
+            pb.add("btcm_ring",
+                   static_cast<std::size_t>(k_input_stage_slots) * sizeof(BatchTreeCommitSlot),
+                   k_align);
+        const std::size_t o_tver =
+            pb.add("tree_verify",
+                   static_cast<std::size_t>(kernels_q4::k_max_batch) *
+                       sizeof(kernels::head::TreeVerifyResult),
+                   k_align);
+        const std::size_t o_tspec =
+            pb.add("tree_spec",
+                   static_cast<std::size_t>(kernels_q4::k_max_batch) * sizeof(dflash2::TreeSpec),
+                   k_align);
+        const std::size_t o_tevict = pb.add("tree_evict", sizeof(dflash2::TreeSpec), k_align);
+        const std::size_t o_tmeta = pb.add("tree_meta", sizeof(dflash2::TreeDraftMeta), k_align);
+        const std::size_t o_fpath =
+            pb.add("flush_path", static_cast<std::size_t>(k_max_solo_tree_nodes) * sizeof(int32_t),
+                   k_align);
         const std::size_t o_pen_tok =
             pb.add("pen_tok",
                    static_cast<std::size_t>(State::k_penalty_chunk) * sizeof(int32_t), k_align);
@@ -2137,6 +2486,19 @@ void Qwen4Runtime::allocate_state(int ctx_tokens) {
         state_->host_batch_commit_ring_pinned =
             reinterpret_cast<BatchCommitStageSlot*>(p + o_bcm_ring);
         state_->batch_commit_ring_slot = 0;
+        state_->host_solo_tree_ring_pinned = reinterpret_cast<SoloTreeStageSlot*>(p + o_stree_ring);
+        state_->solo_tree_ring_slot = 0;
+        state_->host_batch_tree_ring_pinned = reinterpret_cast<BatchTreeStageSlot*>(p + o_btree_ring);
+        state_->batch_tree_ring_slot = 0;
+        state_->host_batch_tree_commit_ring_pinned =
+            reinterpret_cast<BatchTreeCommitSlot*>(p + o_btcm_ring);
+        state_->batch_tree_commit_ring_slot = 0;
+        state_->host_tree_verify_pinned =
+            reinterpret_cast<kernels::head::TreeVerifyResult*>(p + o_tver);
+        state_->host_tree_spec_pinned = reinterpret_cast<dflash2::TreeSpec*>(p + o_tspec);
+        state_->host_tree_evict_pinned = reinterpret_cast<dflash2::TreeSpec*>(p + o_tevict);
+        state_->host_tree_meta_pinned = reinterpret_cast<dflash2::TreeDraftMeta*>(p + o_tmeta);
+        state_->host_flush_path_pinned = reinterpret_cast<int32_t*>(p + o_fpath);
         state_->host_penalty_tokens_pinned = reinterpret_cast<int32_t*>(p + o_pen_tok);
         state_->host_pen_cfg_pinned = reinterpret_cast<float*>(p + o_pen_cfg);
         if (state_->ckpt_meta_h2d_pending && state_->ckpt_meta_h2d_done) {
@@ -2237,12 +2599,15 @@ std::size_t Qwen4Runtime::measure_stage_prefill_scratch(const StageState& st,
         if (!weights_->embed_on_host) (void)mp.alloc<int32_t>(chunk_cap, 1);
         (void)mp.alloc<__nv_bfloat16>(chunk_cap, model_.hidden);
     }
+    HcPrefillCache hc_cache = alloc_hc_prefill_cache(mp, chunk_cap, hc_norm);
+    HcPrefillCache* const hc_cache_ptr = hc_cache.active ? &hc_cache : nullptr;
     bool hc_norm_valid = false;
     bool hc_q8_valid = false;
     for (int il = st.spec.layer_begin; il < st.spec.layer_end; ++il) {
         run_layer(mp, st, il, hc_state, hc_norm, hc_norm_valid, hc_q8_valid,
                   next_layer_norm_w(st, il, st.spec.layer_end, false), false, 0, nullptr, nullptr,
-                  true, false, false, nullptr);
+                  true, false, false, nullptr, 0, 1, 1, 0, -1, nullptr, nullptr, nullptr,
+                  hc_cache_ptr, next_layer_hc(st, il, st.spec.layer_end, false));
     }
     if (st.head || is_sharded_head()) {
         const HcWeights& stage_hc_head =
@@ -2250,7 +2615,7 @@ std::size_t Qwen4Runtime::measure_stage_prefill_scratch(const StageState& st,
         if (st.head && tap_slot_[static_cast<std::size_t>(model_.num_layers - 1)] >= 0) {
             bool dummy_q8 = false;
             (void)run_hc_mix(mp, stage_hc_head, hc_state, {}, nullptr, false, false, nullptr, 0, -1,
-                             dummy_q8);
+                             dummy_q8, nullptr, hc_cache_ptr);
         }
         auto last_hc = mp.alloc<__nv_bfloat16>(1, hc_dim);
         bool dummy_q8 = false;
@@ -2267,6 +2632,9 @@ std::size_t Qwen4Runtime::measure_stage_prefill_peak(const StageState& st,
     if (chunk_cap >= kernels::attn::k_qsa_u16_min_m) {
         peak = std::max(
             peak, measure_stage_prefill_scratch(st, kernels::attn::k_qsa_u16_min_m - 1));
+    }
+    if (chunk_cap >= k_hc_prefill_min_tokens) {
+        peak = std::max(peak, measure_stage_prefill_scratch(st, k_hc_prefill_min_tokens - 1));
     }
     return peak;
 }
@@ -2371,39 +2739,48 @@ std::size_t Qwen4Runtime::measure_stage_wide_verify_scratch(const StageState& st
 void Qwen4Runtime::allocate_stage_scratch(StageState& st, int chunk_cap) {
     const cuda::ScopedDevice guard(st.spec.device);
     const bool spec_enabled = (drafter_ != nullptr || cfg_.enable_spec);
+    const bool tree_enabled = spec_enabled && !is_tp() && state_->stages.size() == 1;
     const int b_bucket_max = max_batch_bucket(num_slots_);
+    TreeRunCtx dummy_solo_tree{};
+    dummy_solo_tree.active = true;
+    dummy_solo_tree.batched = false;
+    TreeRunCtx dummy_bat_tree{};
+    dummy_bat_tree.active = true;
+    dummy_bat_tree.batched = true;
     std::size_t decode_bytes = 0;
     for (std::size_t i = 0; i < segments_.size(); ++i) {
         if (!is_tp() && segments_[i].stage != st.stage_idx) continue;
-        auto measure_case = [&](int m_tokens, int b_bucket, bool record_snaps, bool sparse_qsa) {
+        auto measure_case = [&](int m_tokens, int b_bucket, bool record_snaps, bool sparse_qsa,
+                                const TreeRunCtx* tree_ctx = nullptr) {
             if (is_sharded_head() && b_bucket == 0) {
                 for (const HeadMode hm : {HeadMode::sharded_logits, HeadMode::sharded_argmax}) {
                     nn::Ctx m = nn::Ctx::measure();
                     emit_decode_segment(m, st, segments_[i], m_tokens, record_snaps, sparse_qsa,
                                         sparse_qsa ? state_->max_qsa_blocks : 0, b_bucket, hm,
-                                        false);
+                                        false, 0, tree_ctx);
                     decode_bytes = std::max(decode_bytes, m.total_bytes());
                 }
                 return;
             }
-            if (!is_sharded_head() && b_bucket == 0) {
+            if (!is_sharded_head()) {
                 nn::Ctx m_full = nn::Ctx::measure();
                 emit_decode_segment(m_full, st, segments_[i], m_tokens, record_snaps, sparse_qsa,
                                     sparse_qsa ? state_->max_qsa_blocks : 0, b_bucket,
-                                    HeadMode::full_logits, false);
+                                    HeadMode::full_logits, false, 0, tree_ctx);
                 decode_bytes = std::max(decode_bytes, m_full.total_bytes());
                 if (can_fuse_unsharded_argmax(m_tokens)) {
                     nn::Ctx m_fused = nn::Ctx::measure();
                     emit_decode_segment(m_fused, st, segments_[i], m_tokens, record_snaps,
                                         sparse_qsa, sparse_qsa ? state_->max_qsa_blocks : 0,
-                                        b_bucket, HeadMode::fused_argmax, false);
+                                        b_bucket, HeadMode::fused_argmax, false, 0, tree_ctx);
                     decode_bytes = std::max(decode_bytes, m_fused.total_bytes());
                 }
                 return;
             }
             nn::Ctx m = nn::Ctx::measure();
             emit_decode_segment(m, st, segments_[i], m_tokens, record_snaps, sparse_qsa,
-                                sparse_qsa ? state_->max_qsa_blocks : 0, b_bucket);
+                                sparse_qsa ? state_->max_qsa_blocks : 0, b_bucket,
+                                HeadMode::full_logits, false, 0, tree_ctx);
             decode_bytes = std::max(decode_bytes, m.total_bytes());
         };
         for (const bool sparse_qsa : {false, true}) {
@@ -2412,13 +2789,19 @@ void Qwen4Runtime::allocate_stage_scratch(StageState& st, int chunk_cap) {
             if (spec_enabled) {
                 measure_case(k_max_decode_m, 0, true, sparse_qsa);
             }
+            if (tree_enabled) {
+                measure_case(k_max_solo_tree_nodes, 0, true, sparse_qsa, &dummy_solo_tree);
+            }
             for (const int b : {1, 2, 3, 4, 8}) {
                 if (b > b_bucket_max) break;
-                for (const int ms : {1, 2, 4, 8}) {
+                for (const int ms : {1, 2, 4, 5, 6, 8}) {
                     if (ms > k_max_decode_m) break;
                     measure_case(b * ms, b, false, sparse_qsa);
                     if (spec_enabled) {
                         measure_case(b * ms, b, true, sparse_qsa);
+                    }
+                    if (tree_enabled && b >= 2 && b <= 4 && ms >= 4 && b * ms <= 32) {
+                        measure_case(b * ms, b, true, sparse_qsa, &dummy_bat_tree);
                     }
                 }
             }
@@ -2553,6 +2936,8 @@ void Qwen4Runtime::finalize_ctx_and_graphs(int fitted_ctx_tokens) {
 
 void Qwen4Runtime::reset_state() {
     state_->ple_prefetch.cancel_noexcept();
+    state_->pending_gdn_fold = PendingSoloGdnFold{};
+    batch_draft_policy_.reset_request();
     if (ar_ && !ar_.poll().ok()) {
         for (StageState& st : state_->stages) {
             const cuda::ScopedDevice guard(st.spec.device);
@@ -2613,6 +2998,7 @@ void Qwen4Runtime::reset_state() {
         state_->slots[0].has_first_logits = false;
         state_->slots[0].suffix.reset();
         state_->slots[0].suffix_aimd.reset();
+        state_->slots[0].draft_policy.reset_request();
         state_->slots[0].prefill.clear();
         state_->slots[0].decode.clear();
     }
@@ -2635,6 +3021,7 @@ std::size_t Qwen4Runtime::full_rows_bytes(int tokens) const noexcept {
 }
 
 void Qwen4Runtime::save_device_checkpoint() {
+    flush_pending_solo_gdn_fold();
     const int iv = full_interval(model_);
     const int ratio =
         model_.indexer_compress_ratio > 0 ? model_.indexer_compress_ratio : k_idx_compress;
@@ -2705,6 +3092,13 @@ void Qwen4Runtime::save_device_checkpoint() {
 }
 
 void Qwen4Runtime::restore_device_checkpoint() {
+    if (state_->pending_gdn_fold.active) {
+        if (state_->pending_gdn_fold.slot == 0) {
+            state_->pending_gdn_fold = PendingSoloGdnFold{};
+        } else {
+            flush_pending_solo_gdn_fold();
+        }
+    }
     const int iv = full_interval(model_);
     const int ratio =
         model_.indexer_compress_ratio > 0 ? model_.indexer_compress_ratio : k_idx_compress;
@@ -2773,8 +3167,14 @@ void Qwen4Runtime::restore_device_checkpoint() {
     state_->sealed_blocks = sealed_blocks_at(state_->cur_pos);
     state_->rope_pos_delta = state_->ckpt_rope_pos_delta;
     if (!state_->slots.empty()) {
-        state_->slots[0].suffix.restore_checkpoint();
-        state_->slots[0].suffix_aimd.reset();
+        SlotState& s0 = state_->slots[0];
+        s0.suffix.restore_checkpoint();
+        s0.suffix_aimd.reset();
+        s0.draft_policy.reset_request();
+        s0.decode.has_pending_tree = false;
+        s0.decode.has_pending_tree_evict = false;
+        s0.decode.has_pending_tree_meta = false;
+        s0.decode.pending_tree_on_device = false;
     }
     sync_legacy_to_slot0();
 }

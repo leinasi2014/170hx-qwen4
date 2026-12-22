@@ -8,14 +8,17 @@
 #include "core/cuda/peer.h"
 #include "core/cuda/stream.h"
 #include "kernels/attn/gqa_qsa.h"
+#include "kernels/common/tree_spec.h"
 #include "kernels/dense/dense.h"
 #include "kernels/gdn/gdn.h"
 #include "kernels/head/head.h"
 #include "kernels/moe/moe.h"
+#include "models/common/dflash2.h"
 #include "models/common/graph.h"
 #include "models/common/head_policy.h"
 #include "models/common/model.h"
 #include "models/common/pruned_head.h"
+#include "models/common/spec_policy.h"
 #include "models/common/suffix.h"
 #include "models/qwen4/arch.h"
 #include "models/qwen4/ple.h"
@@ -36,6 +39,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -215,6 +219,191 @@ static_assert(std::is_trivially_copyable_v<BatchCommitStageSlot>);
 inline constexpr int k_max_prefill_chunk = 4096;
 inline constexpr int k_wide_verify_max_m = draft::k_suffix_wide_max_tokens + 1;
 inline constexpr int k_ple_uva_prefill_direct_max = 256;
+inline constexpr int k_max_solo_tree_nodes = kernels_q4::k_qwen4_max_tree_nodes;
+inline constexpr int k_hc_prefill_min_tokens = 64;
+
+inline dflash2::TreeSpec trim_tree_prefix(const dflash2::TreeSpec& src, int target_count) noexcept {
+    dflash2::TreeSpec out{};
+    for (int i = 0; i < dflash2::k_max_tree_nodes; ++i) {
+        out.parent[i] = -1;
+        out.depth[i] = 0;
+        out.attn_mask[i] = 0ULL;
+        out.tokens[i] = 0;
+    }
+    const int src_n = std::clamp(src.count, 1, dflash2::k_max_tree_nodes);
+    const int n = std::clamp(target_count, 1, src_n);
+    if (n == src_n) {
+        out.count = n;
+        int max_d = 0;
+        const uint64_t keep_mask = dflash2::prefix_bitmask_u64(n);
+        for (int i = 0; i < n; ++i) {
+            out.parent[i] = src.parent[i];
+            out.depth[i] = src.depth[i];
+            out.attn_mask[i] = src.attn_mask[i] & keep_mask;
+            out.tokens[i] = src.tokens[i];
+            max_d = std::max(max_d, static_cast<int>(out.depth[i]));
+        }
+        out.max_depth = max_d;
+        return out;
+    }
+    std::array<int8_t, dflash2::k_max_tree_nodes> old_to_new{};
+    old_to_new.fill(-1);
+    std::array<int8_t, dflash2::k_max_tree_nodes> stk{};
+    int top = 0;
+    int out_n = 0;
+    stk[static_cast<std::size_t>(top++)] = 0;
+    while (top > 0 && out_n < n) {
+        const int u = static_cast<int>(stk[static_cast<std::size_t>(--top)]);
+        const int ni = out_n++;
+        old_to_new[static_cast<std::size_t>(u)] = static_cast<int8_t>(ni);
+        out.tokens[ni] = src.tokens[u];
+        if (ni == 0) {
+            out.parent[0] = -1;
+            out.depth[0] = 0;
+            out.attn_mask[0] = 1ULL;
+        } else {
+            const int op = static_cast<int>(src.parent[u]);
+            const int np =
+                (op >= 0 && op < src_n) ? static_cast<int>(old_to_new[static_cast<std::size_t>(op)]) : 0;
+            out.parent[ni] = static_cast<int8_t>(np);
+            out.depth[ni] = static_cast<int8_t>(static_cast<int>(out.depth[np]) + 1);
+            out.attn_mask[ni] = out.attn_mask[np] | (uint64_t{1} << ni);
+        }
+        for (int c = u + 1; c < src_n; ++c) {
+            if (static_cast<int>(src.parent[c]) == u && top < dflash2::k_max_tree_nodes) {
+                stk[static_cast<std::size_t>(top++)] = static_cast<int8_t>(c);
+            }
+        }
+    }
+    out.count = out_n;
+    int max_d = 0;
+    for (int i = 0; i < out_n; ++i) {
+        max_d = std::max(max_d, static_cast<int>(out.depth[i]));
+    }
+    out.max_depth = max_d;
+    return out;
+}
+
+inline bool is_linear_tree_spec(const dflash2::TreeSpec& ts) noexcept {
+    if (ts.count <= 0 || ts.count > dflash2::k_max_tree_nodes || ts.parent[0] != -1) return false;
+    for (int i = 1; i < ts.count; ++i) {
+        if (static_cast<int>(ts.parent[i]) != i - 1) return false;
+    }
+    return true;
+}
+
+inline dflash2::TreeConfig resolve_solo_tree_config(dflash2::DFlash2& df) noexcept {
+    const dflash2::TreeConfig cur = df.tree_config();
+    dflash2::TreeConfig cfg = cur;
+    cfg.enabled = true;
+    const int max_tree_n = std::min({8, df.config().block_size, df.max_tokens() + 1});
+    if (cfg.target_nodes <= 0 || cfg.target_nodes > max_tree_n) cfg.target_nodes = max_tree_n;
+    if (max_tree_n < 4) {
+        cfg.max_width = 1;
+        cfg.evict_nodes = 0;
+    } else {
+        if (cfg.evict_nodes <= 0 && cfg.target_nodes >= 8) cfg.evict_nodes = 5;
+        if (cfg.evict_nodes >= cfg.target_nodes) cfg.evict_nodes = 0;
+    }
+    if (cfg.enabled != cur.enabled || cfg.target_nodes != cur.target_nodes ||
+        cfg.evict_nodes != cur.evict_nodes || cfg.max_width != cur.max_width) {
+        df.configure_tree(cfg);
+    }
+    return cfg;
+}
+
+struct alignas(64) SoloTreeStageSlot {
+    kernels_q4::SoloStepArgs args{};
+    int32_t tokens[k_max_solo_tree_nodes]{};
+    int8_t parents_i8[k_max_solo_tree_nodes]{};
+    int32_t parents_i32[k_max_solo_tree_nodes]{};
+    int32_t depths_i32[k_max_solo_tree_nodes]{};
+    uint64_t attn_masks[k_max_solo_tree_nodes]{};
+    int32_t prev_path_nodes[k_max_solo_tree_nodes]{};
+    int32_t prev_path_len = 0;
+    int32_t num_nodes = 0;
+    uint64_t rng_counter = 0;
+    uint64_t draft_seed = 0;
+};
+static_assert(std::is_trivially_copyable_v<SoloTreeStageSlot>);
+
+struct alignas(64) BatchTreeStageSlot {
+    int8_t parents_i8[kernels_q4::k_hc_int8_max_m]{};
+    int32_t parents_i32[kernels_q4::k_hc_int8_max_m]{};
+    int32_t depths_i32[kernels_q4::k_hc_int8_max_m]{};
+    uint64_t attn_masks[kernels_q4::k_hc_int8_max_m]{};
+    int32_t num_nodes[kernels_q4::k_max_batch]{};
+    int32_t active[kernels_q4::k_max_batch]{};
+};
+static_assert(std::is_trivially_copyable_v<BatchTreeStageSlot>);
+
+struct alignas(64) BatchTreeCommitSlot {
+    kernels::attn::AttnLaneControl attn_lanes[kernels_q4::k_max_batch]{};
+    kernels::gdn::BatchLaneControl gdn_lanes[kernels_q4::k_max_batch]{};
+    kernels_q4::Qwen4BatchLaneDesc q4_lanes[kernels_q4::k_max_batch]{};
+    int32_t path_nodes[kernels_q4::k_hc_int8_max_m]{};
+    int32_t path_lens[kernels_q4::k_max_batch]{};
+};
+static_assert(std::is_trivially_copyable_v<BatchTreeCommitSlot>);
+
+struct PendingSoloGdnFold {
+    bool active = false;
+    int slot = 0;
+    uint8_t stash_bank = 0;
+    uint8_t conv_bank = 0;
+    int max_nodes = 0;
+    int path_len = 0;
+    std::array<int32_t, k_max_solo_tree_nodes> path_nodes{};
+};
+
+struct HcPrefillCache {
+    float* rs = nullptr;
+    __nv_bfloat16* xn_bf16 = nullptr;
+    void* xq = nullptr;
+    float* xs = nullptr;
+    std::array<float*, 2> inject_buf{};
+    int inject_idx = 0;
+    int tokens = 0;
+    int m_pad = 0;
+    kernels_q4::HcPrefillQuant quant_mode = kernels_q4::HcPrefillQuant::none;
+    kernels_q4::HcPrefillQuant ready_quant = kernels_q4::HcPrefillQuant::none;
+    bool active = false;
+    bool has_valid_read = false;
+    bool has_xn_bf16 = false;
+    bool has_inject = false;
+
+    float* cur_inject() const noexcept { return inject_buf[static_cast<std::size_t>(inject_idx)]; }
+    float* next_inject() const noexcept {
+        return inject_buf[static_cast<std::size_t>(inject_idx ^ 1)];
+    }
+    void advance_inject() noexcept { inject_idx ^= 1; }
+    void invalidate() noexcept {
+        has_valid_read = false;
+        has_xn_bf16 = false;
+        has_inject = false;
+        ready_quant = kernels_q4::HcPrefillQuant::none;
+    }
+};
+
+struct TreeRunCtx {
+    bool active = false;
+    bool batched = false;
+    int slot = 0;
+    int tree_stride = 0;
+    uint8_t gdn_stash_bank = 0;
+    uint8_t gdn_conv_in_bank = 0;
+    uint8_t gdn_conv_out_bank = 0;
+    bool use_deferred_fold = false;
+    bool gdn_linear_fast = false;
+    int prev_max_nodes = 0;
+    const int32_t* prev_path_nodes_dev = nullptr;
+    const int32_t* prev_path_len_dev = nullptr;
+    const int32_t* tokens_dev = nullptr;
+    const int8_t* parents_i8_dev = nullptr;
+    const int32_t* parents_i32_dev = nullptr;
+    const int32_t* depths_i32_dev = nullptr;
+    const uint64_t* attn_masks_dev = nullptr;
+};
 
 enum class HeadMode : uint8_t {
     full_logits = 0,
@@ -235,7 +424,43 @@ struct GraphKey {
     bool snapshots = false;
     bool sparse_qsa = false;
     bool with_penalty = false;
+    bool tree_mode = false;
     bool operator==(const GraphKey&) const noexcept = default;
+};
+
+struct SoloMegaGraphKey {
+    const void* drafter_ptr = nullptr;
+    const void* drafter_spec_dev = nullptr;
+    int m = 1;
+    int qsa_block_bucket = 0;
+    int slot = 0;
+    int drafter_tier = 0;
+    int tree_target_nodes = 0;
+    int tree_evict_nodes = 0;
+    int prev_max_nodes = 0;
+    HeadMode head_mode = HeadMode::full_logits;
+    uint8_t top_k = 0;
+    uint8_t gdn_fold_mode = 0;
+    bool gdn_linear_fast = false;
+    bool sparse_qsa = false;
+    bool stochastic = false;
+    bool has_taps = false;
+    bool fuse_draft = false;
+    uint32_t temp_bits = 0;
+    uint32_t top_p_bits = 0;
+    uint32_t min_p_bits = 0;
+    uint32_t softcap_bits = 0;
+    uint32_t draft_temp_bits = 0;
+    uint32_t tree_temp_bits = 0;
+    uint32_t tree_depth_decay_bits = 0;
+    int tree_max_width = 0;
+    bool operator==(const SoloMegaGraphKey&) const noexcept = default;
+};
+
+struct QsaTreeCommitKey {
+    int slot = 0;
+    int keep_len = 0;
+    bool operator==(const QsaTreeCommitKey&) const noexcept = default;
 };
 
 struct ShardedUnembedKey {
@@ -329,6 +554,8 @@ struct StageState {
     mutable cuda::Event aux_fork_event;
     mutable cuda::Event aux_join_event;
     std::unique_ptr<model::GraphCache<GraphKey, std::monostate, 320>> graphs;
+    std::unique_ptr<model::GraphCache<SoloMegaGraphKey, std::monostate, 128>> solo_mega_graphs;
+    std::unique_ptr<model::GraphCache<QsaTreeCommitKey, std::monostate, 64>> solo_qsa_commit_graphs;
 
     cuda::Arena kv_arena;
     cuda::Arena qsa_arena;
@@ -356,8 +583,21 @@ struct StageState {
     std::vector<float*> gdn_conv_snap;
     std::vector<__nv_bfloat16*> gdn_ver_conv_out;
     std::vector<__nv_bfloat16*> gdn_ver_ba;
+    std::array<std::vector<__nv_bfloat16*>, 2> gdn_ver_conv_out_bank;
+    std::array<std::vector<__nv_bfloat16*>, 2> gdn_ver_conv_in_bank;
+    std::array<std::vector<__nv_bfloat16*>, 2> gdn_ver_ba_bank;
+    std::array<int, 2> gdn_ver_ba_max_rows{};
+    std::vector<float*> solo_gdn_conv_alt;
+    std::vector<float**> d_slot_gdn_rec_ptrs;
+    std::vector<float**> d_slot_gdn_conv_ptrs;
     kernels::gdn::ReplayCommitParams gdn_replay_params{};
     kernels::gdn::BatchReplayCommitParams gdn_batch_replay_params{};
+    std::array<kernels::gdn::TreeReplayCommitParams, 2> gdn_tree_replay_params{};
+    kernels::gdn::BatchTreeReplayCommitParams gdn_batch_tree_replay_params{};
+    __nv_bfloat16* ple_conv_in_stash = nullptr;
+    __nv_bfloat16* tree_k_idx_stash[kv::k_max_full_visits]{};
+    __nv_bfloat16* tree_k_idx_gathered = nullptr;
+    uint16_t* dev_batch_taps_gathered = nullptr;
     kernels_q4::SnapCopyDesc* d_snap_copy_descs = nullptr;
     kernels_q4::SnapCopyDesc* d_batch_snap_descs = nullptr;
     int snap_copy_count = 0;
@@ -406,10 +646,23 @@ struct StageState {
     std::array<bool, k_input_stage_slots> batch_input_h2d_in_flight{};
     std::array<cuda::Event, k_input_stage_slots> batch_commit_h2d_done;
     std::array<bool, k_input_stage_slots> batch_commit_h2d_in_flight{};
+    std::array<cuda::Event, k_input_stage_slots> solo_tree_h2d_done;
+    std::array<bool, k_input_stage_slots> solo_tree_h2d_in_flight{};
+    std::array<cuda::Event, k_input_stage_slots> batch_tree_h2d_done;
+    std::array<bool, k_input_stage_slots> batch_tree_h2d_in_flight{};
+    std::array<cuda::Event, k_input_stage_slots> batch_tree_commit_h2d_done;
+    std::array<bool, k_input_stage_slots> batch_tree_commit_h2d_in_flight{};
+    cuda::Event solo_flush_h2d_done;
+    bool solo_flush_h2d_in_flight = false;
     cuda::Event penalty_h2d_done;
     bool penalty_h2d_in_flight = false;
     BatchInputStageSlot* dev_batch_input = nullptr;
     BatchCommitStageSlot* dev_batch_commit = nullptr;
+    SoloTreeStageSlot* dev_solo_tree = nullptr;
+    BatchTreeStageSlot* dev_batch_tree = nullptr;
+    BatchTreeCommitSlot* dev_batch_tree_commit = nullptr;
+    kernels::head::TreeVerifyResult* dev_tree_verify = nullptr;
+    int32_t* dev_flush_path_nodes = nullptr;
     int32_t* dev_tokens = nullptr;
     int64_t* dev_pos = nullptr;
     int32_t* dev_ple_prev = nullptr;
@@ -511,6 +764,14 @@ struct SlotDecodeState {
     int32_t pending_anchor = 0;
     int pending_draft_count = 0;
     std::array<int32_t, k_max_decode_m> pending_tokens{};
+    bool has_pending_tree = false;
+    bool has_pending_tree_evict = false;
+    bool has_pending_tree_meta = false;
+    bool pending_tree_on_device = false;
+    dflash2::TreeSpec pending_tree_spec{};
+    dflash2::TreeSpec pending_tree_evict{};
+    dflash2::TreeDraftMeta pending_tree_meta{};
+    uint64_t mega_draft_seed = 0;
 
     void clear() noexcept {
         active = false;
@@ -530,6 +791,14 @@ struct SlotDecodeState {
         pending_anchor = 0;
         pending_draft_count = 0;
         pending_tokens.fill(0);
+        has_pending_tree = false;
+        has_pending_tree_evict = false;
+        has_pending_tree_meta = false;
+        pending_tree_on_device = false;
+        pending_tree_spec = {};
+        pending_tree_evict = {};
+        pending_tree_meta = {};
+        mega_draft_seed = 0;
     }
 };
 
@@ -553,6 +822,7 @@ struct SlotState {
     bool has_first_logits = false;
     draft::ConsensusSuffix suffix{draft::k_slot_suffix_hist_tokens};
     draft::SuffixAimd suffix_aimd{};
+    draft::DraftPolicy draft_policy{};
     SlotPrefillState prefill;
     SlotDecodeState decode;
 };
@@ -615,6 +885,18 @@ struct State {
     int batch_input_ring_slot = 0;
     BatchCommitStageSlot* host_batch_commit_ring_pinned = nullptr;
     int batch_commit_ring_slot = 0;
+    SoloTreeStageSlot* host_solo_tree_ring_pinned = nullptr;
+    int solo_tree_ring_slot = 0;
+    BatchTreeStageSlot* host_batch_tree_ring_pinned = nullptr;
+    int batch_tree_ring_slot = 0;
+    BatchTreeCommitSlot* host_batch_tree_commit_ring_pinned = nullptr;
+    int batch_tree_commit_ring_slot = 0;
+    kernels::head::TreeVerifyResult* host_tree_verify_pinned = nullptr;
+    dflash2::TreeSpec* host_tree_spec_pinned = nullptr;
+    dflash2::TreeSpec* host_tree_evict_pinned = nullptr;
+    dflash2::TreeDraftMeta* host_tree_meta_pinned = nullptr;
+    int32_t* host_flush_path_pinned = nullptr;
+    PendingSoloGdnFold pending_gdn_fold{};
     int32_t* host_out_token_pinned = nullptr;
     int32_t* host_topk_ids_pinned = nullptr;
     float* host_topk_vals_pinned = nullptr;
@@ -844,7 +1126,8 @@ class Qwen4Runtime final : public ModelRuntime {
                                  std::initializer_list<const weights::Dense*> ws) const;
     void run_linear_bf16(nn::Ctx& c, const weights::Dense& w, nn::Tensor<const __nv_bfloat16> x,
                          nn::Tensor<__nv_bfloat16> out,
-                         const QuantAct* prefill_act = nullptr) const;
+                         const QuantAct* prefill_act = nullptr,
+                         bool* out_deferred_bf16 = nullptr) const;
     nn::Tensor<__nv_bfloat16> run_linear_bf16(nn::Ctx& c, const weights::Dense& w,
                                               nn::Tensor<const __nv_bfloat16> x,
                                               const QuantAct* prefill_act = nullptr) const;
@@ -886,8 +1169,31 @@ class Qwen4Runtime final : public ModelRuntime {
         const int32_t* topk_ids, const float* topk_vals, int m, int top_k, int row_stride_k,
         std::span<const int32_t> drafts, const kernels::head::SamplingParams& params,
         kernels::head::SamplerRng& rng) noexcept;
+    static kernels::head::TreeVerifyResult verify_tree_topk_host(
+        const int32_t* topk_ids, const float* topk_vals, int num_nodes, int top_k, int row_stride_k,
+        const int32_t* tree_tokens, const int32_t* tree_parents,
+        const kernels::head::SamplingParams& params, kernels::head::SamplerRng& rng) noexcept;
     static void pack_ple_prev(int32_t* dst, int n_prev,
                               std::span<const int32_t> prev_span) noexcept;
+    bool can_use_hc_prefill(int tokens) const noexcept;
+    HcPrefillCache alloc_hc_prefill_cache(nn::Ctx& c, int tokens,
+                                          nn::Tensor<__nv_bfloat16> hc_norm) const;
+    const HcWeights* next_layer_hc(const StageState& st, int layer_idx, int end_layer,
+                                   bool fuse_head_norm) const noexcept;
+    void flush_pending_solo_gdn_fold();
+    bool can_solo_tree_dflash2(draft::Drafter* drafter, bool with_penalty,
+                               bool is_forced) const noexcept;
+    bool run_solo_tree_step(int slot, dflash2::DFlash2& df, const kernels::head::SamplingParams& samp,
+                            kernels::head::SamplerRng& rng, std::span<const int32_t> stop_ids,
+                            int max_new_tokens, int& generated, int32_t& anchor,
+                            draft::DraftPolicy& policy, bool& has_pending_tree,
+                            bool& has_pending_evict, bool& has_pending_meta,
+                            dflash2::TreeSpec& pending_spec, dflash2::TreeSpec& pending_evict,
+                            dflash2::TreeDraftMeta& pending_meta, uint64_t& draft_seed,
+                            uint64_t mega_draft_seed, SlotStepResult& out_res, bool& out_hit_stop,
+                            bool& out_hit_len, bool& out_hit_ctx, bool force_flush_on_exit);
+    bool try_step_batch_tree(std::span<const int> run_slots, std::span<const int> run_out_idx,
+                             int active_B, std::span<SlotStepResult> results);
     int head_vocab_loc() const noexcept {
         return is_sharded_head() ? (model_.vocab_size / tp_size()) : model_.vocab_size;
     }
@@ -986,20 +1292,23 @@ class Qwen4Runtime final : public ModelRuntime {
                                          nn::Tensor<const __nv_bfloat16> pre_normed,
                                          float* inject_out, bool xn_q8_ready, bool emit_x_q8,
                                          uint16_t* taps, int num_taps, int tap_slot,
-                                         bool& x_q8_ready, const StageState* st = nullptr) const;
+                                         bool& x_q8_ready, const StageState* st = nullptr,
+                                         HcPrefillCache* hc_cache = nullptr) const;
     void run_ple_layer(nn::Ctx& c, const StageState& st, const LayerWeights& lw,
                        nn::Tensor<__nv_bfloat16> hc_state, int tokens, bool is_prefill,
                        bool record_snapshots, int b_bucket = 1, int m_stride = 1, int slot = 0,
                        int prefill_ple_slot = -1, const int32_t* uva_tok_dev = nullptr,
                        const int32_t* uva_prev_dev = nullptr,
-                       __nv_bfloat16* wide_xnorm_stash = nullptr) const;
+                       __nv_bfloat16* wide_xnorm_stash = nullptr,
+                       const TreeRunCtx* tree = nullptr) const;
     nn::Tensor<__nv_bfloat16> run_gdn_layer(nn::Ctx& c, const StageState& st,
                                             const LayerWeights& lw, int gdn_idx,
                                             nn::Tensor<const __nv_bfloat16> x, bool x_q8_ready,
                                             bool is_prefill, bool record_snapshots,
                                             int b_bucket = 1, int m_stride = 1, int slot = 0,
                                             __nv_bfloat16* wide_qkv_stash = nullptr,
-                                            __nv_bfloat16* wide_ba_stash = nullptr) const;
+                                            __nv_bfloat16* wide_ba_stash = nullptr,
+                                            const TreeRunCtx* tree = nullptr) const;
     nn::Tensor<__nv_bfloat16> run_qsa_layer(nn::Ctx& c, const StageState& st,
                                             const LayerWeights& lw, int full_idx,
                                             nn::Tensor<const __nv_bfloat16> x, bool x_q8_ready,
@@ -1008,13 +1317,15 @@ class Qwen4Runtime final : public ModelRuntime {
                                             bool sparse_qsa, bool record_snapshots,
                                             int qsa_block_bucket = 0, int b_bucket = 1,
                                             int m_stride = 1, int slot = 0,
-                                            __nv_bfloat16* wide_k_idx_stash = nullptr) const;
+                                            __nv_bfloat16* wide_k_idx_stash = nullptr,
+                                            const TreeRunCtx* tree = nullptr) const;
     void run_moe_and_combine(nn::Ctx& c, const StageState& st, const LayerWeights& lw,
                              nn::Tensor<const __nv_bfloat16> x, bool x_q8_ready,
                              nn::Tensor<__nv_bfloat16> hc_state, const float* inject_w,
                              const float* next_norm_w, nn::Tensor<__nv_bfloat16> hc_norm_out,
                              bool want_next_hc_q8, bool& next_hc_q8_ready, bool is_prefill,
-                             bool use_tp = false) const;
+                             bool use_tp = false, HcPrefillCache* hc_cache = nullptr,
+                             const HcWeights* next_hc = nullptr) const;
     void run_layer(nn::Ctx& c, const StageState& st, int layer_idx,
                    nn::Tensor<__nv_bfloat16> hc_state, nn::Tensor<__nv_bfloat16> hc_norm,
                    bool& hc_norm_valid, bool& hc_q8_valid, const float* next_norm_w,
@@ -1023,17 +1334,21 @@ class Qwen4Runtime final : public ModelRuntime {
                    bool record_snapshots, uint16_t* taps_out, int qsa_block_bucket = 0,
                    int b_bucket = 1, int m_stride = 1, int slot = 0, int prefill_ple_slot = -1,
                    const int32_t* uva_tok_dev = nullptr, const int32_t* uva_prev_dev = nullptr,
-                   const WideVerifyState* wide_stash = nullptr) const;
+                   const WideVerifyState* wide_stash = nullptr,
+                   HcPrefillCache* hc_cache = nullptr, const HcWeights* next_hc = nullptr,
+                   const TreeRunCtx* tree = nullptr) const;
 
     void emit_decode_segment(nn::Ctx& c, const StageState& st, const DecodeSegment& seg, int m,
                              bool record_snapshots, bool sparse_qsa, int qsa_block_bucket = 0,
                              int b_bucket = 1, HeadMode head_mode = HeadMode::full_logits,
-                             bool with_penalty = false, int top_k = 0) const;
+                             bool with_penalty = false, int top_k = 0,
+                             const TreeRunCtx* tree = nullptr) const;
     void run_decode_segment(StageState& st, int seg_index, const DecodeSegment& seg, int m,
                             bool use_graph, bool record_snapshots, bool sparse_qsa,
                             int qsa_block_bucket, bool& graph_ok, const char*& graph_err,
                             int b_bucket = 1, HeadMode head_mode = HeadMode::full_logits,
-                            bool with_penalty = false, int top_k = 0);
+                            bool with_penalty = false, int top_k = 0,
+                            const TreeRunCtx* tree = nullptr);
     void transfer_hc(int from_stage, int rows);
     const float* run_decode_impl(int m, bool allow_graph, bool record_snapshots,
                                  HeadMode head_mode = HeadMode::full_logits,
@@ -1042,10 +1357,16 @@ class Qwen4Runtime final : public ModelRuntime {
                                        const BatchInputStageSlot& batch_slot, bool allow_graph,
                                        bool record_snapshots, int max_end_pos, bool& out_graph_ok,
                                        const char*& out_graph_err,
-                                       HeadMode head_mode = HeadMode::full_logits, int top_k = 0);
+                                       HeadMode head_mode = HeadMode::full_logits, int top_k = 0,
+                                       const BatchTreeStageSlot* batch_tree = nullptr);
     void commit_verify_to(int accepted_idx);
     void seal_committed_blocks(int committed_pos);
     void seal_slot_committed_blocks(int slot, int committed_pos);
+    void commit_solo_tree_qsa_ple(int slot, int round_pos, int keep_len, int max_nodes,
+                                  const int32_t* path_nodes_dev);
+    void emit_solo_tree_compact_kv(const StageState& st, int slot, int max_nodes,
+                                   const int32_t* path_nodes_dev, const int32_t* path_len_dev,
+                                   Stream s) const;
 
     RuntimeConfig cfg_{};
     ModelConfig model_{};
@@ -1067,6 +1388,7 @@ class Qwen4Runtime final : public ModelRuntime {
     cuda::AllReduce ar_;
     mutable ShardedUnembedState sharded_unembed_;
     mutable TpPool tp_pool_;
+    draft::DraftPolicy batch_draft_policy_{};
     bool graphs_enabled_ = true;
     int num_slots_ = 1;
 };

@@ -164,6 +164,9 @@ const float* apply_slot_single_row_penalty(State& st, const SlotState& sl, int v
 
 void Qwen4Runtime::reset_slot(int slot) {
     require_valid_slot(slot, "qwen4::reset_slot");
+    if (state_->pending_gdn_fold.active && state_->pending_gdn_fold.slot == slot) {
+        state_->pending_gdn_fold = PendingSoloGdnFold{};
+    }
     if (ar_ && !ar_.poll().ok()) {
         for (StageState& st : state_->stages) {
             const cuda::ScopedDevice guard(st.spec.device);
@@ -240,6 +243,7 @@ void Qwen4Runtime::reset_slot(int slot) {
     sl.has_first_logits = false;
     sl.suffix.reset();
     sl.suffix_aimd.reset();
+    sl.draft_policy.reset_request();
     sl.prefill.clear();
     sl.decode.clear();
 
@@ -250,6 +254,7 @@ void Qwen4Runtime::reset_slot(int slot) {
 
 void Qwen4Runtime::save_slot_checkpoint(int slot) {
     require_valid_slot(slot, "qwen4::save_slot_checkpoint");
+    flush_pending_solo_gdn_fold();
     const auto sl_idx = static_cast<std::size_t>(slot);
     SlotState& sl = state_->slots[sl_idx];
     if (slot == 0 && !sl.has_first_logits && sl.cur_pos == 0 && state_->cur_pos > 0) {
@@ -349,6 +354,9 @@ void Qwen4Runtime::save_slot_checkpoint(int slot) {
 
 void Qwen4Runtime::restore_slot_checkpoint(int slot) {
     require_valid_slot(slot, "qwen4::restore_slot_checkpoint");
+    if (state_->pending_gdn_fold.active && state_->pending_gdn_fold.slot == slot) {
+        state_->pending_gdn_fold = PendingSoloGdnFold{};
+    }
     const auto sl_idx = static_cast<std::size_t>(slot);
     SlotState& sl = state_->slots[sl_idx];
 
@@ -445,6 +453,7 @@ void Qwen4Runtime::restore_slot_checkpoint(int slot) {
     sl.has_first_logits = (sl.first_logits_dev != nullptr && sl.ckpt_logits != nullptr);
     sl.suffix.restore_checkpoint();
     sl.suffix_aimd.reset();
+    sl.draft_policy.on_loop_recovery();
     sl.prefill.clear();
     sl.decode.clear();
 
@@ -456,6 +465,7 @@ void Qwen4Runtime::restore_slot_checkpoint(int slot) {
 void Qwen4Runtime::clone_slot_checkpoint(int src_slot, int dst_slot, int prefix_tokens) {
     require_valid_slot(src_slot, "qwen4::clone_slot_checkpoint");
     require_valid_slot(dst_slot, "qwen4::clone_slot_checkpoint");
+    flush_pending_solo_gdn_fold();
     SEPPIA_CHECK(src_slot != dst_slot, "qwen4::clone_slot_checkpoint: src_slot == dst_slot");
     SEPPIA_CHECK(prefix_tokens >= 0 && prefix_tokens <= state_->max_ctx,
                  "qwen4::clone_slot_checkpoint: prefix_tokens out of range");
@@ -532,6 +542,7 @@ void Qwen4Runtime::clone_slot_checkpoint(int src_slot, int dst_slot, int prefix_
 void Qwen4Runtime::clone_slot_live(int src_slot, int dst_slot, int prefix_tokens) {
     require_valid_slot(src_slot, "qwen4::clone_slot_live");
     require_valid_slot(dst_slot, "qwen4::clone_slot_live");
+    flush_pending_solo_gdn_fold();
     SEPPIA_CHECK(src_slot != dst_slot, "qwen4::clone_slot_live: src_slot == dst_slot");
     SEPPIA_CHECK(prefix_tokens >= 0 && prefix_tokens <= state_->max_ctx,
                  "qwen4::clone_slot_live: prefix_tokens out of range");
@@ -637,6 +648,7 @@ void Qwen4Runtime::clone_slot_live(int src_slot, int dst_slot, int prefix_tokens
         dst_sl.suffix.append(0, dst_sl.token_history);
     }
     dst_sl.suffix_aimd.reset();
+    dst_sl.draft_policy.reset_request();
     dst_sl.prefill.clear();
     dst_sl.decode.clear();
 
@@ -716,6 +728,7 @@ const float* Qwen4Runtime::slot_checkpoint_logits_dev(int slot) const {
 void Qwen4Runtime::begin_slot_prefill(int slot, const PrefillRequest& req,
                                       draft::Drafter* drafter) {
     require_valid_slot(slot, "qwen4::begin_slot_prefill");
+    flush_pending_solo_gdn_fold();
     const int total = static_cast<int>(req.tokens.size());
     SEPPIA_CHECK(req.start_pos >= 0 && req.start_pos + total <= state_->max_ctx,
                  "qwen4::begin_slot_prefill: prompt exceeds max_ctx_tokens");
@@ -748,6 +761,7 @@ void Qwen4Runtime::begin_slot_prefill(int slot, const PrefillRequest& req,
         sl.sealed_blocks = std::min(sl.sealed_blocks, sealed_blocks_at(req.start_pos));
         sl.suffix.truncate(req.start_pos);
         sl.suffix_aimd.reset();
+        sl.draft_policy.on_loop_recovery();
     }
     sl.cur_pos = req.start_pos;
 
@@ -962,10 +976,12 @@ PrefillSliceStatus Qwen4Runtime::advance_slot_prefill(int slot, int max_slice_to
             std::array<nn::Tensor<__nv_bfloat16>, k_max_stages> hc_states{};
             std::array<nn::Tensor<__nv_bfloat16>, k_max_stages> hc_norms{};
             std::array<nn::Tensor<int32_t>, k_max_stages> mropes{};
+            std::array<HcPrefillCache, k_max_stages> hc_caches{};
             nn::Tensor<uint16_t> taps0{};
             for (int r = 0; r < tp; ++r) {
                 const auto ru = static_cast<std::size_t>(r);
                 StageState& st = state_->stages[ru];
+                const cuda::ScopedDevice guard(st.spec.device);
                 ctxs[ru] = nn::Ctx::over(st.prefill_scratch.data(),
                                          st.prefill_scratch.capacity_bytes(), st.stream.get());
                 hc_states[ru] = ctxs[ru].alloc<__nv_bfloat16>(n, hc_dim);
@@ -974,6 +990,7 @@ PrefillSliceStatus Qwen4Runtime::advance_slot_prefill(int slot, int max_slice_to
                     taps0 = ctxs[0].alloc<uint16_t>(n, num_taps_ * hidden);
                 }
                 if (ps.has_images) mropes[ru] = ctxs[ru].alloc<int32_t>(n, 3);
+                hc_caches[ru] = alloc_hc_prefill_cache(ctxs[ru], n, hc_norms[ru]);
             }
 
             auto run_embed_rank = [&](StageState& st, nn::Ctx& c,
@@ -1081,12 +1098,14 @@ PrefillSliceStatus Qwen4Runtime::advance_slot_prefill(int slot, int max_slice_to
                     const auto ru = static_cast<std::size_t>(r);
                     StageState& st = state_->stages[ru];
                     const cuda::ScopedDevice guard(st.spec.device);
+                    HcPrefillCache* const cache_ptr = hc_caches[ru].active ? &hc_caches[ru] : nullptr;
                     for (int il = l_begin; il < l_end; ++il) {
                         run_layer(ctxs[ru], st, il, hc_states[ru], hc_norms[ru], hc_norm_valid[ru],
                                   hc_q8_valid[ru], next_layer_norm_w(st, il, l_end, false), false,
                                   pos0, nullptr, ps.has_images ? mropes[ru].data : nullptr, true,
                                   false, false, (r == 0 && ps.record_taps) ? taps0.data : nullptr,
-                                  0, 1, 1, slot, pslot);
+                                  0, 1, 1, slot, pslot, nullptr, nullptr, nullptr, cache_ptr,
+                                  next_layer_hc(st, il, l_end, false));
                         if (state_->has_ple && il == ple_layer) {
                             if (use_prefill_ple_buf && st.prefill_ple_dev_raw[psu]) {
                                 st.prefill_ple_consumed_event[psu].record(st.stream.get());
@@ -1130,7 +1149,7 @@ PrefillSliceStatus Qwen4Runtime::advance_slot_prefill(int slot, int max_slice_to
                     bool dummy_q8 = false;
                     (void)run_hc_mix(ctxs[0], weights_->stages[0].hc_head, hc_states[0], {},
                                      nullptr, false, false, taps0.data, num_taps_, last_slot,
-                                     dummy_q8, &st0);
+                                     dummy_q8, &st0, hc_caches[0].active ? &hc_caches[0] : nullptr);
                 }
                 if (done + n == total) {
                     float* const dst_logits =
@@ -1270,6 +1289,8 @@ PrefillSliceStatus Qwen4Runtime::advance_slot_prefill(int slot, int max_slice_to
 
                 bool hc_norm_valid = false;
                 bool hc_q8_valid = false;
+                HcPrefillCache hc_cache = alloc_hc_prefill_cache(c, n, hc_norm);
+                HcPrefillCache* const hc_cache_ptr = hc_cache.active ? &hc_cache : nullptr;
                 const int pslot = use_prefill_ple_buf ? cur_ple_slot : -1;
                 const auto psu = static_cast<std::size_t>(cur_ple_slot);
                 for (int il = st.spec.layer_begin; il < st.spec.layer_end; ++il) {
@@ -1286,7 +1307,8 @@ PrefillSliceStatus Qwen4Runtime::advance_slot_prefill(int slot, int max_slice_to
                               nullptr, ps.has_images ? mrope_dev.data : nullptr, true, false, false,
                               (st.head && ps.record_taps) ? taps.data : nullptr, 0, 1, 1, slot,
                               pslot, use_direct_uva ? uva_tok_dev.data : nullptr,
-                              use_direct_uva ? uva_prev_dev.data : nullptr);
+                              use_direct_uva ? uva_prev_dev.data : nullptr, nullptr, hc_cache_ptr,
+                              next_layer_hc(st, il, st.spec.layer_end, false));
                     if (st.front && state_->has_ple && !use_direct_uva && il == ple_layer) {
                         if (use_prefill_ple_buf && st.prefill_ple_dev_raw[psu]) {
                             st.prefill_ple_consumed_event[psu].record(stream);
@@ -1304,7 +1326,8 @@ PrefillSliceStatus Qwen4Runtime::advance_slot_prefill(int slot, int max_slice_to
                     if (ps.record_taps && last_slot >= 0) {
                         bool dummy_q8 = false;
                         (void)run_hc_mix(c, weights_->hc_head, hc_state, {}, nullptr, false, false,
-                                         taps.data, num_taps_, last_slot, dummy_q8, &st);
+                                         taps.data, num_taps_, last_slot, dummy_q8, &st,
+                                         hc_cache_ptr);
                     }
                     if (done + n == total) {
                         auto last_hc = c.alloc<__nv_bfloat16>(1, hc_dim);
@@ -1381,6 +1404,7 @@ SlotStepResult Qwen4Runtime::begin_slot_decode(int slot, int max_new_tokens,
                                                std::span<const int32_t> stop_ids,
                                                draft::Drafter* drafter, CancelToken cancel) {
     require_valid_slot(slot, "qwen4::begin_slot_decode");
+    flush_pending_solo_gdn_fold();
     check_allreduce();
 
     const auto sl_idx = static_cast<std::size_t>(slot);
@@ -1513,13 +1537,746 @@ SlotStepResult Qwen4Runtime::begin_slot_decode(int slot, int max_new_tokens,
     if (dec.use_spec && dec.drafter != nullptr) {
         const uint64_t draft_seed =
             dec.rng.seed + static_cast<uint64_t>(dec.pending_draft_count++);
-        dec.pending_prop =
-            dec.drafter->propose_slot(slot, anchor, sl.cur_pos, dec.samp.temperature, draft_seed,
-                                      hs);
-        dec.has_pending_proposal = true;
+        if (can_solo_tree_dflash2(dec.drafter, dec.pen.active(),
+                                  !sl.prefill.sanitized_tokens.empty())) {
+            auto* const df = dynamic_cast<dflash2::DFlash2*>(dec.drafter);
+            sl.draft_policy.reset_request();
+            dec.mega_draft_seed = dec.rng.seed ^ 0x9E3779B97F4A7C15ULL;
+            const dflash2::TreeConfig tcfg = resolve_solo_tree_config(*df);
+            const bool greedy_init = (dec.samp.temperature <= 0.0f || dec.samp.top_k == 1);
+            const float draft_temp =
+                greedy_init ? 0.0f : (dec.samp.temperature * dflash2::k_draft_temp_scale);
+            (void)df->propose_tree_dev(anchor, nullptr, static_cast<int64_t>(sl.cur_pos), nullptr,
+                                       draft_temp, greedy_init ? 0ULL : draft_seed, hs, slot,
+                                       &tcfg);
+            dec.pending_tree_on_device = true;
+            dec.has_pending_tree = false;
+            dec.has_pending_tree_evict = false;
+            dec.has_pending_tree_meta = false;
+            dec.has_pending_proposal = false;
+        } else {
+            dec.pending_prop = dec.drafter->propose_slot(slot, anchor, sl.cur_pos,
+                                                         dec.samp.temperature, draft_seed, hs);
+            dec.has_pending_proposal = true;
+        }
     }
 
     return res;
+}
+
+bool Qwen4Runtime::try_step_batch_tree(std::span<const int> run_slots,
+                                       std::span<const int> run_out_idx, int active_B,
+                                       std::span<SlotStepResult> results) {
+    if (active_B < 2 || active_B > 4 || is_tp() || state_ == nullptr ||
+        state_->stages.size() != 1 || segments_.size() != 1 || !supports_device_drafts()) {
+        return false;
+    }
+    if (local_model_.head_dim > 256) return false;
+    const int idx_hd = model_.indexer_head_dim > 0 ? model_.indexer_head_dim : k_idx_head_dim;
+    if (idx_hd > 128) return false;
+    if (state_->has_ple) {
+        const PleParams& pp = weights_->ple_table.params();
+        if (pp.conv_k != 4 || pp.ngram_size != 3) return false;
+    }
+
+    StageState& st = state_->stages[0];
+    if (st.dev_batch_tree == nullptr || st.dev_batch_tree_commit == nullptr ||
+        st.dev_tree_verify == nullptr || state_->host_batch_tree_ring_pinned == nullptr ||
+        state_->host_batch_tree_commit_ring_pinned == nullptr ||
+        state_->host_tree_verify_pinned == nullptr || state_->host_tree_spec_pinned == nullptr) {
+        return false;
+    }
+
+    dflash2::DFlash2* df = nullptr;
+    bool all_greedy = true;
+    int min_rem = state_->max_ctx;
+    int max_k_req = 1;
+    bool all_topk_pruned_ok = true;
+    for (int b = 0; b < active_B; ++b) {
+        const int slot = run_slots[static_cast<std::size_t>(b)];
+        const SlotState& sl = state_->slots[static_cast<std::size_t>(slot)];
+        const SlotDecodeState& dec = sl.decode;
+        const bool is_forced =
+            static_cast<std::size_t>(dec.generated) < sl.prefill.sanitized_tokens.size();
+        if (!dec.use_spec || dec.drafter == nullptr || dec.pen.active() || is_forced) {
+            return false;
+        }
+        auto* const lane_df = dynamic_cast<dflash2::DFlash2*>(dec.drafter);
+        if (lane_df == nullptr || !lane_df->supports_tree_mode()) return false;
+        if (df == nullptr) {
+            df = lane_df;
+        } else if (df != lane_df) {
+            return false;
+        }
+        const int rem = std::min(state_->max_ctx - sl.cur_pos, dec.max_new_tokens - dec.generated);
+        min_rem = std::min(min_rem, rem);
+        const bool lane_greedy = (dec.samp.temperature <= 0.0f || dec.samp.top_k == 1);
+        if (!lane_greedy) {
+            all_greedy = false;
+            if (dec.samp.top_k < 1 || dec.samp.top_k > kernels::head::pruned::k_max_top_k) {
+                all_topk_pruned_ok = false;
+            } else {
+                max_k_req = std::max(max_k_req, dec.samp.top_k);
+            }
+        }
+    }
+    if (df == nullptr) return false;
+
+    const int b_bucket = bucket_batch_size(active_B);
+    const int max_nodes =
+        std::min({min_rem, df->config().block_size, k_max_decode_m,
+                  draft::DraftPolicy::k_max_batch_tree_nodes,
+                  state_->max_decode_rows / std::max(1, b_bucket)});
+    const int N = batch_draft_policy_.choose_batch_tree_nodes(active_B, max_nodes, all_greedy);
+    if (N < draft::DraftPolicy::k_min_batch_tree_nodes || N > k_max_decode_m ||
+        b_bucket * N > state_->max_decode_rows ||
+        b_bucket * N > kernels::dense::k_max_batched_decode_m) {
+        return false;
+    }
+
+    flush_pending_solo_gdn_fold();
+
+    const cuda::ScopedDevice guard(st.spec.device);
+    const Stream s = st.stream.get();
+    const dflash2::TreeConfig base_tcfg = df->tree_config();
+
+    std::array<dflash2::TreeSpec, kernels_q4::k_max_batch> lane_specs{};
+    std::array<bool, kernels_q4::k_max_batch> have_spec{};
+    bool need_d2h_existing = false;
+    for (int b = 0; b < active_B; ++b) {
+        const auto bu = static_cast<std::size_t>(b);
+        const int slot = run_slots[bu];
+        SlotState& sl = state_->slots[static_cast<std::size_t>(slot)];
+        SlotDecodeState& dec = sl.decode;
+        if (dec.has_pending_tree && dflash2::validate_tree_spec(dec.pending_tree_spec) &&
+            dec.pending_tree_spec.tokens[0] == dec.pending_anchor &&
+            dec.pending_tree_spec.count >= N) {
+            lane_specs[bu] = trim_tree_prefix(dec.pending_tree_spec, N);
+            have_spec[bu] = true;
+            dec.has_pending_tree = false;
+            dec.pending_tree_on_device = false;
+        } else if (dec.pending_tree_on_device) {
+            const dflash2::TreeProposal tp = df->tree_proposal_buffers_slot(slot);
+            if (tp.tree_spec_dev != nullptr) {
+                CUDA_CHECK(cudaMemcpyAsync(&state_->host_tree_spec_pinned[b], tp.tree_spec_dev,
+                                           sizeof(dflash2::TreeSpec), cudaMemcpyDeviceToHost, s));
+                need_d2h_existing = true;
+            }
+            dec.pending_tree_on_device = false;
+            dec.has_pending_tree = false;
+        }
+    }
+    if (need_d2h_existing) {
+        cuda::sync_download(s);
+        for (int b = 0; b < active_B; ++b) {
+            const auto bu = static_cast<std::size_t>(b);
+            if (have_spec[bu]) continue;
+            const SlotDecodeState& dec =
+                state_->slots[static_cast<std::size_t>(run_slots[bu])].decode;
+            const dflash2::TreeSpec& sp = state_->host_tree_spec_pinned[b];
+            if (dflash2::validate_tree_spec(sp) && sp.tokens[0] == dec.pending_anchor &&
+                sp.count >= N) {
+                lane_specs[bu] = trim_tree_prefix(sp, N);
+                have_spec[bu] = true;
+            }
+        }
+    }
+
+    std::array<dflash2::BatchTreeReq, kernels_q4::k_max_batch> miss_reqs{};
+    std::array<int, kernels_q4::k_max_batch> miss_lanes{};
+    int miss_n = 0;
+    for (int b = 0; b < active_B; ++b) {
+        const auto bu = static_cast<std::size_t>(b);
+        if (have_spec[bu]) continue;
+        const int slot = run_slots[bu];
+        SlotState& sl = state_->slots[static_cast<std::size_t>(slot)];
+        SlotDecodeState& dec = sl.decode;
+        const bool lane_greedy = (dec.samp.temperature <= 0.0f || dec.samp.top_k == 1);
+        const float draft_temp =
+            lane_greedy ? 0.0f : (dec.samp.temperature * dflash2::k_draft_temp_scale);
+        dflash2::BatchTreeReq r{};
+        r.slot = slot;
+        r.anchor_token = dec.pending_anchor;
+        r.anchor_dev = nullptr;
+        r.token_pos = sl.cur_pos;
+        r.temperature = draft_temp;
+        r.seed = dec.rng.seed + static_cast<uint64_t>(dec.pending_draft_count++);
+        r.target_nodes = N;
+        r.tree_temp = base_tcfg.temp;
+        r.depth_decay = base_tcfg.depth_decay;
+        r.max_width = base_tcfg.max_width;
+        miss_reqs[static_cast<std::size_t>(miss_n)] = r;
+        miss_lanes[static_cast<std::size_t>(miss_n)] = b;
+        ++miss_n;
+    }
+    if (miss_n > 0) {
+        df->propose_batch_tree_dev(
+            std::span<const dflash2::BatchTreeReq>(miss_reqs.data(), static_cast<std::size_t>(miss_n)),
+            s);
+        for (int i = 0; i < miss_n; ++i) {
+            const int b = miss_lanes[static_cast<std::size_t>(i)];
+            const int slot = run_slots[static_cast<std::size_t>(b)];
+            const dflash2::TreeProposal tp = df->tree_proposal_buffers_slot(slot);
+            CUDA_CHECK(cudaMemcpyAsync(&state_->host_tree_spec_pinned[b], tp.tree_spec_dev,
+                                       sizeof(dflash2::TreeSpec), cudaMemcpyDeviceToHost, s));
+        }
+        cuda::sync_download(s);
+        for (int i = 0; i < miss_n; ++i) {
+            const int b = miss_lanes[static_cast<std::size_t>(i)];
+            const auto bu = static_cast<std::size_t>(b);
+            const SlotDecodeState& dec =
+                state_->slots[static_cast<std::size_t>(run_slots[bu])].decode;
+            const dflash2::TreeSpec& sp = state_->host_tree_spec_pinned[b];
+            if (dflash2::validate_tree_spec(sp) && sp.tokens[0] == dec.pending_anchor &&
+                sp.count >= 1) {
+                lane_specs[bu] = trim_tree_prefix(sp, std::min(sp.count, N));
+            } else {
+                const std::array<int32_t, 1> root_tok{dec.pending_anchor};
+                lane_specs[bu] = dflash2::make_linear_tree_spec(1, root_tok);
+            }
+            have_spec[bu] = true;
+        }
+    }
+
+    const int idx_ratio =
+        model_.indexer_compress_ratio > 0 ? model_.indexer_compress_ratio : k_idx_compress;
+    const int idx_budget = model_.indexer_budget > 0 ? model_.indexer_budget : k_idx_budget;
+    const int top_blocks = idx_budget / idx_ratio;
+    const int ple_n_prev =
+        state_->has_ple ? std::max(0, weights_->ple_table.params().ngram_size - 1) : 0;
+
+    std::array<int, kernels_q4::k_max_batch> round_pos_arr{};
+    std::array<int, kernels_q4::k_max_batch> rope_pos_arr{};
+    int max_end_pos = 0;
+    for (int b = 0; b < active_B; ++b) {
+        const auto bu = static_cast<std::size_t>(b);
+        const SlotState& sl = state_->slots[static_cast<std::size_t>(run_slots[bu])];
+        round_pos_arr[bu] = sl.cur_pos;
+        rope_pos_arr[bu] =
+            static_cast<int>(static_cast<int64_t>(sl.cur_pos) + sl.rope_pos_delta);
+        max_end_pos = std::max(max_end_pos, sl.cur_pos + lane_specs[bu].count);
+    }
+    const bool batch_sparse = (max_end_pos > idx_budget && top_blocks > 0);
+
+    BatchInputStageSlot batch_in{};
+    BatchTreeStageSlot batch_tree{};
+    for (int b = 0; b < kernels_q4::k_max_batch; ++b) {
+        if (b < active_B) {
+            const auto bu = static_cast<std::size_t>(b);
+            const int slot = run_slots[bu];
+            const SlotState& sl = state_->slots[static_cast<std::size_t>(slot)];
+            const dflash2::TreeSpec& sp = lane_specs[bu];
+            const int mv = sp.count;
+            const int pos0 = round_pos_arr[bu];
+            const int rope_pos0 = rope_pos_arr[bu];
+            const int end_pos = pos0 + mv;
+            const int qsa_blocks = math::ceil_div(end_pos, idx_ratio);
+            int eff_splits = 1;
+            if (batch_sparse) {
+                const int eff_keys =
+                    std::min(end_pos, std::max(idx_budget, top_blocks * idx_ratio));
+                eff_splits = std::clamp(math::ceil_div(std::max(1, eff_keys), 32), 1,
+                                        kernels::attn::k_gqa_max_splits);
+            } else {
+                eff_splits = std::clamp(math::ceil_div(std::max(1, end_pos), 16), 1,
+                                        kernels::attn::k_gqa_max_splits);
+            }
+            batch_in.attn_lanes[b] =
+                kernels::attn::AttnLaneControl{slot, 1, pos0, rope_pos0, mv, qsa_blocks, eff_splits};
+            batch_in.gdn_lanes[b] = kernels::gdn::BatchLaneControl{slot, 1, mv, -1};
+            batch_in.q4_lanes[b] =
+                kernels_q4::Qwen4BatchLaneDesc{slot, 1, pos0, rope_pos0, mv, -1};
+            batch_in.pen_params[b] = kernels_q4::PenaltyParams{1.0f, 0.0f, 0.0f};
+            batch_tree.num_nodes[b] = mv;
+            batch_tree.active[b] = 1;
+            for (int j = 0; j < N; ++j) {
+                if (j < mv) {
+                    batch_in.tokens[b * N + j] = sp.tokens[j];
+                    batch_tree.parents_i8[b * N + j] = sp.parent[j];
+                    batch_tree.parents_i32[b * N + j] = static_cast<int32_t>(sp.parent[j]);
+                    batch_tree.depths_i32[b * N + j] = static_cast<int32_t>(sp.depth[j]);
+                    batch_tree.attn_masks[b * N + j] = sp.attn_mask[j];
+                } else {
+                    batch_in.tokens[b * N + j] = sp.tokens[0];
+                    batch_tree.parents_i8[b * N + j] = -1;
+                    batch_tree.parents_i32[b * N + j] = -1;
+                    batch_tree.depths_i32[b * N + j] = 0;
+                    batch_tree.attn_masks[b * N + j] = 1ULL;
+                }
+            }
+            if (state_->has_ple) {
+                pack_ple_prev(batch_in.ple_prev + b * k_max_ple_ngram, ple_n_prev,
+                              slot_ple_prev_span(sl, ple_n_prev));
+            }
+        } else {
+            batch_in.attn_lanes[b] =
+                kernels::attn::AttnLaneControl{state_->dummy_slot, 0, 0, 0, 0, 0, 1};
+            batch_in.gdn_lanes[b] = kernels::gdn::BatchLaneControl{state_->dummy_slot, 0, 0, -1};
+            batch_in.q4_lanes[b] =
+                kernels_q4::Qwen4BatchLaneDesc{state_->dummy_slot, 0, 0, 0, 0, -1};
+            batch_in.pen_params[b] = kernels_q4::PenaltyParams{1.0f, 0.0f, 0.0f};
+            batch_tree.num_nodes[b] = 0;
+            batch_tree.active[b] = 0;
+            for (int j = 0; j < k_max_ple_ngram; ++j) {
+                batch_in.ple_prev[b * k_max_ple_ngram + j] = -1;
+            }
+        }
+    }
+
+    const int m_total = b_bucket * N;
+    HeadMode batch_hm = HeadMode::full_logits;
+    int batch_top_k = 0;
+    if (all_greedy) {
+        const HeadMode cand = select_unsharded_head_mode(m_total, true, 1, false);
+        if (cand == HeadMode::pruned_argmax || cand == HeadMode::fused_argmax) {
+            batch_hm = cand;
+        }
+    } else if (all_topk_pruned_ok) {
+        const HeadMode cand = select_unsharded_head_mode(m_total, false, max_k_req, false);
+        if (cand == HeadMode::pruned_topk) {
+            batch_hm = HeadMode::pruned_topk;
+            batch_top_k = max_k_req;
+        }
+    }
+
+    const auto round_t0 = std::chrono::steady_clock::now();
+    bool graph_ok = graphs_enabled_;
+    const char* graph_err = graphs_enabled_ ? nullptr : "disabled by config";
+    (void)run_decode_batch_impl(b_bucket, N, batch_in, graphs_enabled_, true, max_end_pos, graph_ok,
+                                graph_err, batch_hm, batch_top_k, &batch_tree);
+    const bool step_dec_graph_on = graphs_enabled_ && !perf::state().decode_graph.off;
+    const bool step_spec_graph_on = graph_ok;
+    const char* const step_graph_err =
+        !graph_ok ? graph_err
+                  : (!step_dec_graph_on ? perf::state().decode_graph.reason : nullptr);
+
+    const kernels::head::Workspace hws{state_->head_scratch, state_->head_scratch_bytes,
+                                       state_->head_counters, state_->head_counter_bytes};
+    if (batch_hm == HeadMode::pruned_argmax || batch_hm == HeadMode::fused_argmax) {
+        kernels::head::VerifyTreeGreedyBatchedArgs vgb{};
+        vgb.target_argmax_dev = state_->dev_argmax;
+        vgb.tree_tokens_dev = st.dev_batch_input->tokens;
+        vgb.tree_parents_dev = st.dev_batch_tree->parents_i32;
+        vgb.num_nodes_dev = st.dev_batch_tree->num_nodes;
+        vgb.active_dev = st.dev_batch_tree->active;
+        vgb.b_bucket = b_bucket;
+        vgb.m_stride = N;
+        vgb.out = st.dev_tree_verify;
+        kernels::head::verify_tree_greedy_batched(vgb, s);
+        CUDA_CHECK(cudaMemcpyAsync(
+            state_->host_tree_verify_pinned, st.dev_tree_verify,
+            static_cast<std::size_t>(active_B) * sizeof(kernels::head::TreeVerifyResult),
+            cudaMemcpyDeviceToHost, s));
+        cuda::sync_download(s);
+    } else if (batch_hm == HeadMode::pruned_topk) {
+        const std::size_t elems =
+            static_cast<std::size_t>(m_total) * static_cast<std::size_t>(batch_top_k);
+        CUDA_CHECK(cudaMemcpyAsync(state_->host_topk_ids_pinned, state_->dev_topk_ids,
+                                   elems * sizeof(int32_t), cudaMemcpyDeviceToHost, s));
+        CUDA_CHECK(cudaMemcpyAsync(state_->host_topk_vals_pinned, state_->dev_topk_vals,
+                                   elems * sizeof(float), cudaMemcpyDeviceToHost, s));
+        cuda::sync_download(s);
+        for (int b = 0; b < active_B; ++b) {
+            const auto bu = static_cast<std::size_t>(b);
+            SlotDecodeState& dec = state_->slots[static_cast<std::size_t>(run_slots[bu])].decode;
+            const int mv = lane_specs[bu].count;
+            std::array<int32_t, k_max_decode_m> par_i32{};
+            for (int j = 0; j < mv; ++j) {
+                par_i32[static_cast<std::size_t>(j)] = static_cast<int32_t>(lane_specs[bu].parent[j]);
+            }
+            const int32_t* const lane_ids =
+                state_->host_topk_ids_pinned +
+                static_cast<std::size_t>(b * N) * static_cast<std::size_t>(batch_top_k);
+            const float* const lane_vals =
+                state_->host_topk_vals_pinned +
+                static_cast<std::size_t>(b * N) * static_cast<std::size_t>(batch_top_k);
+            const bool lane_greedy = (dec.samp.temperature <= 0.0f || dec.samp.top_k == 1);
+            const int lane_k = lane_greedy ? 1 : dec.samp.top_k;
+            state_->host_tree_verify_pinned[b] =
+                verify_tree_topk_host(lane_ids, lane_vals, mv, lane_k, batch_top_k,
+                                      lane_specs[bu].tokens, par_i32.data(), dec.samp, dec.rng);
+        }
+    } else {
+        for (int b = 0; b < active_B; ++b) {
+            const auto bu = static_cast<std::size_t>(b);
+            const int slot = run_slots[bu];
+            SlotDecodeState& dec = state_->slots[static_cast<std::size_t>(slot)].decode;
+            const int mv = lane_specs[bu].count;
+            const float* const lane_logits =
+                state_->dev_logits +
+                static_cast<std::size_t>(b * N) * static_cast<std::size_t>(model_.vocab_size);
+            const bool lane_greedy = (dec.samp.temperature <= 0.0f || dec.samp.top_k == 1);
+            if (lane_greedy) {
+                kernels::head::VerifyTreeGreedyArgs vg{};
+                vg.target_logits_dev = lane_logits;
+                vg.vocab = model_.vocab_size;
+                vg.logits_stride_elems = model_.vocab_size;
+                vg.tree_tokens_dev = st.dev_batch_input->tokens + b * N;
+                vg.tree_parents_dev = st.dev_batch_tree->parents_i32 + b * N;
+                vg.num_nodes = mv;
+                vg.out = &st.dev_tree_verify[b];
+                kernels::head::verify_tree_greedy(vg, s);
+            } else {
+                kernels::head::VerifyTreeStochasticArgs vs{};
+                vs.target_logits_dev = lane_logits;
+                vs.vocab = model_.vocab_size;
+                vs.target_stride_elems = model_.vocab_size;
+                vs.params = dec.samp;
+                vs.tree_tokens_dev = st.dev_batch_input->tokens + b * N;
+                vs.tree_parents_dev = st.dev_batch_tree->parents_i32 + b * N;
+                vs.draft_probs_dev = nullptr;
+                vs.num_nodes = mv;
+                vs.rng_seed = dec.rng.seed;
+                vs.rng_counter = dec.rng.counter;
+                dec.rng.counter += 2ULL;
+                vs.scratch_probs_f32 =
+                    state_->verify_probs +
+                    static_cast<std::size_t>(b * N) * static_cast<std::size_t>(model_.vocab_size);
+                vs.scratch_resid_f32 =
+                    state_->verify_resid +
+                    static_cast<std::size_t>(slot) * static_cast<std::size_t>(model_.vocab_size);
+                vs.out = &st.dev_tree_verify[b];
+                vs.ws = hws;
+                kernels::head::verify_tree_stochastic(vs, s);
+            }
+        }
+        CUDA_CHECK(cudaMemcpyAsync(
+            state_->host_tree_verify_pinned, st.dev_tree_verify,
+            static_cast<std::size_t>(active_B) * sizeof(kernels::head::TreeVerifyResult),
+            cudaMemcpyDeviceToHost, s));
+        cuda::sync_download(s);
+    }
+
+    const double round_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - round_t0)
+            .count();
+
+    BatchTreeCommitSlot commit_slot{};
+    std::array<int, kernels_q4::k_max_batch> accepted_arr{};
+    std::array<int, kernels_q4::k_max_batch> emit_n_arr{};
+    std::array<int, kernels_q4::k_max_batch> keep_len_arr{};
+    std::array<bool, kernels_q4::k_max_batch> terminal_arr{};
+    std::array<FinishReason, kernels_q4::k_max_batch> finish_arr{};
+    std::array<int32_t, kernels_q4::k_max_batch> next_anchor_arr{};
+    std::array<std::array<int32_t, k_max_decode_m>, kernels_q4::k_max_batch> committed_toks{};
+    int total_acc = 0;
+    int total_emitted = 0;
+
+    for (int b = 0; b < kernels_q4::k_max_batch; ++b) {
+        if (b < active_B) {
+            const auto bu = static_cast<std::size_t>(b);
+            const int slot = run_slots[bu];
+            const SlotDecodeState& dec = state_->slots[static_cast<std::size_t>(slot)].decode;
+            const int mv = lane_specs[bu].count;
+            const kernels::head::TreeVerifyResult& tv = state_->host_tree_verify_pinned[b];
+            const int acc = std::clamp(tv.accepted_count, 0, mv - 1);
+            const int round_len = acc + 1;
+            bool hit_stop = false;
+            int emit_n = 0;
+            for (int i = 0; i < round_len; ++i) {
+                if (dec.generated + emit_n >= dec.max_new_tokens) break;
+                const int32_t tok = tv.accepted_tokens[i];
+                committed_toks[bu][static_cast<std::size_t>(emit_n++)] = tok;
+                if (is_stop_token(tok, dec.stop_ids)) {
+                    hit_stop = true;
+                    break;
+                }
+            }
+            const int keep_len = std::max(1, emit_n);
+            const int new_pos = round_pos_arr[bu] + keep_len;
+            const bool hit_len = (dec.generated + emit_n >= dec.max_new_tokens);
+            const bool hit_ctx =
+                (round_pos_arr[bu] + emit_n >= state_->max_ctx) || (new_pos >= state_->max_ctx);
+            const bool terminal = hit_stop || hit_len || hit_ctx;
+
+            accepted_arr[bu] = acc;
+            emit_n_arr[bu] = emit_n;
+            keep_len_arr[bu] = keep_len;
+            terminal_arr[bu] = terminal;
+            finish_arr[bu] = finish_reason_of(false, hit_stop, hit_len, false);
+            next_anchor_arr[bu] = tv.bonus_token;
+            total_acc += acc;
+            total_emitted += emit_n;
+
+            commit_slot.attn_lanes[b] = kernels::attn::AttnLaneControl{
+                slot, 1, round_pos_arr[bu], rope_pos_arr[bu], keep_len, 0, 1, keep_len - 1};
+            commit_slot.gdn_lanes[b] =
+                kernels::gdn::BatchLaneControl{slot, 1, mv, keep_len - 1};
+            commit_slot.q4_lanes[b] = kernels_q4::Qwen4BatchLaneDesc{
+                slot, 1, round_pos_arr[bu], rope_pos_arr[bu], keep_len, keep_len - 1};
+            commit_slot.path_lens[b] = keep_len;
+            for (int j = 0; j < keep_len; ++j) {
+                commit_slot.path_nodes[b * N + j] =
+                    std::clamp(tv.accepted_path_nodes[j], 0, mv - 1);
+            }
+        } else {
+            commit_slot.attn_lanes[b] =
+                kernels::attn::AttnLaneControl{state_->dummy_slot, 0, 0, 0, 0, 0, 1, -1};
+            commit_slot.gdn_lanes[b] =
+                kernels::gdn::BatchLaneControl{state_->dummy_slot, 0, 0, -1};
+            commit_slot.q4_lanes[b] =
+                kernels_q4::Qwen4BatchLaneDesc{state_->dummy_slot, 0, 0, 0, 0, -1};
+            commit_slot.path_lens[b] = 0;
+        }
+    }
+
+    const auto cr = static_cast<std::size_t>(state_->batch_tree_commit_ring_slot);
+    state_->batch_tree_commit_ring_slot =
+        (state_->batch_tree_commit_ring_slot + 1) % k_input_stage_slots;
+    if (st.batch_tree_commit_h2d_in_flight[cr]) {
+        st.batch_tree_commit_h2d_done[cr].sync();
+        st.batch_tree_commit_h2d_in_flight[cr] = false;
+    }
+    BatchTreeCommitSlot* const host_tc = &state_->host_batch_tree_commit_ring_pinned[cr];
+    *host_tc = commit_slot;
+    CUDA_CHECK(cudaMemcpyAsync(st.dev_batch_tree_commit, host_tc, sizeof(BatchTreeCommitSlot),
+                               cudaMemcpyHostToDevice, s));
+    st.batch_tree_commit_h2d_done[cr].record(s);
+    st.batch_tree_commit_h2d_in_flight[cr] = true;
+
+    const int hc_count = model_.hc_count > 0 ? model_.hc_count : k_hc_count;
+    const int hc_dim = hc_count * model_.hidden;
+
+    if (!st.gdn_layers.empty()) {
+        kernels::gdn::BatchTreeReplayCommitParams bp = st.gdn_batch_tree_replay_params;
+        bp.b_bucket = b_bucket;
+        bp.m_stride = N;
+        bp.path_stride = N;
+        bp.commit_conv = true;
+        bp.lanes_dev = st.dev_batch_tree_commit->gdn_lanes;
+        bp.path_nodes_dev = st.dev_batch_tree_commit->path_nodes;
+        bp.path_lens_dev = st.dev_batch_tree_commit->path_lens;
+        kernels::gdn::commit_replay_tree_batched(bp, s);
+    }
+    if (state_->has_ple && st.ple_conv_in_stash != nullptr && st.d_ple_conv_states != nullptr) {
+        kernels_q4::ple_dilated_conv1d_commit_tree_batched(
+            st.ple_conv_in_stash, st.d_ple_conv_states, st.dev_batch_tree_commit->q4_lanes,
+            st.dev_batch_tree_commit->path_nodes, N, st.dev_batch_tree_commit->path_lens, b_bucket,
+            N, hc_dim, s);
+    }
+
+    const int nf = st.num_full();
+    if (nf > 0) {
+        const StageWeights& sw = weights_->stages[0];
+        const int iv = model_.full_attn_interval > 0 ? model_.full_attn_interval : k_full_interval;
+        const int idx_kv = model_.indexer_kv_heads > 0 ? model_.indexer_kv_heads : k_idx_kv_heads;
+        const int rotary_dim = model_.effective_rotary_dim();
+        const kernels::attn::GqaShape gqa_shape{
+            .q_heads = local_model_.q_heads,
+            .kv_heads = local_model_.kv_heads,
+            .head_dim = local_model_.head_dim,
+        };
+        for (int i = 0; i < nf; ++i) {
+            const int il = st.full_layers[static_cast<std::size_t>(i)];
+            const LayerWeights& lw = sw.layers[static_cast<std::size_t>(il)];
+            const auto f = static_cast<std::size_t>(full_attn_index(il, iv));
+            kernels::attn::GqaCompactTreeKvBatched cmp{};
+            cmp.format = state_->kv_fmt;
+            cmp.b_bucket = b_bucket;
+            cmp.m_stride = N;
+            cmp.path_stride = N;
+            cmp.lanes_dev = st.dev_batch_tree_commit->attn_lanes;
+            cmp.slots_dev = st.d_attn_slots[f];
+            cmp.path_nodes_dev = st.dev_batch_tree_commit->path_nodes;
+            cmp.path_lens_dev = st.dev_batch_tree_commit->path_lens;
+            cmp.shape = gqa_shape;
+            kernels::attn::gqa_compact_tree_kv_batched(cmp, s);
+
+            if (st.tree_k_idx_stash[f] != nullptr && st.tree_k_idx_gathered != nullptr) {
+                kernels_q4::gather_tree_taps_batched_bf16(
+                    reinterpret_cast<const uint16_t*>(st.tree_k_idx_stash[f]),
+                    reinterpret_cast<uint16_t*>(st.tree_k_idx_gathered),
+                    st.dev_batch_tree_commit->q4_lanes, st.dev_batch_tree_commit->path_nodes, N,
+                    st.dev_batch_tree_commit->path_lens, b_bucket, N, N, idx_kv * idx_hd, s);
+                kernels::attn::QsaIndexAppendBatched app{};
+                app.k_raw = st.tree_k_idx_gathered;
+                app.k_raw_row_stride = idx_kv * idx_hd;
+                app.k_norm_weight = lw.qsa.idx_k_norm;
+                app.norm_eps = model_.rms_norm_eps;
+                app.rotary_dim = rotary_dim;
+                app.rope_theta = model_.rope_theta;
+                app.head_dim = idx_hd;
+                app.compress_ratio = idx_ratio;
+                app.b_bucket = b_bucket;
+                app.m_stride = N;
+                app.lanes_dev = st.dev_batch_tree_commit->attn_lanes;
+                app.slots_dev = st.d_attn_slots[f];
+                app.record_tail_snap = false;
+                kernels::attn::qsa_index_append_only_batched(app, s);
+            }
+        }
+    }
+
+    const int tap_cols = num_taps_ * model_.hidden;
+    const bool has_taps =
+        df->has_taps() && state_->dev_taps != nullptr && num_taps_ > 0 &&
+        st.dev_batch_taps_gathered != nullptr;
+    if (has_taps) {
+        kernels_q4::gather_tree_taps_batched_bf16(
+            state_->dev_taps, st.dev_batch_taps_gathered, st.dev_batch_tree_commit->q4_lanes,
+            st.dev_batch_tree_commit->path_nodes, N, st.dev_batch_tree_commit->path_lens, b_bucket,
+            N, N, tap_cols, s);
+    }
+
+    std::array<draft::BatchAdvanceReq, kernels_q4::k_max_batch> tap_reqs{};
+    int tap_req_n = 0;
+    std::array<int, kernels_q4::k_max_batch> cont_slots{};
+    int cont_n = 0;
+    int next_min_rem = state_->max_ctx;
+    bool next_all_greedy = true;
+    bool touched_slot0 = false;
+
+    for (int b = 0; b < active_B; ++b) {
+        const auto bu = static_cast<std::size_t>(b);
+        const int slot = run_slots[bu];
+        if (slot == 0) touched_slot0 = true;
+        SlotState& sl = state_->slots[static_cast<std::size_t>(slot)];
+        SlotDecodeState& dec = sl.decode;
+        const int emit_n = emit_n_arr[bu];
+        const int keep_len = keep_len_arr[bu];
+        const int new_pos = round_pos_arr[bu] + keep_len;
+
+        std::array<int32_t, k_max_decode_m> mat_toks{};
+        for (int j = 0; j < keep_len; ++j) {
+            const int node = commit_slot.path_nodes[b * N + j];
+            mat_toks[static_cast<std::size_t>(j)] = lane_specs[bu].tokens[node];
+        }
+        const std::span<const int32_t> mat_span(mat_toks.data(), static_cast<std::size_t>(keep_len));
+        sl.token_history.insert(sl.token_history.end(), mat_span.begin(), mat_span.end());
+        push_prev_tokens(sl.prev_tokens, sl.prev_tokens_len, mat_span);
+        const std::span<const int32_t> emit_span(committed_toks[bu].data(),
+                                                 static_cast<std::size_t>(emit_n));
+        sl.suffix.append(round_pos_arr[bu] + 1, emit_span);
+        sl.cur_pos = new_pos;
+        seal_slot_committed_blocks(slot, new_pos);
+        dec.generated += emit_n;
+
+        if (has_taps) {
+            draft::BatchAdvanceReq tr{};
+            tr.slot = slot;
+            tr.verified_tokens = emit_span;
+            tr.verified_taps_bf16_dev =
+                st.dev_batch_taps_gathered +
+                static_cast<std::size_t>(b * N) * static_cast<std::size_t>(tap_cols);
+            tr.first_verified_pos = round_pos_arr[bu] + 1;
+            tr.skip_draft = true;
+            tap_reqs[static_cast<std::size_t>(tap_req_n++)] = tr;
+        } else {
+            df->observe_tokens(emit_span);
+            df->set_slot_length(slot, new_pos);
+        }
+
+        SlotStepResult& out_res = results[static_cast<std::size_t>(run_out_idx[bu])];
+        out_res = SlotStepResult{};
+        for (int i = 0; i < emit_n; ++i) {
+            out_res.tokens[static_cast<std::size_t>(i)] =
+                committed_toks[bu][static_cast<std::size_t>(i)];
+        }
+        out_res.token_count = emit_n;
+        out_res.draft_proposed = std::max(0, lane_specs[bu].count - 1);
+        out_res.draft_accepted = accepted_arr[bu];
+        out_res.rounds = 1;
+        out_res.new_pos = new_pos;
+        out_res.decode_graph_on = step_dec_graph_on;
+        out_res.spec_graph_on = step_spec_graph_on;
+        out_res.graph_off_reason = step_graph_err;
+        out_res.drafter_synced = true;
+
+        if (terminal_arr[bu]) {
+            dec.active = false;
+            dec.finished = true;
+            dec.has_pending_proposal = false;
+            dec.has_pending_tree = false;
+            dec.pending_tree_on_device = false;
+            dec.drafter_synced = true;
+            out_res.finished = true;
+            out_res.finish = finish_arr[bu];
+        } else {
+            dec.pending_anchor = next_anchor_arr[bu];
+            dec.has_pending_proposal = false;
+            dec.has_pending_tree = false;
+            dec.pending_tree_on_device = false;
+            out_res.finished = false;
+            cont_slots[static_cast<std::size_t>(cont_n++)] = slot;
+            const int rem =
+                std::min(state_->max_ctx - new_pos, dec.max_new_tokens - dec.generated);
+            next_min_rem = std::min(next_min_rem, rem);
+            if (!(dec.samp.temperature <= 0.0f || dec.samp.top_k == 1)) next_all_greedy = false;
+        }
+    }
+
+    if (tap_req_n > 0) {
+        df->advance_batch(
+            std::span<const draft::BatchAdvanceReq>(tap_reqs.data(),
+                                                    static_cast<std::size_t>(tap_req_n)),
+            s);
+    }
+
+    if (round_ms > 0.0) {
+        batch_draft_policy_.observe_cost(m_total, round_ms);
+        batch_draft_policy_.observe_batch_spec_round(active_B, total_emitted, round_ms);
+    }
+    batch_draft_policy_.observe_batch_tree_accept(
+        N, static_cast<double>(total_acc) / static_cast<double>(active_B));
+
+    if (cont_n >= 2) {
+        const int next_b = bucket_batch_size(cont_n);
+        const int next_max =
+            std::min({next_min_rem, df->config().block_size, k_max_decode_m,
+                      draft::DraftPolicy::k_max_batch_tree_nodes,
+                      state_->max_decode_rows / std::max(1, next_b)});
+        const int next_N =
+            batch_draft_policy_.choose_batch_tree_nodes(cont_n, next_max, next_all_greedy);
+        if (next_N >= draft::DraftPolicy::k_min_batch_tree_nodes) {
+            std::array<dflash2::BatchTreeReq, kernels_q4::k_max_batch> next_reqs{};
+            for (int i = 0; i < cont_n; ++i) {
+                const int slot = cont_slots[static_cast<std::size_t>(i)];
+                SlotState& sl = state_->slots[static_cast<std::size_t>(slot)];
+                SlotDecodeState& dec = sl.decode;
+                const bool lane_greedy = (dec.samp.temperature <= 0.0f || dec.samp.top_k == 1);
+                const float draft_temp =
+                    lane_greedy ? 0.0f : (dec.samp.temperature * dflash2::k_draft_temp_scale);
+                dflash2::BatchTreeReq r{};
+                r.slot = slot;
+                r.anchor_token = dec.pending_anchor;
+                r.anchor_dev = nullptr;
+                r.token_pos = sl.cur_pos;
+                r.temperature = draft_temp;
+                r.seed = dec.rng.seed + static_cast<uint64_t>(dec.pending_draft_count++);
+                r.target_nodes = next_N;
+                r.tree_temp = base_tcfg.temp;
+                r.depth_decay = base_tcfg.depth_decay;
+                r.max_width = base_tcfg.max_width;
+                next_reqs[static_cast<std::size_t>(i)] = r;
+                dec.pending_tree_on_device = true;
+            }
+            df->propose_batch_tree_dev(std::span<const dflash2::BatchTreeReq>(
+                                           next_reqs.data(), static_cast<std::size_t>(cont_n)),
+                                       s);
+        }
+    } else if (cont_n == 1) {
+        const int slot = cont_slots[0];
+        SlotState& sl = state_->slots[static_cast<std::size_t>(slot)];
+        SlotDecodeState& dec = sl.decode;
+        if (can_solo_tree_dflash2(dec.drafter, dec.pen.active(),
+                                  !sl.prefill.sanitized_tokens.empty())) {
+            const dflash2::TreeConfig tcfg = resolve_solo_tree_config(*df);
+            const bool lane_greedy = (dec.samp.temperature <= 0.0f || dec.samp.top_k == 1);
+            const float draft_temp =
+                lane_greedy ? 0.0f : (dec.samp.temperature * dflash2::k_draft_temp_scale);
+            const uint64_t draft_seed =
+                dec.rng.seed + static_cast<uint64_t>(dec.pending_draft_count++);
+            (void)df->propose_tree_dev(dec.pending_anchor, nullptr,
+                                       static_cast<int64_t>(sl.cur_pos), nullptr, draft_temp,
+                                       draft_seed, s, slot, &tcfg);
+            dec.pending_tree_on_device = true;
+        }
+    }
+
+    if (touched_slot0) {
+        sync_slot0_to_legacy();
+    }
+    return true;
 }
 
 void Qwen4Runtime::step_decode_batch(std::span<const int> active_slots,
@@ -1607,6 +2364,11 @@ void Qwen4Runtime::step_decode_batch(std::span<const int> active_slots,
                 std::span<int32_t>(wide_buf.data(), static_cast<std::size_t>(wide_cap)),
                 dec.samp.temperature);
             if (wide_k >= wide_min) {
+                flush_pending_solo_gdn_fold();
+                dec.has_pending_tree = false;
+                dec.has_pending_tree_evict = false;
+                dec.has_pending_tree_meta = false;
+                dec.pending_tree_on_device = false;
                 if (slot == 0) sync_slot0_to_legacy();
                 const int round_pos = sl.cur_pos;
                 const int wm = wide_k + 1;
@@ -1688,28 +2450,134 @@ void Qwen4Runtime::step_decode_batch(std::span<const int> active_slots,
                     out_res.finish = finish_reason_of(false, w_stop, hit_len, false);
                 } else {
                     dec.pending_anchor = wres.next_tok;
-                    const uint64_t draft_seed =
-                        dec.rng.seed + static_cast<uint64_t>(dec.pending_draft_count++);
-                    if (w_acc > k_max_decode_m) {
+                    if (can_solo_tree_dflash2(dec.drafter, dec.pen.active(), false)) {
                         dec.drafter->finish_round_slot(
                             slot,
                             std::span<const int32_t>(wide_committed.data(),
                                                      static_cast<std::size_t>(w_acc)),
                             nullptr, wres.taps_dev, round_pos + 1, hs);
-                        dec.pending_prop = dec.drafter->propose_slot(
-                            slot, wres.next_tok, new_pos, dec.samp.temperature, draft_seed, hs);
+                        const int next_rem_ctx = state_->max_ctx - new_pos;
+                        const int next_rem_gen = dec.max_new_tokens - dec.generated;
+                        const int next_wide_cap =
+                            std::min({static_cast<int>(wide_buf.size()), wide_verify_max_draft(),
+                                      next_rem_ctx - 1, next_rem_gen - 1});
+                        const bool next_is_wide =
+                            (next_wide_cap >= wide_min) &&
+                            (draft::lookup_wide_suffix(
+                                 sl.suffix, sl.suffix_aimd, next_wide_cap,
+                                 std::span<int32_t>(wide_buf.data(),
+                                                    static_cast<std::size_t>(next_wide_cap)),
+                                 dec.samp.temperature) >= wide_min);
+                        dec.has_pending_tree = false;
+                        dec.has_pending_tree_evict = false;
+                        dec.has_pending_tree_meta = false;
+                        dec.has_pending_proposal = false;
+                        if (!next_is_wide) {
+                            auto* const df = dynamic_cast<dflash2::DFlash2*>(dec.drafter);
+                            const dflash2::TreeConfig tcfg = resolve_solo_tree_config(*df);
+                            (void)df->propose_tree_dev(
+                                wres.next_tok, nullptr, static_cast<int64_t>(new_pos), nullptr,
+                                0.0f, 0ULL, hs, slot, &tcfg);
+                            dec.pending_tree_on_device = true;
+                        } else {
+                            dec.pending_tree_on_device = false;
+                        }
                     } else {
-                        dec.pending_prop = dec.drafter->advance_slot(
-                            slot, emit_span, nullptr, wres.taps_dev, round_pos + 1,
-                            dec.samp.temperature, draft_seed, hs);
+                        const uint64_t draft_seed =
+                            dec.rng.seed + static_cast<uint64_t>(dec.pending_draft_count++);
+                        if (w_acc > k_max_decode_m) {
+                            dec.drafter->finish_round_slot(
+                                slot,
+                                std::span<const int32_t>(wide_committed.data(),
+                                                         static_cast<std::size_t>(w_acc)),
+                                nullptr, wres.taps_dev, round_pos + 1, hs);
+                            dec.pending_prop = dec.drafter->propose_slot(
+                                slot, wres.next_tok, new_pos, dec.samp.temperature, draft_seed, hs);
+                        } else {
+                            dec.pending_prop = dec.drafter->advance_slot(
+                                slot, emit_span, nullptr, wres.taps_dev, round_pos + 1,
+                                dec.samp.temperature, draft_seed, hs);
+                        }
+                        dec.has_pending_proposal = true;
                     }
-                    dec.has_pending_proposal = true;
                     out_res.finished = false;
                 }
                 if (slot == 0) sync_slot0_to_legacy();
                 return;
             }
         }
+
+        if (dec.use_spec && can_solo_tree_dflash2(dec.drafter, dec.pen.active(), is_forced)) {
+            auto* const df = dynamic_cast<dflash2::DFlash2*>(dec.drafter);
+            if (dec.mega_draft_seed == 0ULL) {
+                dec.mega_draft_seed = dec.rng.seed ^ 0x9E3779B97F4A7C15ULL;
+            }
+            uint64_t draft_seed =
+                dec.rng.seed + static_cast<uint64_t>(dec.pending_draft_count);
+            SlotStepResult& out_res = results[static_cast<std::size_t>(run_out_idx[0])];
+            bool hit_stop = false;
+            bool hit_len = false;
+            bool hit_ctx = false;
+            if (run_solo_tree_step(slot, *df, dec.samp, dec.rng, dec.stop_ids, dec.max_new_tokens,
+                                   dec.generated, dec.pending_anchor, sl.draft_policy,
+                                   dec.has_pending_tree, dec.has_pending_tree_evict,
+                                   dec.has_pending_tree_meta, dec.pending_tree_spec,
+                                   dec.pending_tree_evict, dec.pending_tree_meta, draft_seed,
+                                   dec.mega_draft_seed, out_res, hit_stop, hit_len, hit_ctx,
+                                   false)) {
+                dec.pending_draft_count = static_cast<int>(draft_seed - dec.rng.seed);
+                dec.has_pending_proposal = false;
+                out_res.rounds = 1;
+                out_res.new_pos = sl.cur_pos;
+                out_res.decode_graph_on = graphs_enabled_ && !perf::state().decode_graph.off;
+                out_res.spec_graph_on = graphs_enabled_ && !perf::state().spec_graph.off;
+                out_res.graph_off_reason =
+                    !graphs_enabled_
+                        ? "disabled by config"
+                        : (!out_res.decode_graph_on
+                               ? perf::state().decode_graph.reason
+                               : (!out_res.spec_graph_on ? perf::state().spec_graph.reason
+                                                         : nullptr));
+                out_res.drafter_synced = true;
+                if (hit_stop || hit_len || hit_ctx) {
+                    dec.active = false;
+                    dec.finished = true;
+                    dec.has_pending_tree = false;
+                    dec.pending_tree_on_device = false;
+                    dec.drafter_synced = true;
+                    out_res.finished = true;
+                    out_res.finish = finish_reason_of(false, hit_stop, hit_len, false);
+                } else {
+                    out_res.finished = false;
+                }
+                if (slot == 0) sync_slot0_to_legacy();
+                return;
+            }
+        }
+    } else if (try_step_batch_tree(
+                   std::span<const int>(run_slots.data(), static_cast<std::size_t>(active_B)),
+                   std::span<const int>(run_out_idx.data(), static_cast<std::size_t>(active_B)),
+                   active_B, results)) {
+        return;
+    }
+
+    flush_pending_solo_gdn_fold();
+    for (int b = 0; b < active_B; ++b) {
+        const int slot = run_slots[static_cast<std::size_t>(b)];
+        SlotState& sl = state_->slots[static_cast<std::size_t>(slot)];
+        SlotDecodeState& dec = sl.decode;
+        if (dec.use_spec && dec.drafter != nullptr && !dec.has_pending_proposal &&
+            (dec.has_pending_tree || dec.pending_tree_on_device)) {
+            const uint64_t draft_seed =
+                dec.rng.seed + static_cast<uint64_t>(dec.pending_draft_count++);
+            dec.pending_prop = dec.drafter->propose_slot(slot, dec.pending_anchor, sl.cur_pos,
+                                                         dec.samp.temperature, draft_seed, hs);
+            dec.has_pending_proposal = true;
+        }
+        dec.has_pending_tree = false;
+        dec.has_pending_tree_evict = false;
+        dec.has_pending_tree_meta = false;
+        dec.pending_tree_on_device = false;
     }
 
     const int b_bucket = bucket_batch_size(active_B);
@@ -1846,6 +2714,7 @@ void Qwen4Runtime::step_decode_batch(std::span<const int> active_slots,
         }
     }
 
+    const auto plain_t0 = std::chrono::steady_clock::now();
     bool step_dec_graph_on = graphs_enabled_;
     bool step_spec_graph_on = graphs_enabled_;
     const char* step_graph_err = graphs_enabled_ ? nullptr : "disabled by config";
@@ -2441,10 +3310,17 @@ void Qwen4Runtime::step_decode_batch(std::span<const int> active_slots,
     if (touched_slot0) {
         sync_slot0_to_legacy();
     }
+    if (active_B >= 2 && !spec_batch) {
+        const double round_ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - plain_t0)
+                .count();
+        batch_draft_policy_.observe_batch_plain_round(active_B, round_ms);
+    }
 }
 
 void Qwen4Runtime::abort_slot(int slot, draft::Drafter* drafter) {
     require_valid_slot(slot, "qwen4::abort_slot");
+    flush_pending_solo_gdn_fold();
     const auto sl_idx = static_cast<std::size_t>(slot);
     SlotState& sl = state_->slots[sl_idx];
 
@@ -2474,6 +3350,7 @@ void Qwen4Runtime::abort_slot(int slot, draft::Drafter* drafter) {
     sl.prefill.clear();
     sl.decode.clear();
     sl.suffix_aimd.reset();
+    sl.draft_policy.on_loop_recovery();
     sl.decode.drafter_synced = false;
     sl.has_first_logits = false;
     if (slot == 0) {
