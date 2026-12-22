@@ -4,17 +4,20 @@
 #include "core/cuda/check.h"
 #include "core/host/check.h"
 #include "core/host/math.h"
+#include "core/host/os.h"
 #include "kernels/common/convert.cuh"
 #include "kernels/common/l2.cuh"
 #include "kernels/common/mma.cuh"
 #include "kernels/common/topk.cuh"
 #include "kernels/head/head_device.cuh"
+#include "models/qwen4/kernels/ple_dequant.cuh"
 
 #include <cuda_fp16.h>
 
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <string>
 #include <type_traits>
 
 namespace seppia::models::qwen4::kernels_q4 {
@@ -5568,6 +5571,683 @@ void pack_topk_chunks(const float* vals0, const int32_t* ids0, const ValId* peer
     pack_topk_chunks_kernel<<<grid, k_threads, 0, stream>>>(vals0, ids0, peer_chunks, num_ranks,
                                                             out_vals, out_ids, rows, top_k);
     CUDA_CHECK(cudaGetLastError());
+}
+
+namespace {
+
+constexpr int k_ple_uva_warps = 4;
+constexpr int k_ple_uva_threads = k_ple_uva_warps * 32;
+
+__device__ __forceinline__ uint64_t ple_hash_row_id(
+    uint64_t m0, uint64_t m1, uint64_t m2, uint64_t m3, uint32_t head_vocab,
+    uint32_t head_offset, int ngram_size, int heads_per_ngram, int32_t eos, int32_t fallback_tok,
+    const int32_t* __restrict__ tokens, const int32_t* __restrict__ prev_tokens,
+    const int8_t* __restrict__ tree_parent, int tok_idx, int head) {
+    const int n_prev = ngram_size - 1;
+    const int target_n = (head / heads_per_ngram) + 2;
+    const int32_t cur = tokens[tok_idx];
+    const uint64_t c0 = static_cast<uint64_t>(
+        cur >= 0 ? static_cast<int64_t>(cur) : static_cast<int64_t>(fallback_tok));
+    uint64_t mixed = c0 * m0;
+    bool cut = false;
+    int node = tok_idx;
+    int prev_back = 0;
+
+    auto step = [&](int s, uint64_t mult) {
+        if (s >= target_n) return;
+        int32_t t = -1;
+        if (!cut) {
+            if (node >= 0) {
+                if (tree_parent != nullptr) {
+                    const int parent = static_cast<int>(tree_parent[node]);
+                    node = (parent >= 0 && parent < node) ? parent : -1;
+                } else {
+                    --node;
+                }
+            }
+            if (node >= 0) {
+                t = tokens[node];
+            } else {
+                ++prev_back;
+                const int pi = n_prev - prev_back;
+                if (pi >= 0 && prev_tokens != nullptr) {
+                    t = prev_tokens[pi];
+                }
+            }
+        }
+        int64_t cs = eos;
+        if (cut || t < 0 || t == eos) {
+            cut = true;
+            cs = eos;
+        } else {
+            cs = static_cast<int64_t>(t);
+        }
+        mixed ^= static_cast<uint64_t>(cs) * mult;
+    };
+
+    static_assert(k_max_ple_ngram == 4);
+    step(1, m1);
+    step(2, m2);
+    step(3, m3);
+    return (mixed % static_cast<uint64_t>(head_vocab)) + static_cast<uint64_t>(head_offset);
+}
+
+template <weights::Storage k_fmt>
+__global__ void __launch_bounds__(k_ple_uva_threads)
+ple_uva_gather_dequant_hd128_kernel(const uint8_t* __restrict__ table_dev, PleDeviceParams params,
+                                    const int32_t* __restrict__ tokens_dev,
+                                    const int32_t* __restrict__ prev_tokens_dev,
+                                    const int8_t* __restrict__ tree_parent_dev, int tokens,
+                                    __nv_bfloat16* __restrict__ out_bf16) {
+    constexpr int k_block_bytes = ple_block_bytes<k_fmt>();
+    constexpr int k_row_bytes = 4 * k_block_bytes;
+    constexpr int k_row_u32 = k_row_bytes / 4;
+    static_assert(k_row_bytes % 4 == 0);
+
+    __shared__ uint32_t s_vocab[k_max_ple_heads];
+    __shared__ uint32_t s_offset[k_max_ple_heads];
+    __shared__ uint32_t smem_rows[k_ple_uva_warps][k_row_u32];
+
+    // Constant-indexed .param hoist into SMEM avoids ptxas spilling PleDeviceParams arrays to local memory (STL/LDL).
+    if (threadIdx.x == 0) {
+#pragma unroll
+        for (int i = 0; i < k_max_ple_heads; ++i) {
+            s_vocab[i] = params.head_vocab_sizes[i];
+            s_offset[i] = params.head_offsets[i];
+        }
+    }
+    __syncthreads();
+
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int row_linear = static_cast<int>(blockIdx.x) * k_ple_uva_warps + warp;
+    const int total_out_rows = tokens * params.n_heads;
+    if (row_linear >= total_out_rows) return;
+
+    const int tok_idx = row_linear / params.n_heads;
+    const int head = row_linear - tok_idx * params.n_heads;
+
+    uint64_t row_id = 0;
+    if (lane == 0) {
+        row_id = ple_hash_row_id(params.multipliers[0], params.multipliers[1],
+                                 params.multipliers[2], params.multipliers[3], s_vocab[head],
+                                 s_offset[head], params.ngram_size, params.heads_per_ngram,
+                                 params.eos_token_id, params.fallback_token_id, tokens_dev,
+                                 prev_tokens_dev, tree_parent_dev, tok_idx, head);
+    }
+    const uint32_t row_lo = __shfl_sync(0xFFFFFFFFu, static_cast<uint32_t>(row_id), 0);
+    const uint32_t row_hi = __shfl_sync(0xFFFFFFFFu, static_cast<uint32_t>(row_id >> 32), 0);
+    row_id = (static_cast<uint64_t>(row_hi) << 32) | static_cast<uint64_t>(row_lo);
+
+    __nv_bfloat16* dst = out_bf16 + static_cast<std::size_t>(row_linear) * std::size_t{128};
+    if (row_id >= params.total_rows) {
+#pragma unroll
+        for (int blk = 0; blk < 4; ++blk) dst[blk * 32 + lane] = __float2bfloat16_rn(0.0f);
+        return;
+    }
+
+    const auto* src_u32 = reinterpret_cast<const uint32_t*>(
+        table_dev + row_id * static_cast<std::size_t>(k_row_bytes));
+#pragma unroll
+    for (int i = lane; i < k_row_u32; i += 32) {
+        smem_rows[warp][i] = src_u32[i];
+    }
+    __syncwarp();
+
+    const auto* raw = reinterpret_cast<const uint8_t*>(smem_rows[warp]);
+#pragma unroll
+    for (int blk = 0; blk < 4; ++blk) {
+        dst[blk * 32 + lane] =
+            ple_dequant_elem<k_fmt>(raw + blk * k_block_bytes, lane, params.fp8_scale);
+    }
+}
+
+template <weights::Storage k_fmt>
+__global__ void __launch_bounds__(k_ple_uva_threads)
+ple_uva_gather_dequant_generic_kernel(const uint8_t* __restrict__ table_dev, PleDeviceParams params,
+                                      const int32_t* __restrict__ tokens_dev,
+                                      const int32_t* __restrict__ prev_tokens_dev,
+                                      const int8_t* __restrict__ tree_parent_dev, int tokens,
+                                      __nv_bfloat16* __restrict__ out_bf16) {
+    constexpr int k_block_bytes = ple_block_bytes<k_fmt>();
+
+    __shared__ uint32_t s_vocab[k_max_ple_heads];
+    __shared__ uint32_t s_offset[k_max_ple_heads];
+    __shared__ uint8_t smem_blk[k_ple_uva_warps][k_block_bytes];
+
+    // Constant-indexed .param hoist into SMEM avoids ptxas spilling PleDeviceParams arrays to local memory (STL/LDL).
+    if (threadIdx.x == 0) {
+#pragma unroll
+        for (int i = 0; i < k_max_ple_heads; ++i) {
+            s_vocab[i] = params.head_vocab_sizes[i];
+            s_offset[i] = params.head_offsets[i];
+        }
+    }
+    __syncthreads();
+
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int row_linear = static_cast<int>(blockIdx.x) * k_ple_uva_warps + warp;
+    const int total_out_rows = tokens * params.n_heads;
+    if (row_linear >= total_out_rows) return;
+
+    const int tok_idx = row_linear / params.n_heads;
+    const int head = row_linear - tok_idx * params.n_heads;
+
+    uint64_t row_id = 0;
+    if (lane == 0) {
+        row_id = ple_hash_row_id(params.multipliers[0], params.multipliers[1],
+                                 params.multipliers[2], params.multipliers[3], s_vocab[head],
+                                 s_offset[head], params.ngram_size, params.heads_per_ngram,
+                                 params.eos_token_id, params.fallback_token_id, tokens_dev,
+                                 prev_tokens_dev, tree_parent_dev, tok_idx, head);
+    }
+    const uint32_t row_lo = __shfl_sync(0xFFFFFFFFu, static_cast<uint32_t>(row_id), 0);
+    const uint32_t row_hi = __shfl_sync(0xFFFFFFFFu, static_cast<uint32_t>(row_id >> 32), 0);
+    row_id = (static_cast<uint64_t>(row_hi) << 32) | static_cast<uint64_t>(row_lo);
+
+    const int n_blocks = params.head_dim >> 5;
+    __nv_bfloat16* dst =
+        out_bf16 + static_cast<std::size_t>(row_linear) * static_cast<std::size_t>(params.head_dim);
+    if (row_id >= params.total_rows) {
+        for (int blk = 0; blk < n_blocks; ++blk) dst[blk * 32 + lane] = __float2bfloat16_rn(0.0f);
+        return;
+    }
+
+    const std::size_t row_bytes =
+        static_cast<std::size_t>(n_blocks) * static_cast<std::size_t>(k_block_bytes);
+    const uint8_t* src_row = table_dev + row_id * row_bytes;
+    for (int blk = 0; blk < n_blocks; ++blk) {
+        const uint8_t* src_blk = src_row + static_cast<std::size_t>(blk) * k_block_bytes;
+#pragma unroll
+        for (int i = lane; i < k_block_bytes; i += 32) smem_blk[warp][i] = src_blk[i];
+        __syncwarp();
+        dst[blk * 32 + lane] = ple_dequant_elem<k_fmt>(smem_blk[warp], lane, params.fp8_scale);
+        __syncwarp();
+    }
+}
+
+template <weights::Storage k_fmt>
+__global__ void __launch_bounds__(k_ple_uva_threads)
+ple_uva_gather_dequant_slots_hd128_kernel(
+    const uint8_t* __restrict__ table_dev, PleDeviceParams params,
+    const int32_t* __restrict__ tokens_dev, const int32_t* __restrict__ prev_tokens_dev,
+    int prev_stride_elems, const Qwen4BatchLaneDesc* __restrict__ lanes_dev, int b_bucket,
+    int m_stride, __nv_bfloat16* __restrict__ out_bf16, bool index_prev_by_phys_slot,
+    const int8_t* __restrict__ lane_tree_parents_dev, int tree_stride_elems) {
+    constexpr int k_block_bytes = ple_block_bytes<k_fmt>();
+    constexpr int k_row_bytes = 4 * k_block_bytes;
+    constexpr int k_row_u32 = k_row_bytes / 4;
+    static_assert(k_row_bytes % 4 == 0);
+
+    __shared__ uint32_t s_vocab[k_max_ple_heads];
+    __shared__ uint32_t s_offset[k_max_ple_heads];
+    __shared__ uint32_t smem_rows[k_ple_uva_warps][k_row_u32];
+
+    // Constant-indexed .param hoist into SMEM avoids ptxas spilling PleDeviceParams arrays to local memory (STL/LDL).
+    if (threadIdx.x == 0) {
+#pragma unroll
+        for (int i = 0; i < k_max_ple_heads; ++i) {
+            s_vocab[i] = params.head_vocab_sizes[i];
+            s_offset[i] = params.head_offsets[i];
+        }
+    }
+    __syncthreads();
+
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int row_linear = static_cast<int>(blockIdx.x) * k_ple_uva_warps + warp;
+    const int total_out_rows = b_bucket * m_stride * params.n_heads;
+    if (row_linear >= total_out_rows) return;
+
+    const int row_idx = row_linear / params.n_heads;
+    const int head = row_linear - row_idx * params.n_heads;
+    const int b = row_idx / m_stride;
+    const int m = row_idx - b * m_stride;
+    const Qwen4BatchLaneDesc ldesc = lanes_dev[b];
+    __nv_bfloat16* dst = out_bf16 + static_cast<std::size_t>(row_linear) * std::size_t{128};
+    if (ldesc.active == 0 || m >= ldesc.m_valid) {
+#pragma unroll
+        for (int blk = 0; blk < 4; ++blk) dst[blk * 32 + lane] = __float2bfloat16_rn(0.0f);
+        return;
+    }
+
+    uint64_t row_id = 0;
+    if (lane == 0) {
+        const int prev_idx = index_prev_by_phys_slot ? ldesc.phys_slot : b;
+        const int32_t* const prev =
+            (prev_tokens_dev != nullptr && prev_idx >= 0)
+                ? (prev_tokens_dev +
+                   static_cast<std::size_t>(prev_idx) * static_cast<std::size_t>(prev_stride_elems))
+                : nullptr;
+        const int8_t* const tree_parent =
+            lane_tree_parents_dev != nullptr
+                ? (lane_tree_parents_dev +
+                   static_cast<std::size_t>(b) * static_cast<std::size_t>(tree_stride_elems))
+                : nullptr;
+        const int32_t* const lane_tokens =
+            tokens_dev + static_cast<std::size_t>(b) * static_cast<std::size_t>(m_stride);
+        row_id = ple_hash_row_id(params.multipliers[0], params.multipliers[1],
+                                 params.multipliers[2], params.multipliers[3], s_vocab[head],
+                                 s_offset[head], params.ngram_size, params.heads_per_ngram,
+                                 params.eos_token_id, params.fallback_token_id, lane_tokens, prev,
+                                 tree_parent, m, head);
+    }
+    const uint32_t row_lo = __shfl_sync(0xFFFFFFFFu, static_cast<uint32_t>(row_id), 0);
+    const uint32_t row_hi = __shfl_sync(0xFFFFFFFFu, static_cast<uint32_t>(row_id >> 32), 0);
+    row_id = (static_cast<uint64_t>(row_hi) << 32) | static_cast<uint64_t>(row_lo);
+    if (row_id >= params.total_rows) {
+#pragma unroll
+        for (int blk = 0; blk < 4; ++blk) dst[blk * 32 + lane] = __float2bfloat16_rn(0.0f);
+        return;
+    }
+
+    const auto* src_u32 = reinterpret_cast<const uint32_t*>(
+        table_dev + row_id * static_cast<std::size_t>(k_row_bytes));
+#pragma unroll
+    for (int i = lane; i < k_row_u32; i += 32) {
+        smem_rows[warp][i] = src_u32[i];
+    }
+    __syncwarp();
+
+    const auto* raw = reinterpret_cast<const uint8_t*>(smem_rows[warp]);
+#pragma unroll
+    for (int blk = 0; blk < 4; ++blk) {
+        dst[blk * 32 + lane] =
+            ple_dequant_elem<k_fmt>(raw + blk * k_block_bytes, lane, params.fp8_scale);
+    }
+}
+
+template <weights::Storage k_fmt>
+__global__ void __launch_bounds__(k_ple_uva_threads)
+ple_uva_gather_dequant_slots_generic_kernel(
+    const uint8_t* __restrict__ table_dev, PleDeviceParams params,
+    const int32_t* __restrict__ tokens_dev, const int32_t* __restrict__ prev_tokens_dev,
+    int prev_stride_elems, const Qwen4BatchLaneDesc* __restrict__ lanes_dev, int b_bucket,
+    int m_stride, __nv_bfloat16* __restrict__ out_bf16, bool index_prev_by_phys_slot,
+    const int8_t* __restrict__ lane_tree_parents_dev, int tree_stride_elems) {
+    constexpr int k_block_bytes = ple_block_bytes<k_fmt>();
+
+    __shared__ uint32_t s_vocab[k_max_ple_heads];
+    __shared__ uint32_t s_offset[k_max_ple_heads];
+    __shared__ uint8_t smem_blk[k_ple_uva_warps][k_block_bytes];
+
+    // Constant-indexed .param hoist into SMEM avoids ptxas spilling PleDeviceParams arrays to local memory (STL/LDL).
+    if (threadIdx.x == 0) {
+#pragma unroll
+        for (int i = 0; i < k_max_ple_heads; ++i) {
+            s_vocab[i] = params.head_vocab_sizes[i];
+            s_offset[i] = params.head_offsets[i];
+        }
+    }
+    __syncthreads();
+
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int row_linear = static_cast<int>(blockIdx.x) * k_ple_uva_warps + warp;
+    const int total_out_rows = b_bucket * m_stride * params.n_heads;
+    if (row_linear >= total_out_rows) return;
+
+    const int row_idx = row_linear / params.n_heads;
+    const int head = row_linear - row_idx * params.n_heads;
+    const int b = row_idx / m_stride;
+    const int m = row_idx - b * m_stride;
+    const Qwen4BatchLaneDesc ldesc = lanes_dev[b];
+    const int n_blocks = params.head_dim >> 5;
+    __nv_bfloat16* dst =
+        out_bf16 + static_cast<std::size_t>(row_linear) * static_cast<std::size_t>(params.head_dim);
+    if (ldesc.active == 0 || m >= ldesc.m_valid) {
+        for (int blk = 0; blk < n_blocks; ++blk) dst[blk * 32 + lane] = __float2bfloat16_rn(0.0f);
+        return;
+    }
+
+    uint64_t row_id = 0;
+    if (lane == 0) {
+        const int prev_idx = index_prev_by_phys_slot ? ldesc.phys_slot : b;
+        const int32_t* const prev =
+            (prev_tokens_dev != nullptr && prev_idx >= 0)
+                ? (prev_tokens_dev +
+                   static_cast<std::size_t>(prev_idx) * static_cast<std::size_t>(prev_stride_elems))
+                : nullptr;
+        const int8_t* const tree_parent =
+            lane_tree_parents_dev != nullptr
+                ? (lane_tree_parents_dev +
+                   static_cast<std::size_t>(b) * static_cast<std::size_t>(tree_stride_elems))
+                : nullptr;
+        const int32_t* const lane_tokens =
+            tokens_dev + static_cast<std::size_t>(b) * static_cast<std::size_t>(m_stride);
+        row_id = ple_hash_row_id(params.multipliers[0], params.multipliers[1],
+                                 params.multipliers[2], params.multipliers[3], s_vocab[head],
+                                 s_offset[head], params.ngram_size, params.heads_per_ngram,
+                                 params.eos_token_id, params.fallback_token_id, lane_tokens, prev,
+                                 tree_parent, m, head);
+    }
+    const uint32_t row_lo = __shfl_sync(0xFFFFFFFFu, static_cast<uint32_t>(row_id), 0);
+    const uint32_t row_hi = __shfl_sync(0xFFFFFFFFu, static_cast<uint32_t>(row_id >> 32), 0);
+    row_id = (static_cast<uint64_t>(row_hi) << 32) | static_cast<uint64_t>(row_lo);
+    if (row_id >= params.total_rows) {
+        for (int blk = 0; blk < n_blocks; ++blk) dst[blk * 32 + lane] = __float2bfloat16_rn(0.0f);
+        return;
+    }
+
+    const std::size_t row_bytes =
+        static_cast<std::size_t>(n_blocks) * static_cast<std::size_t>(k_block_bytes);
+    const uint8_t* src_row = table_dev + row_id * row_bytes;
+    for (int blk = 0; blk < n_blocks; ++blk) {
+        const uint8_t* src_blk = src_row + static_cast<std::size_t>(blk) * k_block_bytes;
+#pragma unroll
+        for (int i = lane; i < k_block_bytes; i += 32) smem_blk[warp][i] = src_blk[i];
+        __syncwarp();
+        dst[blk * 32 + lane] = ple_dequant_elem<k_fmt>(smem_blk[warp], lane, params.fp8_scale);
+        __syncwarp();
+    }
+}
+
+void validate_ple_device_params(weights::Storage storage, const PleDeviceParams& params,
+                                const char* op) {
+    SEPPIA_CHECK(params.ngram_size >= 2 && params.ngram_size <= k_max_ple_ngram &&
+                     params.heads_per_ngram > 0 && params.n_heads > 0 &&
+                     params.n_heads <= k_max_ple_heads &&
+                     params.n_heads == (params.ngram_size - 1) * params.heads_per_ngram &&
+                     params.head_dim > 0 && (params.head_dim % 32) == 0 && params.total_rows > 0,
+                 std::string(op) + ": invalid PleDeviceParams");
+    for (int h = 0; h < params.n_heads; ++h) {
+        SEPPIA_CHECK(params.head_vocab_sizes[h] > 0, std::string(op) + ": zero head_vocab_size");
+    }
+    if (storage == weights::Storage::fp8_e4m3) {
+        SEPPIA_CHECK(std::isfinite(params.fp8_scale) && params.fp8_scale > 0.0f,
+                     std::string(op) + ": invalid fp8_scale");
+    }
+}
+
+struct PleUvaLauncher {
+    const uint8_t* table_u8;
+    const PleDeviceParams& params;
+    const int32_t* tokens_dev;
+    const int32_t* prev_tokens_dev;
+    const int8_t* tree_parent_dev;
+    int tokens;
+    __nv_bfloat16* out_bf16;
+    cudaStream_t stream;
+
+    template <weights::Storage k_fmt>
+    void operator()() const {
+        const int total_out_rows = tokens * params.n_heads;
+        const unsigned grid =
+            static_cast<unsigned>(math::ceil_div(total_out_rows, k_ple_uva_warps));
+        if (params.head_dim == 128 && (reinterpret_cast<std::uintptr_t>(table_u8) & 3u) == 0u) {
+            ple_uva_gather_dequant_hd128_kernel<k_fmt><<<grid, k_ple_uva_threads, 0, stream>>>(
+                table_u8, params, tokens_dev, prev_tokens_dev, tree_parent_dev, tokens, out_bf16);
+        } else {
+            ple_uva_gather_dequant_generic_kernel<k_fmt><<<grid, k_ple_uva_threads, 0, stream>>>(
+                table_u8, params, tokens_dev, prev_tokens_dev, tree_parent_dev, tokens, out_bf16);
+        }
+        CUDA_CHECK(cudaGetLastError());
+    }
+};
+
+struct PleUvaSlotsLauncher {
+    const uint8_t* table_u8;
+    const PleDeviceParams& params;
+    const int32_t* tokens_dev;
+    const int32_t* prev_tokens_dev;
+    int prev_stride_elems;
+    const Qwen4BatchLaneDesc* lanes_dev;
+    int b_bucket;
+    int m_stride;
+    __nv_bfloat16* out_bf16;
+    bool index_prev_by_phys_slot;
+    const int8_t* lane_tree_parents_dev;
+    int tree_stride_elems;
+    cudaStream_t stream;
+
+    template <weights::Storage k_fmt>
+    void operator()() const {
+        const int total_out_rows = b_bucket * m_stride * params.n_heads;
+        const unsigned grid =
+            static_cast<unsigned>(math::ceil_div(total_out_rows, k_ple_uva_warps));
+        if (params.head_dim == 128 && (reinterpret_cast<std::uintptr_t>(table_u8) & 3u) == 0u) {
+            ple_uva_gather_dequant_slots_hd128_kernel<k_fmt>
+                <<<grid, k_ple_uva_threads, 0, stream>>>(
+                    table_u8, params, tokens_dev, prev_tokens_dev, prev_stride_elems, lanes_dev,
+                    b_bucket, m_stride, out_bf16, index_prev_by_phys_slot, lane_tree_parents_dev,
+                    tree_stride_elems);
+        } else {
+            ple_uva_gather_dequant_slots_generic_kernel<k_fmt>
+                <<<grid, k_ple_uva_threads, 0, stream>>>(
+                    table_u8, params, tokens_dev, prev_tokens_dev, prev_stride_elems, lanes_dev,
+                    b_bucket, m_stride, out_bf16, index_prev_by_phys_slot, lane_tree_parents_dev,
+                    tree_stride_elems);
+        }
+        CUDA_CHECK(cudaGetLastError());
+    }
+};
+
+void assign_reason(std::string* out_reason, const char* msg) noexcept {
+    if (out_reason == nullptr || msg == nullptr) return;
+    try {
+        *out_reason = msg;
+    } catch (...) {
+    }
+}
+
+void assign_cuda_reason(std::string* out_reason, const char* prefix, cudaError_t err) noexcept {
+    if (out_reason == nullptr) return;
+    try {
+        *out_reason = std::string(prefix) + ": " + cudaGetErrorName(err);
+    } catch (...) {
+    }
+}
+
+bool cuda_register_ple_uva_readonly(void* aligned_base, std::size_t aligned_bytes,
+                                    std::size_t headroom_bytes, void** out_dev_base,
+                                    std::string* out_reason) noexcept {
+    if (aligned_base == nullptr || aligned_bytes == 0 || out_dev_base == nullptr) {
+        assign_reason(out_reason, "invalid aligned UVA region");
+        return false;
+    }
+
+    int dev = 0;
+    cudaError_t err = cudaGetDevice(&dev);
+    if (err != cudaSuccess) {
+        (void)cudaGetLastError();
+        assign_cuda_reason(out_reason, "cudaGetDevice failed", err);
+        return false;
+    }
+
+    int can_map = 0;
+    err = cudaDeviceGetAttribute(&can_map, cudaDevAttrCanMapHostMemory, dev);
+    if (err != cudaSuccess || can_map == 0) {
+        (void)cudaGetLastError();
+        assign_reason(out_reason, "device does not support mapped host memory");
+        return false;
+    }
+
+    int ro_supported = 0;
+    err = cudaDeviceGetAttribute(&ro_supported, cudaDevAttrHostRegisterReadOnlySupported, dev);
+    if (err != cudaSuccess || ro_supported == 0) {
+        (void)cudaGetLastError();
+        assign_reason(out_reason, "device/driver does not support cudaHostRegisterReadOnly");
+        return false;
+    }
+
+    const std::size_t total_ram = os::ram_total_bytes();
+    const std::size_t avail_ram = os::ram_available_bytes();
+    const std::size_t eff_headroom =
+        headroom_bytes > 0 ? headroom_bytes : os::host_pin_headroom_bytes();
+    const std::size_t pin_budget = os::host_pin_limit_bytes();
+    if (aligned_bytes > pin_budget) {
+        assign_reason(out_reason, "exceeds host pin budget");
+        return false;
+    }
+    if (total_ram > 0 && (aligned_bytes > avail_ram || eff_headroom > avail_ram - aligned_bytes)) {
+        assign_reason(out_reason, "insufficient available host RAM headroom");
+        return false;
+    }
+
+    const unsigned int ro_mapped_portable =
+        cudaHostRegisterReadOnly | cudaHostRegisterMapped | cudaHostRegisterPortable;
+    err = cudaHostRegister(aligned_base, aligned_bytes, ro_mapped_portable);
+    if (err == cudaErrorInvalidValue || err == cudaErrorNotSupported) {
+        (void)cudaGetLastError();
+        err = cudaHostRegister(aligned_base, aligned_bytes,
+                               cudaHostRegisterReadOnly | cudaHostRegisterMapped);
+    }
+    if (err != cudaSuccess) {
+        (void)cudaGetLastError();
+        assign_cuda_reason(out_reason, "cudaHostRegister(ReadOnly|Mapped) failed", err);
+        return false;
+    }
+
+    void* dev_base = nullptr;
+    err = cudaHostGetDevicePointer(&dev_base, aligned_base, 0);
+    if (err != cudaSuccess || dev_base == nullptr) {
+        (void)cudaGetLastError();
+        (void)cudaHostUnregister(aligned_base);
+        if (err != cudaSuccess) {
+            assign_cuda_reason(out_reason, "cudaHostGetDevicePointer failed", err);
+        } else {
+            assign_reason(out_reason, "cudaHostGetDevicePointer returned null");
+        }
+        return false;
+    }
+
+    *out_dev_base = dev_base;
+    return true;
+}
+
+bool cuda_register_ple_uva_shared_rw(void* aligned_base, std::size_t aligned_bytes,
+                                     std::size_t headroom_bytes, bool already_resident,
+                                     void** out_dev_base, std::string* out_reason) noexcept {
+    if (aligned_base == nullptr || aligned_bytes == 0 || out_dev_base == nullptr) {
+        assign_reason(out_reason, "invalid aligned shared UVA region");
+        return false;
+    }
+
+    int dev = 0;
+    cudaError_t err = cudaGetDevice(&dev);
+    if (err != cudaSuccess) {
+        (void)cudaGetLastError();
+        assign_cuda_reason(out_reason, "cudaGetDevice failed", err);
+        return false;
+    }
+
+    int can_map = 0;
+    err = cudaDeviceGetAttribute(&can_map, cudaDevAttrCanMapHostMemory, dev);
+    if (err != cudaSuccess || can_map == 0) {
+        (void)cudaGetLastError();
+        assign_reason(out_reason, "device does not support mapped host memory");
+        return false;
+    }
+
+    (void)already_resident;
+    const std::size_t total_ram = os::ram_total_bytes();
+    const std::size_t avail_ram = os::ram_available_bytes();
+    const std::size_t eff_headroom =
+        headroom_bytes > 0 ? headroom_bytes : os::host_pin_headroom_bytes();
+    const std::size_t pin_budget = os::host_pin_limit_bytes();
+    if (aligned_bytes > pin_budget) {
+        assign_reason(out_reason, "exceeds host pin budget");
+        return false;
+    }
+    if (total_ram > 0 && avail_ram < eff_headroom) {
+        assign_reason(out_reason, "insufficient available host RAM headroom");
+        return false;
+    }
+
+    err = cudaHostRegister(aligned_base, aligned_bytes,
+                           cudaHostRegisterMapped | cudaHostRegisterPortable);
+    if (err == cudaErrorInvalidValue || err == cudaErrorNotSupported) {
+        (void)cudaGetLastError();
+        err = cudaHostRegister(aligned_base, aligned_bytes, cudaHostRegisterMapped);
+    }
+    if (err != cudaSuccess) {
+        (void)cudaGetLastError();
+        assign_cuda_reason(out_reason, "cudaHostRegister(Mapped) failed", err);
+        return false;
+    }
+
+    void* dev_base = nullptr;
+    err = cudaHostGetDevicePointer(&dev_base, aligned_base, 0);
+    if (err != cudaSuccess || dev_base == nullptr) {
+        (void)cudaGetLastError();
+        (void)cudaHostUnregister(aligned_base);
+        if (err != cudaSuccess) {
+            assign_cuda_reason(out_reason, "cudaHostGetDevicePointer failed", err);
+        } else {
+            assign_reason(out_reason, "cudaHostGetDevicePointer returned null");
+        }
+        return false;
+    }
+
+    *out_dev_base = dev_base;
+    return true;
+}
+
+void cuda_unregister_ple_uva(void* aligned_base) noexcept {
+    if (aligned_base != nullptr) {
+        (void)cudaHostUnregister(aligned_base);
+        (void)cudaGetLastError();
+    }
+}
+
+const PleUvaBackend k_ple_uva_cuda_backend{
+    &cuda_register_ple_uva_readonly,
+    &cuda_register_ple_uva_shared_rw,
+    &cuda_unregister_ple_uva,
+};
+
+const bool k_ple_uva_backend_registered =
+    register_default_ple_uva_backend(k_ple_uva_cuda_backend);
+
+}  // namespace
+
+const PleUvaBackend& ple_uva_cuda_backend() noexcept {
+    (void)k_ple_uva_backend_registered;
+    return k_ple_uva_cuda_backend;
+}
+
+bool enable_ple_uva(PleHostTable& table, bool allow, std::size_t headroom_bytes) noexcept {
+    return table.enable_uva(allow, headroom_bytes, &ple_uva_cuda_backend());
+}
+
+void ple_uva_gather_dequant(weights::Storage storage, const void* table_dev,
+                            const PleDeviceParams& params, const int32_t* tokens_dev,
+                            const int32_t* prev_tokens_dev, const int8_t* tree_parent_dev,
+                            int tokens, __nv_bfloat16* out_bf16, cudaStream_t stream) {
+    if (tokens <= 0) return;
+    SEPPIA_CHECK(table_dev != nullptr && tokens_dev != nullptr && out_bf16 != nullptr,
+                 "qwen4::ple_uva_gather_dequant: null pointer");
+    validate_ple_device_params(storage, params, "qwen4::ple_uva_gather_dequant");
+    const bool dispatched = dispatch_ple_uva_storage(
+        storage, PleUvaLauncher{static_cast<const uint8_t*>(table_dev), params, tokens_dev,
+                                prev_tokens_dev, tree_parent_dev, tokens, out_bf16, stream});
+    SEPPIA_CHECK(dispatched, "qwen4::ple_uva_gather_dequant: unsupported PLE storage");
+}
+
+void ple_uva_gather_dequant_slots(weights::Storage storage, const void* table_dev,
+                                  const PleDeviceParams& params, const int32_t* tokens_dev,
+                                  const int32_t* prev_tokens_dev, int prev_stride_elems,
+                                  const Qwen4BatchLaneDesc* lanes_dev, int b_bucket, int m_stride,
+                                  __nv_bfloat16* out_bf16, cudaStream_t stream,
+                                  bool index_prev_by_phys_slot,
+                                  const int8_t* lane_tree_parents_dev, int tree_stride_elems) {
+    if (b_bucket <= 0 || m_stride <= 0) return;
+    SEPPIA_CHECK(table_dev != nullptr && tokens_dev != nullptr && lanes_dev != nullptr &&
+                     out_bf16 != nullptr,
+                 "qwen4::ple_uva_gather_dequant_slots: null pointer");
+    validate_ple_device_params(storage, params, "qwen4::ple_uva_gather_dequant_slots");
+    SEPPIA_CHECK(prev_tokens_dev == nullptr || prev_stride_elems >= params.ngram_size - 1,
+                 "qwen4::ple_uva_gather_dequant_slots: prev_stride_elems too small");
+    SEPPIA_CHECK(lane_tree_parents_dev == nullptr || tree_stride_elems >= m_stride,
+                 "qwen4::ple_uva_gather_dequant_slots: tree_stride_elems too small");
+    const bool dispatched = dispatch_ple_uva_storage(
+        storage,
+        PleUvaSlotsLauncher{static_cast<const uint8_t*>(table_dev), params, tokens_dev,
+                            prev_tokens_dev, prev_stride_elems, lanes_dev, b_bucket, m_stride,
+                            out_bf16, index_prev_by_phys_slot, lane_tree_parents_dev,
+                            tree_stride_elems, stream});
+    SEPPIA_CHECK(dispatched, "qwen4::ple_uva_gather_dequant_slots: unsupported PLE storage");
 }
 
 }

@@ -2,6 +2,7 @@
 
 #include "core/cuda/allreduce.h"
 #include "kernels/head/head.h"
+#include "models/qwen4/ple.h"
 #include "seppia/weights.h"
 
 #include <cuda_bf16.h>
@@ -163,6 +164,68 @@ void ple_dilated_conv1d_silu_add(const __nv_bfloat16* x_norm, const __nv_bfloat1
                                  __nv_bfloat16* hc_state, int tokens, int channels, int conv_k,
                                  int dilation, cudaStream_t stream,
                                  float* state_snapshots = nullptr, int commit_tokens = -1);
+
+struct PleDeviceParams {
+    uint64_t multipliers[k_max_ple_ngram]{};
+    uint32_t head_vocab_sizes[k_max_ple_heads]{};
+    uint32_t head_offsets[k_max_ple_heads]{};
+    uint64_t total_rows = 0;
+    int ngram_size = 0;
+    int heads_per_ngram = 0;
+    int n_heads = 0;
+    int head_dim = 0;
+    int32_t eos_token_id = 0;
+    int32_t fallback_token_id = 0;
+    float fp8_scale = 1.0f;
+};
+static_assert(std::is_trivially_copyable_v<PleDeviceParams>);
+static_assert(!std::is_polymorphic_v<PleDeviceParams>);
+
+using ::seppia::models::qwen4::supports_ple_uva_storage;
+
+inline PleDeviceParams make_ple_device_params(const PleParams& pp, uint64_t total_rows,
+                                              float fp8_scale = 1.0f) noexcept {
+    PleDeviceParams dp{};
+    for (int i = 0; i < k_max_ple_ngram; ++i) {
+        dp.multipliers[i] = pp.multipliers[static_cast<std::size_t>(i)];
+    }
+    for (int h = 0; h < k_max_ple_heads; ++h) {
+        dp.head_vocab_sizes[h] = pp.head_vocab_sizes[static_cast<std::size_t>(h)];
+        dp.head_offsets[h] = pp.head_offsets[static_cast<std::size_t>(h)];
+    }
+    dp.total_rows = total_rows;
+    dp.ngram_size = pp.ngram_size;
+    dp.heads_per_ngram = pp.heads_per_ngram;
+    dp.n_heads = pp.n_heads;
+    dp.head_dim = pp.head_dim;
+    dp.eos_token_id = pp.eos_token_id;
+    dp.fallback_token_id = pp.image_token_id != 0 ? pp.image_token_id : pp.eos_token_id;
+    dp.fp8_scale = fp8_scale;
+    return dp;
+}
+
+inline PleDeviceParams make_ple_device_params(const PleHostTable& table) noexcept {
+    return make_ple_device_params(table.params(), table.total_rows(), table.fp8_scale());
+}
+
+const PleUvaBackend& ple_uva_cuda_backend() noexcept;
+
+bool enable_ple_uva(PleHostTable& table, bool allow = true,
+                    std::size_t headroom_bytes = 0) noexcept;
+
+void ple_uva_gather_dequant(weights::Storage storage, const void* table_dev,
+                            const PleDeviceParams& params, const int32_t* tokens_dev,
+                            const int32_t* prev_tokens_dev, const int8_t* tree_parent_dev,
+                            int tokens, __nv_bfloat16* out_bf16, cudaStream_t stream);
+
+void ple_uva_gather_dequant_slots(weights::Storage storage, const void* table_dev,
+                                  const PleDeviceParams& params, const int32_t* tokens_dev,
+                                  const int32_t* prev_tokens_dev, int prev_stride_elems,
+                                  const Qwen4BatchLaneDesc* lanes_dev, int b_bucket, int m_stride,
+                                  __nv_bfloat16* out_bf16, cudaStream_t stream,
+                                  bool index_prev_by_phys_slot = false,
+                                  const int8_t* lane_tree_parents_dev = nullptr,
+                                  int tree_stride_elems = 0);
 
 void dequant_ple_scalar(const void* src, weights::Storage storage, float scale, int elems,
                         __nv_bfloat16* dst, cudaStream_t stream);
