@@ -190,6 +190,15 @@ struct QsaSelectTopk {
 static_assert(std::is_trivially_copyable_v<QsaSelectTopk>);
 static_assert(!std::is_polymorphic_v<QsaSelectTopk>);
 
+inline constexpr int k_qsa_u16_min_m = 64;
+inline constexpr int k_qsa_u16_max_q_heads = 4;
+inline constexpr int k_qsa_u16_max_top_blocks = k_qsa_max_top_blocks;
+
+constexpr std::size_t qsa_prefill_u16_row_bytes(int max_blocks) noexcept {
+    if (max_blocks <= 0) return 0;
+    return static_cast<std::size_t>((max_blocks + 7) & ~7) * sizeof(uint16_t);
+}
+
 std::size_t qsa_select_topk_scratch_bytes(int max_m, int top_blocks) noexcept;
 std::size_t qsa_index_select_scratch_bytes(int max_m, int max_blocks) noexcept;
 void qsa_select_topk(const QsaSelectTopk& args, Stream stream);

@@ -4187,6 +4187,763 @@ void test_qsa_idx_prep_batched_mrope_parity(const GpuContext& gpu, uint64_t seed
                 static_cast<long long>(k_pos0), static_cast<long long>(k_mrope_delta));
 }
 
+void test_qsa_prefill_u16_parity(const GpuContext& gpu, uint64_t seed) {
+    Rng rng(seed);
+    constexpr int k_r = k_qsa_r;
+
+    SEPPIA_TEST_EQ(attn::qsa_prefill_u16_row_bytes(0), std::size_t{0});
+    SEPPIA_TEST_EQ(attn::qsa_prefill_u16_row_bytes(1), std::size_t{16});
+    SEPPIA_TEST_EQ(attn::qsa_prefill_u16_row_bytes(2500), std::size_t{5008});
+
+    auto score_row_f64 = [](const std::vector<float>& q_idx,
+                            const std::vector<std::array<double, k_qsa_d>>& ref_pool, int mi,
+                            int n_vis) {
+        const double inv_sqrt_qsa = 1.0 / std::sqrt(static_cast<double>(k_qsa_d));
+        std::vector<std::pair<double, int32_t>> scored;
+        scored.reserve(static_cast<std::size_t>(n_vis));
+        for (int b = 0; b < n_vis; ++b) {
+            double total = 0.0;
+            for (int h = 0; h < k_qsa_hq; ++h) {
+                const std::size_t q_off = (static_cast<std::size_t>(mi) * k_qsa_hq + h) * k_qsa_d;
+                double dot = 0.0;
+                for (int d = 0; d < k_qsa_d; ++d) {
+                    dot += static_cast<double>(q_idx[q_off + d]) *
+                           ref_pool[static_cast<std::size_t>(b)][static_cast<std::size_t>(d)];
+                }
+                if (dot > 0.0) total += dot;
+            }
+            scored.emplace_back(total * inv_sqrt_qsa, static_cast<int32_t>(b));
+        }
+        std::sort(scored.begin(), scored.end(), [](const auto& a, const auto& b) {
+            if (a.first != b.first) return a.first > b.first;
+            return a.second < b.second;
+        });
+        return scored;
+    };
+
+    struct U16GaussCase {
+        const char* tag;
+        int m;
+        int n_blocks;
+        int top_blocks;
+    };
+    for (const U16GaussCase& tc : std::array<U16GaussCase, 6>{{
+             {"short_skip_300", 64, 300, 512},
+             {"1pass_594", 64, 594, 512},
+             {"1pass_2048", 64, 2048, 512},
+             {"2pass_2500_m128", 128, 2500, 512},
+             {"2pass_5000_top64", 64, 5000, 64},
+             {"2pass_20000", 64, 20000, 512},
+         }}) {
+        const auto q_idx =
+            randn_bf16(rng, static_cast<std::size_t>(tc.m) * k_qsa_hq * k_qsa_d, 0.7);
+        const auto pool_f = randn(rng, static_cast<std::size_t>(tc.n_blocks) * k_qsa_d, 0.7);
+        std::vector<uint8_t> pool_fp8(pool_f.size());
+        std::vector<std::array<double, k_qsa_d>> ref_pool(static_cast<std::size_t>(tc.n_blocks));
+        for (int b = 0; b < tc.n_blocks; ++b) {
+            for (int d = 0; d < k_qsa_d; ++d) {
+                const uint8_t enc =
+                    f32_to_e4m3(pool_f[static_cast<std::size_t>(b) * k_qsa_d + d]);
+                pool_fp8[static_cast<std::size_t>(b) * k_qsa_d + d] = enc;
+                ref_pool[static_cast<std::size_t>(b)][static_cast<std::size_t>(d)] =
+                    static_cast<double>(fp8_e4m3_to_f32(enc));
+            }
+        }
+
+        const int64_t pos0 = static_cast<int64_t>(tc.n_blocks) * k_r - tc.m;
+        const std::size_t u16_ws_b =
+            static_cast<std::size_t>(tc.m) * attn::qsa_prefill_u16_row_bytes(tc.n_blocks);
+        DeviceArray<uint16_t> d_q(to_bf16(q_idx));
+        DeviceArray<uint8_t> d_pool(pool_fp8);
+        DeviceArray<uint8_t> d_ws(u16_ws_b);
+        DeviceArray<int32_t> d_sel0(static_cast<std::size_t>(tc.m) * tc.top_blocks);
+        DeviceArray<int32_t> d_sel1(static_cast<std::size_t>(tc.m) * tc.top_blocks);
+        DeviceArray<int32_t> d_cnt0(tc.m);
+        DeviceArray<int32_t> d_cnt1(tc.m);
+        const std::vector<int32_t> poison(static_cast<std::size_t>(tc.m) * tc.top_blocks, -777);
+        d_sel0.upload(poison);
+        d_sel1.upload(poison);
+
+        attn::QsaIndexSelect sel{};
+        sel.q_idx = d_q.get();
+        sel.k_pool_fp8 = d_pool.get();
+        sel.m = tc.m;
+        sel.q_heads = k_qsa_hq;
+        sel.head_dim = k_qsa_d;
+        sel.compress_ratio = k_r;
+        sel.budget_tokens = tc.top_blocks * k_r;
+        sel.pos0 = pos0;
+        sel.max_blocks = tc.n_blocks;
+        sel.scratch = d_ws.get();
+        sel.scratch_bytes = u16_ws_b;
+        sel.selected_blocks = d_sel0.get();
+        sel.selected_counts = d_cnt0.get();
+        attn::qsa_index_select(sel, gpu.stream.get());
+
+        sel.selected_blocks = d_sel1.get();
+        sel.selected_counts = d_cnt1.get();
+        attn::qsa_index_select(sel, gpu.stream.get());
+        gpu.sync();
+
+        const auto got0 = d_sel0.download();
+        const auto got1 = d_sel1.download();
+        const auto cnt0 = d_cnt0.download();
+        const auto cnt1 = d_cnt1.download();
+        SEPPIA_TEST_CHECK(got0 == got1);
+        SEPPIA_TEST_CHECK(cnt0 == cnt1);
+
+        double min_recall = 1.0;
+        for (int mi = 0; mi < tc.m; ++mi) {
+            const int n_vis = std::min(tc.n_blocks, static_cast<int>((pos0 + mi + 1) / k_r));
+            const int exp_k = std::min(n_vis, tc.top_blocks);
+            SEPPIA_TEST_EQ(cnt0[static_cast<std::size_t>(mi)], exp_k);
+            const int32_t* const row = got0.data() + static_cast<std::size_t>(mi) * tc.top_blocks;
+            for (int i = 0; i < exp_k; ++i) {
+                SEPPIA_TEST_CHECK(row[i] >= 0 && row[i] < n_vis);
+                if (i > 0) SEPPIA_TEST_CHECK(row[i] > row[i - 1]);
+                if (n_vis <= tc.top_blocks) SEPPIA_TEST_EQ(row[i], i);
+            }
+            for (int i = exp_k; i < tc.top_blocks; ++i) SEPPIA_TEST_EQ(row[i], -1);
+
+            if (n_vis > tc.top_blocks &&
+                (mi == 0 || mi == 1 || mi == tc.m / 2 - 1 || mi == tc.m / 2 || mi == tc.m - 1)) {
+                const auto scored = score_row_f64(q_idx, ref_pool, mi, n_vis);
+                std::vector<uint8_t> in_ref(static_cast<std::size_t>(n_vis), 0u);
+                for (int i = 0; i < exp_k; ++i) {
+                    in_ref[static_cast<std::size_t>(scored[static_cast<std::size_t>(i)].second)] =
+                        1u;
+                }
+                int hits = 0;
+                for (int i = 0; i < exp_k; ++i) hits += in_ref[static_cast<std::size_t>(row[i])];
+                min_recall = std::min(min_recall, static_cast<double>(hits) / exp_k);
+            }
+        }
+        SEPPIA_TEST_CHECK(min_recall >= 0.96);
+        std::printf("  qsa_prefill_u16 %-18s m=%d n=%d top=%d: recall=%.4f deterministic\n",
+                    tc.tag, tc.m, tc.n_blocks, tc.top_blocks, min_recall);
+    }
+
+    for (int n_blocks : {594, 2048, 5000}) {
+        constexpr int k_m = 64;
+        constexpr int k_top = 512;
+        const uint8_t e4m3_one = f32_to_e4m3(1.0f);
+        const uint8_t e4m3_two = f32_to_e4m3(2.0f);
+        const std::vector<float> q_ones(static_cast<std::size_t>(k_m) * k_qsa_hq * k_qsa_d, 1.0f);
+        const int64_t pos0 = static_cast<int64_t>(n_blocks) * k_r - k_m;
+        const std::size_t u16_ws_b =
+            static_cast<std::size_t>(k_m) * attn::qsa_prefill_u16_row_bytes(n_blocks);
+        DeviceArray<uint16_t> d_q(to_bf16(q_ones));
+        DeviceArray<uint8_t> d_ws(u16_ws_b);
+        DeviceArray<int32_t> d_sel(static_cast<std::size_t>(k_m) * k_top);
+        DeviceArray<int32_t> d_cnt(k_m);
+
+        {
+            const std::vector<uint8_t> zero_pool(static_cast<std::size_t>(n_blocks) * k_qsa_d, 0u);
+            DeviceArray<uint8_t> d_pool(zero_pool);
+            attn::QsaIndexSelect sel{};
+            sel.q_idx = d_q.get();
+            sel.k_pool_fp8 = d_pool.get();
+            sel.m = k_m;
+            sel.q_heads = k_qsa_hq;
+            sel.head_dim = k_qsa_d;
+            sel.compress_ratio = k_r;
+            sel.budget_tokens = k_top * k_r;
+            sel.pos0 = pos0;
+            sel.max_blocks = n_blocks;
+            sel.scratch = d_ws.get();
+            sel.scratch_bytes = u16_ws_b;
+            sel.selected_blocks = d_sel.get();
+            sel.selected_counts = d_cnt.get();
+            attn::qsa_index_select(sel, gpu.stream.get());
+            gpu.sync();
+
+            const auto got = d_sel.download();
+            const auto cnt = d_cnt.download();
+            for (int mi = 0; mi < k_m; ++mi) {
+                SEPPIA_TEST_EQ(cnt[static_cast<std::size_t>(mi)], k_top);
+                const int32_t* const row = got.data() + static_cast<std::size_t>(mi) * k_top;
+                for (int i = 0; i < k_top; ++i) SEPPIA_TEST_EQ(row[i], i);
+            }
+        }
+
+        {
+            std::vector<uint8_t> tie_pool(static_cast<std::size_t>(n_blocks) * k_qsa_d, 0u);
+            std::vector<int32_t> high_ids;
+            std::vector<int32_t> med_ids;
+            const int n_vis_min = static_cast<int>((pos0 + 1) / k_r);
+            for (int b = 0; b < n_blocks; ++b) {
+                if (b < n_vis_min && (b % 3 == 2) && static_cast<int>(high_ids.size()) < 180) {
+                    std::fill_n(tie_pool.data() + static_cast<std::size_t>(b) * k_qsa_d, k_qsa_d,
+                                e4m3_two);
+                    high_ids.push_back(static_cast<int32_t>(b));
+                } else if (b < n_vis_min) {
+                    std::fill_n(tie_pool.data() + static_cast<std::size_t>(b) * k_qsa_d, k_qsa_d,
+                                e4m3_one);
+                    med_ids.push_back(static_cast<int32_t>(b));
+                }
+            }
+            const int need_med = k_top - static_cast<int>(high_ids.size());
+            SEPPIA_TEST_CHECK(static_cast<int>(med_ids.size()) > need_med);
+            std::vector<int32_t> expect = high_ids;
+            expect.insert(expect.end(), med_ids.begin(), med_ids.begin() + need_med);
+            std::sort(expect.begin(), expect.end());
+
+            DeviceArray<uint8_t> d_pool(tie_pool);
+            attn::QsaIndexSelect sel{};
+            sel.q_idx = d_q.get();
+            sel.k_pool_fp8 = d_pool.get();
+            sel.m = k_m;
+            sel.q_heads = k_qsa_hq;
+            sel.head_dim = k_qsa_d;
+            sel.compress_ratio = k_r;
+            sel.budget_tokens = k_top * k_r;
+            sel.pos0 = pos0;
+            sel.max_blocks = n_blocks;
+            sel.scratch = d_ws.get();
+            sel.scratch_bytes = u16_ws_b;
+            sel.selected_blocks = d_sel.get();
+            sel.selected_counts = d_cnt.get();
+            attn::qsa_index_select(sel, gpu.stream.get());
+            gpu.sync();
+
+            const auto got = d_sel.download();
+            const auto cnt = d_cnt.download();
+            for (int mi = 0; mi < k_m; ++mi) {
+                SEPPIA_TEST_EQ(cnt[static_cast<std::size_t>(mi)], k_top);
+                const int32_t* const row = got.data() + static_cast<std::size_t>(mi) * k_top;
+                SEPPIA_TEST_CHECK(std::vector<int32_t>(row, row + k_top) == expect);
+            }
+        }
+        std::printf("  qsa_prefill_u16 ties+zero n=%d: exact lowest-ID\n", n_blocks);
+    }
+
+    {
+        constexpr int k_m = 64;
+        constexpr int k_max_n = 4096;
+        constexpr int k_top = 512;
+        const auto q_idx = randn_bf16(rng, static_cast<std::size_t>(k_m) * k_qsa_hq * k_qsa_d, 0.7);
+        const auto pool_f = randn(rng, static_cast<std::size_t>(k_max_n) * k_qsa_d, 0.7);
+        std::vector<uint8_t> pool_fp8(pool_f.size());
+        for (std::size_t i = 0; i < pool_f.size(); ++i) pool_fp8[i] = f32_to_e4m3(pool_f[i]);
+        const std::size_t u16_ws_b =
+            static_cast<std::size_t>(k_m) * attn::qsa_prefill_u16_row_bytes(k_max_n);
+        DeviceArray<uint16_t> d_q(to_bf16(q_idx));
+        DeviceArray<uint8_t> d_pool(pool_fp8);
+        DeviceArray<uint8_t> d_ws(u16_ws_b);
+        DeviceArray<int64_t> d_pos(std::vector<int64_t>{static_cast<int64_t>(k_max_n) * k_r - k_m});
+        DeviceArray<int32_t> d_sel_g(static_cast<std::size_t>(k_m) * k_top);
+        DeviceArray<int32_t> d_cnt_g(k_m);
+        DeviceArray<int32_t> d_sel_e(static_cast<std::size_t>(k_m) * k_top);
+        DeviceArray<int32_t> d_cnt_e(k_m);
+
+        attn::QsaIndexSelect sel_g{};
+        sel_g.q_idx = d_q.get();
+        sel_g.k_pool_fp8 = d_pool.get();
+        sel_g.m = k_m;
+        sel_g.q_heads = k_qsa_hq;
+        sel_g.head_dim = k_qsa_d;
+        sel_g.compress_ratio = k_r;
+        sel_g.budget_tokens = k_top * k_r;
+        sel_g.pos_dev = d_pos.get();
+        sel_g.max_blocks = k_max_n;
+        sel_g.scratch = d_ws.get();
+        sel_g.scratch_bytes = u16_ws_b;
+        sel_g.selected_blocks = d_sel_g.get();
+        sel_g.selected_counts = d_cnt_g.get();
+
+        cuda::Graph graph;
+        graph.capture(gpu.stream.get(), [&] { attn::qsa_index_select(sel_g, gpu.stream.get()); });
+        graph.instantiate(gpu.stream.get());
+
+        for (int rn : std::array<int, 5>{300, 513, 2048, 2500, k_max_n}) {
+            const int64_t p0 = static_cast<int64_t>(rn) * k_r - k_m;
+            d_pos.upload(std::vector<int64_t>{p0});
+            graph.launch(gpu.stream.get());
+
+            attn::QsaIndexSelect sel_e = sel_g;
+            sel_e.pos0 = p0;
+            sel_e.pos_dev = nullptr;
+            sel_e.selected_blocks = d_sel_e.get();
+            sel_e.selected_counts = d_cnt_e.get();
+            attn::qsa_index_select(sel_e, gpu.stream.get());
+            gpu.sync();
+
+            SEPPIA_TEST_CHECK(d_cnt_g.download() == d_cnt_e.download());
+            SEPPIA_TEST_CHECK(d_sel_g.download() == d_sel_e.download());
+        }
+        std::printf("  qsa_prefill_u16 pos_dev graph replay n=300..%d: bit-exact\n", k_max_n);
+    }
+}
+
+void test_gqa_prefill_sparse_grouped_u8_parity(const GpuContext& gpu, uint64_t seed) {
+    auto run_grouped_case = [&](const char* label, kv::Format fmt, int kv_len, int pos0, int tokens,
+                                int budget, int compress_ratio, int q_heads, int kv_heads,
+                                int pattern, bool with_gate, bool interleaved_gate,
+                                bool inject_invalid, uint64_t cseed) {
+        Rng rng(cseed);
+        const attn::GqaShape shape{.q_heads = q_heads, .kv_heads = kv_heads, .head_dim = k_d};
+        const int top_blocks = budget / compress_ratio;
+        const int gate_hs = interleaved_gate ? (2 * k_d) : k_d;
+        const int gate_rs = q_heads * gate_hs;
+
+        const auto k_all =
+            randn_bf16(rng, static_cast<std::size_t>(kv_len) * kv_heads * k_d, 0.5);
+        const auto v_all =
+            randn_bf16(rng, static_cast<std::size_t>(kv_len) * kv_heads * k_d, 0.5);
+        const auto q_pre =
+            randn_bf16(rng, static_cast<std::size_t>(tokens) * q_heads * k_d, 0.5);
+        std::vector<float> gate_buf;
+        if (with_gate) {
+            gate_buf = randn_bf16(rng, static_cast<std::size_t>(tokens) * gate_rs, 1.0);
+        }
+
+        std::vector<int32_t> sel_blocks(static_cast<std::size_t>(tokens) * top_blocks, -1);
+        std::vector<std::vector<int>> sparse_keys(static_cast<std::size_t>(tokens));
+        for (int qi = 0; qi < tokens; ++qi) {
+            const int ctx_qi = std::min(pos0 + qi + 1, kv_len);
+            const int n_pool = ctx_qi / compress_ratio;
+            int32_t* const row = sel_blocks.data() + static_cast<std::size_t>(qi) * top_blocks;
+            const int n_valid =
+                std::min(n_pool, inject_invalid ? std::max(1, top_blocks - 5) : top_blocks);
+
+            std::vector<int32_t> chosen;
+            chosen.reserve(static_cast<std::size_t>(n_valid));
+            if (pattern == 0) {
+                const int n_shared = std::min(n_valid, (n_valid * 3) / 4);
+                for (int j = 0; j < n_shared; ++j) {
+                    chosen.push_back(static_cast<int32_t>((j * 3) % n_pool));
+                }
+                std::sort(chosen.begin(), chosen.end());
+                chosen.erase(std::unique(chosen.begin(), chosen.end()), chosen.end());
+                std::vector<uint8_t> used(static_cast<std::size_t>(n_pool), 0u);
+                for (int32_t b : chosen) used[static_cast<std::size_t>(b)] = 1u;
+                for (int k = 0; static_cast<int>(chosen.size()) < n_valid && k < n_pool; ++k) {
+                    const int cand = (qi * 17 + k) % n_pool;
+                    if (used[static_cast<std::size_t>(cand)] == 0u) {
+                        used[static_cast<std::size_t>(cand)] = 1u;
+                        chosen.push_back(static_cast<int32_t>(cand));
+                    }
+                }
+            } else if (pattern == 1) {
+                const int parity = ((qi & 7) < 4) ? 0 : 1;
+                for (int b = parity; b < n_pool && static_cast<int>(chosen.size()) < n_valid;
+                     b += 2) {
+                    chosen.push_back(static_cast<int32_t>(b));
+                }
+            } else {
+                std::vector<int32_t> pool(static_cast<std::size_t>(n_pool));
+                std::iota(pool.begin(), pool.end(), 0);
+                for (int j = 0; j < n_valid; ++j) {
+                    const std::size_t pick =
+                        static_cast<std::size_t>(j) +
+                        static_cast<std::size_t>(rng.next() % static_cast<uint64_t>(n_pool - j));
+                    std::swap(pool[static_cast<std::size_t>(j)], pool[pick]);
+                }
+                chosen.assign(pool.begin(), pool.begin() + static_cast<std::ptrdiff_t>(n_valid));
+            }
+            if (!inject_invalid) std::sort(chosen.begin(), chosen.end());
+            for (std::size_t j = 0; j < chosen.size(); ++j) row[j] = chosen[j];
+            if (inject_invalid && static_cast<int>(chosen.size()) < top_blocks) {
+                int j = static_cast<int>(chosen.size());
+                if (j < top_blocks) row[j++] = -1;
+                if (j < top_blocks) row[j++] = n_pool;
+                if (j < top_blocks) row[j++] = n_pool + 3;
+                while (j < top_blocks) row[j++] = -1;
+                std::vector<int32_t> row_vec(row, row + top_blocks);
+                shuffle_i32(rng, row_vec);
+                std::copy(row_vec.begin(), row_vec.end(), row);
+            }
+
+            if (ctx_qi <= budget) {
+                sparse_keys[static_cast<std::size_t>(qi)].resize(static_cast<std::size_t>(ctx_qi));
+                std::iota(sparse_keys[static_cast<std::size_t>(qi)].begin(),
+                          sparse_keys[static_cast<std::size_t>(qi)].end(), 0);
+            } else {
+                for (int j = 0; j < top_blocks; ++j) {
+                    const int blk = row[j];
+                    if (blk >= 0 && blk < n_pool) {
+                        for (int r = 0; r < compress_ratio; ++r) {
+                            sparse_keys[static_cast<std::size_t>(qi)].push_back(
+                                blk * compress_ratio + r);
+                        }
+                    }
+                }
+                for (int t = n_pool * compress_ratio; t < ctx_qi; ++t) {
+                    sparse_keys[static_cast<std::size_t>(qi)].push_back(t);
+                }
+            }
+        }
+
+        DeviceArray<uint16_t> d_k(to_bf16(k_all));
+        DeviceArray<uint16_t> d_v(to_bf16(v_all));
+        DeviceArray<uint16_t> d_q(to_bf16(q_pre));
+        DeviceArray<uint16_t> d_gate(with_gate ? to_bf16(gate_buf) : std::vector<uint16_t>{});
+        DeviceArray<int32_t> d_sel(sel_blocks);
+        DeviceArray<uint16_t> d_out0(static_cast<std::size_t>(tokens) * q_heads * k_d);
+        DeviceArray<uint16_t> d_out1(static_cast<std::size_t>(tokens) * q_heads * k_d);
+
+        PackedKv kv_buf(fmt, kv_len, kv_heads, k_d);
+        constexpr int k_pack_chunk = 4096;
+        for (int off = 0; off < kv_len; off += k_pack_chunk) {
+            const int n = std::min(k_pack_chunk, kv_len - off);
+            attn::GqaPackKv pk{};
+            pk.format = fmt;
+            pk.k = d_k.get() + static_cast<std::size_t>(off) * kv_heads * k_d;
+            pk.v = d_v.get() + static_cast<std::size_t>(off) * kv_heads * k_d;
+            pk.tokens = n;
+            pk.pos0 = off;
+            pk.shape = shape;
+            kv_buf.bind(pk);
+            attn::gqa_pack_kv(pk, gpu.stream.get());
+        }
+
+        attn::GqaPrefill pre{};
+        pre.q = d_q.get();
+        pre.gate = with_gate ? (d_gate.get() + (interleaved_gate ? k_d : 0)) : nullptr;
+        pre.gate_head_stride = with_gate ? gate_hs : 0;
+        pre.gate_row_stride = with_gate ? gate_rs : 0;
+        pre.format = fmt;
+        kv_buf.bind(pre);
+        pre.tokens = tokens;
+        pre.pos0 = pos0;
+        pre.kv_len = kv_len;
+        pre.selected_blocks = d_sel.get();
+        pre.top_blocks = top_blocks;
+        pre.compress_ratio = compress_ratio;
+        pre.budget_tokens = budget;
+        pre.out = d_out0.get();
+        pre.shape = shape;
+        attn::gqa_prefill(pre, gpu.stream.get());
+
+        pre.out = d_out1.get();
+        attn::gqa_prefill(pre, gpu.stream.get());
+
+        const int m_dec = std::min(tokens, 8);
+        const std::size_t dec_ws_b = attn::gqa_decode_scratch_bytes(m_dec, shape);
+        DeviceArray<uint8_t> d_dec_ws(dec_ws_b);
+        DeviceArray<uint16_t> d_out_dec(static_cast<std::size_t>(m_dec) * q_heads * k_d);
+        attn::GqaDecode dec{};
+        dec.q = d_q.get() + static_cast<std::size_t>(tokens - m_dec) * q_heads * k_d;
+        dec.gate = with_gate
+                       ? (d_gate.get() + static_cast<std::size_t>(tokens - m_dec) * gate_rs +
+                          (interleaved_gate ? k_d : 0))
+                       : nullptr;
+        dec.gate_head_stride = with_gate ? gate_hs : 0;
+        dec.gate_row_stride = with_gate ? gate_rs : 0;
+        dec.m = m_dec;
+        dec.format = fmt;
+        kv_buf.bind(dec);
+        dec.pos0 = pos0 + tokens - m_dec;
+        dec.max_ctx_tokens = kv_len;
+        dec.selected_blocks = d_sel.get() + static_cast<std::size_t>(tokens - m_dec) * top_blocks;
+        dec.top_blocks = top_blocks;
+        dec.compress_ratio = compress_ratio;
+        dec.budget_tokens = budget;
+        dec.scratch = d_dec_ws.get();
+        dec.scratch_bytes = dec_ws_b;
+        dec.out = d_out_dec.get();
+        dec.shape = shape;
+        attn::gqa_decode(dec, gpu.stream.get());
+        gpu.sync();
+
+        SEPPIA_TEST_CHECK(d_out0.download() == d_out1.download());
+
+        std::vector<float> k_ref = k_all;
+        std::vector<float> v_ref = v_all;
+        quantize_fp8_ref(fmt, k_ref, v_ref);
+        std::vector<float> gate_slice;
+        if (with_gate) {
+            gate_slice.assign(gate_buf.begin() + (interleaved_gate ? k_d : 0), gate_buf.end());
+        }
+        const auto ref = cpu_gqa_ref(q_pre, k_ref, v_ref, with_gate ? &gate_slice : nullptr,
+                                     gate_hs, gate_rs, tokens, pos0, q_heads, kv_heads, k_d,
+                                     &sparse_keys);
+        const auto got_pre = bf16_download(d_out0);
+        const double rel = rel_l2_err(got_pre, ref);
+        const double cos = cosine_sim(got_pre, ref);
+        if (fmt == kv::Format::bf16) {
+            SEPPIA_TEST_CHECK(rel < 5e-3);
+            SEPPIA_TEST_CHECK(cos > 0.99999);
+        } else {
+            check_gqa_accuracy(fmt, rel, cos);
+        }
+
+        const auto got_dec = bf16_download(d_out_dec);
+        const std::vector<float> pre_tail(
+            got_pre.begin() + static_cast<std::ptrdiff_t>(tokens - m_dec) * q_heads * k_d,
+            got_pre.end());
+        const double pre_dec_diff = max_abs_diff_f32(pre_tail, got_dec);
+        SEPPIA_TEST_CHECK(pre_dec_diff < 2e-3);
+        std::printf(
+            "  gqa_grouped %-16s %s T=%d r=%d gqa=%d: rel=%.5f cos=%.6f pre_vs_dec=%.5f\n", label,
+            std::string(kv::name_of(fmt)).c_str(), tokens, compress_ratio, q_heads / kv_heads, rel,
+            cos, pre_dec_diff);
+    };
+
+    run_grouped_case("u8_overlap", kv::Format::bf16, 4099, 4064, 35, 1024, 4, k_hq, k_hkv, 0, true,
+                     true, false, seed + 1);
+    run_grouped_case("u8_disjoint", kv::Format::bf16, 4096, 4061, 35, 512, 4, k_hq, k_hkv, 1, false,
+                     false, false, seed + 2);
+    run_grouped_case("u8_fp8_mixed", kv::Format::fp8, 2085, 2040, 35, 2048, 4, k_hq, k_hkv, 2, true,
+                     true, true, seed + 3);
+    run_grouped_case("u8_seal4_full", kv::Format::seal4, 4099, 4064, 35, 1024, 4, k_hq, k_hkv, 0,
+                     true, true, true, seed + 4);
+    run_grouped_case("u8_seal4_disj", kv::Format::seal4, 4096, 4061, 35, 512, 4, 24, 2, 1, true,
+                     false, false, seed + 5);
+    run_grouped_case("u8_seal42_r2", kv::Format::seal42, 2090, 2055, 35, 512, 2, k_hq, k_hkv, 0,
+                     true, true, true, seed + 6);
+    run_grouped_case("4q_bf16_t3", kv::Format::bf16, 4099, 4096, 3, 1024, 4, k_hq, k_hkv, 0, true,
+                     false, true, seed + 7);
+    run_grouped_case("4q_fp8_t3", kv::Format::fp8, 4099, 4096, 3, 1024, 4, k_hq, k_hkv, 0, true,
+                     true, false, seed + 8);
+    run_grouped_case("4q_seal4_t3", kv::Format::seal4, 4099, 4096, 3, 1024, 4, k_hq, k_hkv, 0, true,
+                     true, true, seed + 9);
+
+    {
+        LockGen gen(seed + 50);
+        constexpr int k_kv_len = 66048;
+        constexpr int k_q_h = 4;
+        constexpr int k_kv_h = 1;
+        constexpr int k_tokens = 16;
+        constexpr int k_pos0 = k_kv_len - k_tokens;
+        constexpr int k_top = 512;
+        constexpr int k_budget = k_top * k_qsa_r;
+        const attn::GqaShape shape{.q_heads = k_q_h, .kv_heads = k_kv_h, .head_dim = k_d};
+
+        PackedKv kv_buf(kv::Format::seal4, k_kv_len, k_kv_h, k_d);
+        constexpr int k_chunk = 16384;
+        for (int off = 0; off < k_kv_len; off += k_chunk) {
+            const int n = std::min(k_chunk, k_kv_len - off);
+            const auto kc = gen.vec_bf16(static_cast<std::size_t>(n) * k_kv_h * k_d, 0.5f);
+            const auto vc = gen.vec_bf16(static_cast<std::size_t>(n) * k_kv_h * k_d, 0.5f);
+            DeviceArray<uint16_t> d_kc(to_bf16(kc));
+            DeviceArray<uint16_t> d_vc(to_bf16(vc));
+            attn::GqaPackKv pk{};
+            pk.format = kv::Format::seal4;
+            pk.k = d_kc.get();
+            pk.v = d_vc.get();
+            pk.tokens = n;
+            pk.pos0 = off;
+            pk.shape = shape;
+            kv_buf.bind(pk);
+            attn::gqa_pack_kv(pk, gpu.stream.get());
+            gpu.sync();
+        }
+
+        const auto q_h = gen.vec_bf16(static_cast<std::size_t>(k_tokens) * k_q_h * k_d, 0.5f);
+        const auto gate_h = gen.vec_bf16(static_cast<std::size_t>(k_tokens) * k_q_h * k_d, 1.0f);
+        std::vector<int32_t> sel_h(static_cast<std::size_t>(k_tokens) * k_top, -1);
+        for (int qi = 0; qi < k_tokens; ++qi) {
+            const int n_pool = (k_pos0 + qi + 1) / k_qsa_r;
+            for (int j = 0; j < k_top; ++j) {
+                const int blk =
+                    (j < 256) ? (j * 5) : (2000 + ((qi & 7) < 4 ? (j - 256) * 2 : (j - 256) * 2 + 1));
+                SEPPIA_TEST_CHECK(blk >= 0 && blk < n_pool);
+                sel_h[static_cast<std::size_t>(qi) * k_top + j] = static_cast<int32_t>(blk);
+            }
+        }
+
+        DeviceArray<uint16_t> d_q(to_bf16(q_h));
+        DeviceArray<uint16_t> d_gate(to_bf16(gate_h));
+        DeviceArray<int32_t> d_sel(sel_h);
+        DeviceArray<uint16_t> d_out0(static_cast<std::size_t>(k_tokens) * k_q_h * k_d);
+        DeviceArray<uint16_t> d_out1(static_cast<std::size_t>(k_tokens) * k_q_h * k_d);
+
+        attn::GqaPrefill pre{};
+        pre.q = d_q.get();
+        pre.gate = d_gate.get();
+        pre.format = kv::Format::seal4;
+        kv_buf.bind(pre);
+        pre.tokens = k_tokens;
+        pre.pos0 = k_pos0;
+        pre.kv_len = k_kv_len;
+        pre.selected_blocks = d_sel.get();
+        pre.top_blocks = k_top;
+        pre.compress_ratio = k_qsa_r;
+        pre.budget_tokens = k_budget;
+        pre.out = d_out0.get();
+        pre.shape = shape;
+        attn::gqa_prefill(pre, gpu.stream.get());
+
+        pre.out = d_out1.get();
+        attn::gqa_prefill(pre, gpu.stream.get());
+
+        constexpr int k_m_dec = 8;
+        const std::size_t dec_ws_b = attn::gqa_decode_scratch_bytes(k_m_dec, shape);
+        DeviceArray<uint8_t> d_dec_ws(dec_ws_b);
+        DeviceArray<uint16_t> d_out_dec(static_cast<std::size_t>(k_m_dec) * k_q_h * k_d);
+        attn::GqaDecode dec{};
+        dec.q = d_q.get() + static_cast<std::size_t>(k_tokens - k_m_dec) * k_q_h * k_d;
+        dec.gate = d_gate.get() + static_cast<std::size_t>(k_tokens - k_m_dec) * k_q_h * k_d;
+        dec.m = k_m_dec;
+        dec.format = kv::Format::seal4;
+        kv_buf.bind(dec);
+        dec.pos0 = k_pos0 + k_tokens - k_m_dec;
+        dec.max_ctx_tokens = k_kv_len;
+        dec.selected_blocks = d_sel.get() + static_cast<std::size_t>(k_tokens - k_m_dec) * k_top;
+        dec.top_blocks = k_top;
+        dec.compress_ratio = k_qsa_r;
+        dec.budget_tokens = k_budget;
+        dec.scratch = d_dec_ws.get();
+        dec.scratch_bytes = dec_ws_b;
+        dec.out = d_out_dec.get();
+        dec.shape = shape;
+        attn::gqa_decode(dec, gpu.stream.get());
+        gpu.sync();
+
+        SEPPIA_TEST_CHECK(d_out0.download() == d_out1.download());
+        const auto got_pre = bf16_download(d_out0);
+        const auto got_dec = bf16_download(d_out_dec);
+        const std::vector<float> pre_tail(
+            got_pre.begin() + static_cast<std::ptrdiff_t>(k_tokens - k_m_dec) * k_q_h * k_d,
+            got_pre.end());
+        const double diff = max_abs_diff_f32(pre_tail, got_dec);
+        SEPPIA_TEST_CHECK(diff < 2e-3);
+        std::printf("  gqa_grouped_u8_inline seal4 kv=%d T=%d: pre_vs_dec=%.5f\n", k_kv_len,
+                    k_tokens, diff);
+    }
+
+    {
+        LockGen gen(seed + 100);
+        constexpr int k_kv_len = 264192;
+        constexpr int k_q_h = 4;
+        constexpr int k_kv_h = 1;
+        constexpr int k_tokens = 24;
+        constexpr int k_pos0 = k_kv_len - k_tokens;
+        constexpr int k_top = 512;
+        constexpr int k_budget = k_top * k_qsa_r;
+        const attn::GqaShape shape{.q_heads = k_q_h, .kv_heads = k_kv_h, .head_dim = k_d};
+
+        PackedKv kv_buf(kv::Format::seal4, k_kv_len, k_kv_h, k_d);
+        constexpr int k_chunk = 16384;
+        for (int off = 0; off < k_kv_len; off += k_chunk) {
+            const int n = std::min(k_chunk, k_kv_len - off);
+            const auto kc = gen.vec_bf16(static_cast<std::size_t>(n) * k_kv_h * k_d, 0.5f);
+            const auto vc = gen.vec_bf16(static_cast<std::size_t>(n) * k_kv_h * k_d, 0.5f);
+            DeviceArray<uint16_t> d_kc(to_bf16(kc));
+            DeviceArray<uint16_t> d_vc(to_bf16(vc));
+            attn::GqaPackKv pk{};
+            pk.format = kv::Format::seal4;
+            pk.k = d_kc.get();
+            pk.v = d_vc.get();
+            pk.tokens = n;
+            pk.pos0 = off;
+            pk.shape = shape;
+            kv_buf.bind(pk);
+            attn::gqa_pack_kv(pk, gpu.stream.get());
+            gpu.sync();
+        }
+
+        const auto q_h = gen.vec_bf16(static_cast<std::size_t>(k_tokens) * k_q_h * k_d, 0.5f);
+        const auto gate_h = gen.vec_bf16(static_cast<std::size_t>(k_tokens) * k_q_h * k_d, 1.0f);
+        std::vector<int32_t> sel_h(static_cast<std::size_t>(k_tokens) * k_top, -1);
+        for (int qi = 0; qi < k_tokens; ++qi) {
+            const int n_pool = (k_pos0 + qi + 1) / k_qsa_r;
+            for (int j = 0; j < k_top; ++j) {
+                int sb = 0;
+                if (qi == 0) {
+                    sb = j;
+                } else if (qi == 1) {
+                    sb = 10000 + j;
+                } else if (qi < 20) {
+                    sb = (qi - 2) * k_top + j;
+                } else if (j < 256) {
+                    sb = j * 3;
+                } else {
+                    sb = 16000 + (j - 256);
+                }
+                const int32_t blk = static_cast<int32_t>(sb * k_qsa_r + (j & 3));
+                SEPPIA_TEST_CHECK(blk >= 0 && blk < n_pool);
+                sel_h[static_cast<std::size_t>(qi) * k_top + j] = blk;
+            }
+        }
+
+        DeviceArray<uint16_t> d_q(to_bf16(q_h));
+        DeviceArray<uint16_t> d_gate(to_bf16(gate_h));
+        DeviceArray<int32_t> d_sel(sel_h);
+        DeviceArray<uint16_t> d_out0(static_cast<std::size_t>(k_tokens) * k_q_h * k_d);
+        DeviceArray<uint16_t> d_out1(static_cast<std::size_t>(k_tokens) * k_q_h * k_d);
+        DeviceArray<uint16_t> d_out_inline(static_cast<std::size_t>(k_tokens) * k_q_h * k_d);
+        const std::size_t ws_b =
+            attn::gqa_prefill_scratch_bytes(kv::Format::seal4, k_kv_len, shape, k_tokens);
+        SEPPIA_TEST_CHECK(ws_b > 0);
+        cuda::DeviceBuffer d_ws(ws_b);
+
+        attn::GqaPrefill pre{};
+        pre.q = d_q.get();
+        pre.gate = d_gate.get();
+        pre.format = kv::Format::seal4;
+        kv_buf.bind(pre);
+        pre.tokens = k_tokens;
+        pre.pos0 = k_pos0;
+        pre.kv_len = k_kv_len;
+        pre.selected_blocks = d_sel.get();
+        pre.top_blocks = k_top;
+        pre.compress_ratio = k_qsa_r;
+        pre.budget_tokens = k_budget;
+        pre.out = d_out0.get();
+        pre.shape = shape;
+        pre.scratch = d_ws.data();
+        pre.scratch_bytes = ws_b;
+        attn::gqa_prefill(pre, gpu.stream.get());
+
+        pre.out = d_out1.get();
+        attn::gqa_prefill(pre, gpu.stream.get());
+
+        for (int off = 0; off < k_tokens; off += 16) {
+            const int sub_t = std::min(16, k_tokens - off);
+            attn::GqaPrefill pre_sub = pre;
+            pre_sub.q = d_q.get() + static_cast<std::size_t>(off) * k_q_h * k_d;
+            pre_sub.gate = d_gate.get() + static_cast<std::size_t>(off) * k_q_h * k_d;
+            pre_sub.tokens = sub_t;
+            pre_sub.pos0 = k_pos0 + off;
+            pre_sub.selected_blocks = d_sel.get() + static_cast<std::size_t>(off) * k_top;
+            pre_sub.out = d_out_inline.get() + static_cast<std::size_t>(off) * k_q_h * k_d;
+            pre_sub.scratch = nullptr;
+            pre_sub.scratch_bytes = 0;
+            attn::gqa_prefill(pre_sub, gpu.stream.get());
+        }
+
+        constexpr int k_m_dec = 8;
+        const std::size_t dec_ws_b = attn::gqa_decode_scratch_bytes(k_m_dec, shape);
+        DeviceArray<uint8_t> d_dec_ws(dec_ws_b);
+        DeviceArray<uint16_t> d_out_dec(static_cast<std::size_t>(k_m_dec) * k_q_h * k_d);
+        attn::GqaDecode dec{};
+        dec.q = d_q.get() + static_cast<std::size_t>(k_tokens - k_m_dec) * k_q_h * k_d;
+        dec.gate = d_gate.get() + static_cast<std::size_t>(k_tokens - k_m_dec) * k_q_h * k_d;
+        dec.m = k_m_dec;
+        dec.format = kv::Format::seal4;
+        kv_buf.bind(dec);
+        dec.pos0 = k_pos0 + k_tokens - k_m_dec;
+        dec.max_ctx_tokens = k_kv_len;
+        dec.selected_blocks = d_sel.get() + static_cast<std::size_t>(k_tokens - k_m_dec) * k_top;
+        dec.top_blocks = k_top;
+        dec.compress_ratio = k_qsa_r;
+        dec.budget_tokens = k_budget;
+        dec.scratch = d_dec_ws.get();
+        dec.scratch_bytes = dec_ws_b;
+        dec.out = d_out_dec.get();
+        dec.shape = shape;
+        attn::gqa_decode(dec, gpu.stream.get());
+        gpu.sync();
+
+        SEPPIA_TEST_CHECK(d_out0.download() == d_out1.download());
+        const auto got_wave = bf16_download(d_out0);
+        const auto got_inline = bf16_download(d_out_inline);
+        const auto got_dec = bf16_download(d_out_dec);
+        const double wave_vs_inline = max_abs_diff_f32(got_wave, got_inline);
+        const std::vector<float> wave_tail(
+            got_wave.begin() + static_cast<std::ptrdiff_t>(k_tokens - k_m_dec) * k_q_h * k_d,
+            got_wave.end());
+        const double wave_vs_dec = max_abs_diff_f32(wave_tail, got_dec);
+        SEPPIA_TEST_CHECK(wave_vs_inline < 2e-3);
+        SEPPIA_TEST_CHECK(wave_vs_dec < 2e-3);
+        std::printf(
+            "  gqa_grouped_4q_wave seal4 kv=%d T=%d: wave_vs_inline=%.5f wave_vs_dec=%.5f\n",
+            k_kv_len, k_tokens, wave_vs_inline, wave_vs_dec);
+    }
+}
+
 template <class Fn>
 double bench_ms(const GpuContext& gpu, Fn&& fn, int warmup = 5, int iters = 20) {
     for (int i = 0; i < warmup; ++i) fn();
@@ -4455,6 +5212,8 @@ int main(int argc, char** argv) {
     test_gqa_seal4_batched_parity(gpu, 920);
     test_qsa_index_select_parity_and_adversarial(gpu, 950);
     test_qsa_idx_prep_batched_mrope_parity(gpu, 960);
+    test_qsa_prefill_u16_parity(gpu, 970);
+    test_gqa_prefill_sparse_grouped_u8_parity(gpu, 980);
 
     std::printf("PASS: kernels_gqa_qsa\n");
     return 0;

@@ -1,5 +1,6 @@
 #include "kernels/attn/common.cuh"
 #include "kernels/attn/gqa_qsa.h"
+#include "kernels/attn/qsa_prefill_u16.cuh"
 
 #include "core/host/math.h"
 #include "core/host/perf.h"
@@ -2045,13 +2046,7 @@ void qsa_index_select(const QsaIndexSelect& args, Stream stream) {
         args.max_blocks > 0
             ? args.max_blocks
             : static_cast<int>((args.pos0 + args.m) / args.compress_ratio);
-    const std::size_t scores_bytes =
-        static_cast<std::size_t>(args.m) * static_cast<std::size_t>(max_blocks) * sizeof(float);
-    SEPPIA_CHECK(max_blocks == 0 || (args.scratch != nullptr && args.scratch_bytes >= scores_bytes),
-                 "qsa_index_select: insufficient scratch");
-
     auto s = static_cast<cudaStream_t>(stream);
-    auto* const scores = static_cast<float*>(args.scratch);
     const int hinted_blocks =
         (args.max_blocks_hint > 0 && args.max_blocks_hint < max_blocks) ? args.max_blocks_hint
                                                                         : max_blocks;
@@ -2063,6 +2058,22 @@ void qsa_index_select(const QsaIndexSelect& args, Stream stream) {
     SEPPIA_CHECK(args.pos_dev != nullptr || args.max_blocks_hint == 0 ||
                      args.max_blocks_hint >= grid_blocks,
                  "qsa_index_select: max_blocks_hint < visible blocks");
+
+    const std::size_t u16_bytes =
+        static_cast<std::size_t>(args.m) * qsa_prefill_u16_row_bytes(max_blocks);
+    const bool aligned_u16_ws = (reinterpret_cast<std::uintptr_t>(args.scratch) & 15u) == 0u;
+    if (args.m >= k_qsa_u16_min_m && args.q_heads <= k_qsa_u16_max_q_heads &&
+        top_blocks <= k_qsa_u16_max_top_blocks && max_blocks > 0 && args.scratch != nullptr &&
+        aligned_u16_ws && args.scratch_bytes >= u16_bytes) {
+        qsa_u16::launch_qsa_prefill_u16_impl(args, max_blocks, grid_blocks, top_blocks, s);
+        return;
+    }
+
+    const std::size_t scores_bytes =
+        static_cast<std::size_t>(args.m) * static_cast<std::size_t>(max_blocks) * sizeof(float);
+    SEPPIA_CHECK(max_blocks == 0 || (args.scratch != nullptr && args.scratch_bytes >= scores_bytes),
+                 "qsa_index_select: insufficient scratch");
+    auto* const scores = static_cast<float*>(args.scratch);
 
     if (grid_blocks > 0) {
         if (args.m >= 2) {
