@@ -40,12 +40,23 @@ constexpr std::string_view name_of(LoopRecoveryBridge bridge) noexcept {
     return bridge == LoopRecoveryBridge::adaptive ? "adaptive" : "none";
 }
 
+inline constexpr int k_min_thinking_loop_ngram_tokens = 8;
+inline constexpr int k_max_thinking_loop_ngram_tokens = 128;
+inline constexpr int k_default_thinking_loop_ngram_tokens = 32;
+inline constexpr int k_default_thinking_max_tokens = 49152;
+inline constexpr int k_default_thinking_answer_reserve_tokens = 512;
+inline constexpr int k_tool_thinking_answer_reserve_tokens = 1024;
+
 std::optional<ReasoningLoopPolicy> parse_reasoning_loop_policy(std::string_view raw);
 std::optional<LoopRecoveryBridge> parse_loop_recovery_bridge(std::string_view raw);
+std::optional<int> parse_thinking_loop_guard(std::string_view raw);
+int effective_thinking_answer_reserve(int max_new_tokens, int reserve_tokens,
+                                      bool has_tools) noexcept;
 
 struct LoopRecoveryCounters {
     std::atomic<uint64_t> attempted{0};
     std::atomic<uint64_t> recovered{0};
+    std::atomic<uint64_t> budget_closed{0};
     std::atomic<uint64_t> relapsed{0};
     std::atomic<uint64_t> abandoned{0};
     std::atomic<uint64_t> skipped{0};
@@ -63,6 +74,9 @@ struct RecoveryContext {
     int max_replay_tokens = 16384;
     LoopRecoveryCounters& counters;
     std::function<void(const std::string&)> on_rebase_reasoning;
+    int thinking_loop_ngram_tokens = k_default_thinking_loop_ngram_tokens;
+    int thinking_max_tokens = k_default_thinking_max_tokens;
+    int effective_answer_reserve = 0;
 };
 
 struct ServerOptions {
@@ -78,6 +92,9 @@ struct ServerOptions {
     ReasoningLoopPolicy reasoning_loop_policy = ReasoningLoopPolicy::recover;
     LoopRecoveryBridge loop_recovery_bridge = LoopRecoveryBridge::adaptive;
     int max_loop_recovery_replay_tokens = 16384;
+    int thinking_loop_ngram_tokens = k_default_thinking_loop_ngram_tokens;
+    int thinking_max_tokens = k_default_thinking_max_tokens;
+    int thinking_answer_reserve_tokens = k_default_thinking_answer_reserve_tokens;
 };
 
 bool should_skip_system_patch(const httplib::Request& req);
@@ -110,7 +127,8 @@ class ChatService {
     void close();
 
   private:
-    RecoveryContext recovery_context(std::function<void(const std::string&)> on_rebase = {});
+    RecoveryContext recovery_context(int max_new_tokens, bool has_tools,
+                                     std::function<void(const std::string&)> on_rebase = {});
     std::string_view effective_system_patch(const httplib::Request& req) const;
     void complete(const httplib::Request& req, httplib::Response& res, ChatRequest request);
     void complete_anthropic(const httplib::Request& req, httplib::Response& res,
@@ -128,6 +146,9 @@ class ChatService {
     const ReasoningLoopPolicy loop_policy_;
     const LoopRecoveryBridge loop_bridge_;
     const int max_loop_recovery_replay_tokens_;
+    const int thinking_loop_ngram_tokens_;
+    const int thinking_max_tokens_;
+    const int thinking_answer_reserve_tokens_;
     const std::vector<int32_t> close_thinking_ids_;
     const std::optional<int32_t> close_thinking_token_;
     const std::vector<int32_t> bridge_en_ids_;

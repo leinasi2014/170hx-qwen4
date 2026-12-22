@@ -365,6 +365,7 @@ struct RenderedChatPrompt {
     text::RenderedPrompt rendered;
     std::vector<PromptImage> images;
     text::ToolParamTypes tool_param_types;
+    bool has_tools = false;
 };
 
 std::string_view trim_system_patch_ws(std::string_view text) noexcept {
@@ -507,6 +508,7 @@ RenderedChatPrompt render_chat_prompt(const Json& body, const text::ChatFormat& 
         expand_images(image_parts, image_options, placeholder_id, out.rendered.ids, out.images);
     }
     out.tool_param_types = text::extract_tool_param_types(tools_ref);
+    out.has_tools = tools_ref.is_array() && !tools_ref.empty();
     return out;
 }
 
@@ -709,6 +711,7 @@ ChatRequest parse_request(const Json& body, const text::ChatFormat& fmt, int max
     req.prefill_ids = std::move(prompt.rendered.prefill_ids);
     req.prompt_text = std::move(prompt.rendered.text);
     req.tool_param_types = std::move(prompt.tool_param_types);
+    req.has_tools = prompt.has_tools;
     return req;
 }
 

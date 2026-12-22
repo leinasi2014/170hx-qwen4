@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <charconv>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -122,19 +123,22 @@ struct RecoveryRecord {
     std::size_t cut = 0;
     std::size_t retained = 0;
     std::string_view bridge = "none";
+    bool clamped = false;
+    bool budget_close = false;
     bool terminal_logged = false;
 };
 
 struct Exchange {
     Exchange(std::shared_ptr<Job> job_in, text::StreamParser parser_in,
              std::vector<int32_t> orig_prefill_ids_in, text::StreamOptions stream_opts_in,
-             bool stream_in, bool include_usage_in)
+             bool stream_in, bool include_usage_in, bool has_tools_in)
         : job(std::move(job_in)),
           parser(std::move(parser_in)),
           orig_prefill_ids(std::move(orig_prefill_ids_in)),
           stream_opts(std::move(stream_opts_in)),
           stream(stream_in),
           include_usage(include_usage_in),
+          has_tools(has_tools_in),
           created(static_cast<int64_t>(std::time(nullptr))) {}
 
     int total_completion_tokens() const noexcept {
@@ -155,6 +159,7 @@ struct Exchange {
     int usage_base_reasoning = 0;
     bool stream = false;
     bool include_usage = false;
+    bool has_tools = false;
     bool recovered = false;
     bool saw_pre_recovery_output = false;
     bool post_recovery_has_output = false;
@@ -175,12 +180,16 @@ struct StreamState {
 enum class LoopKind : uint8_t {
     reasoning,
     content,
+    budget,
 };
 
 struct LoopHit {
     LoopKind kind = LoopKind::reasoning;
     int period = 0;
     int window = 0;
+    std::size_t loop_start_offset = 0;
+    std::size_t walk_stride = 0;
+    bool has_explicit_offset = false;
 };
 
 struct HeldReasoningDelta {
@@ -334,11 +343,13 @@ SnapResult snap_clean_thinking_prefix(const text::ChatFormat& fmt,
 }
 
 void emit_loop_log(const Exchange& x, int period, std::size_t loop_start, std::size_t cut,
-                   std::size_t retained, std::string_view bridge, std::string_view outcome) {
-    char fields[384];
+                   std::size_t retained, std::string_view bridge, bool clamped,
+                   std::string_view outcome) {
+    char fields[416];
     std::snprintf(fields, sizeof(fields),
-                  "id=%s period=%d loop_start=%zu cut=%zu retained=%zu bridge=%.*s outcome=%.*s",
+                  "id=%s period=%d loop_start=%zu cut=%zu retained=%zu clamped=%s bridge=%.*s outcome=%.*s",
                   x.job->id.c_str(), period, loop_start, cut, retained,
+                  clamped ? "true" : "false",
                   static_cast<int>(bridge.size()), bridge.data(),
                   static_cast<int>(outcome.size()), outcome.data());
     log::emit("loop", fields);
@@ -346,8 +357,12 @@ void emit_loop_log(const Exchange& x, int period, std::size_t loop_start, std::s
 
 class LoopMonitor {
   public:
-    static constexpr int k_ring_cap = 2048;
+    static constexpr int k_ring_cap = 8192;
     static constexpr int k_ring_mask = k_ring_cap - 1;
+    static constexpr int k_hash_buckets = 8192;
+    static constexpr int k_hash_bucket_mask = k_hash_buckets - 1;
+    static constexpr int k_ngram_window = 4096;
+    static constexpr int k_macro_block_tokens = 64;
     static constexpr int k_check_stride = 64;
     static constexpr int k_suspicion_stride = 16;
     static constexpr int k_max_period = 256;
@@ -358,6 +373,25 @@ class LoopMonitor {
     static constexpr int k_content_window = 2048;
     static constexpr int k_recovery_content_window = 512;
     static constexpr int k_content_min_distinct = 4;
+    static constexpr uint64_t k_roll_base = 0x9E3779B185EBCA87ULL;
+
+    static_assert(math::is_pow2(k_ring_cap));
+    static_assert(math::is_pow2(k_hash_buckets));
+    static_assert(k_ring_cap >=
+                  k_ngram_window + k_max_thinking_loop_ngram_tokens + k_macro_block_tokens);
+    static_assert((k_roll_base & 1ULL) == 1ULL);
+
+    explicit LoopMonitor(int ngram_tokens = k_default_thinking_loop_ngram_tokens)
+        : ngram_tokens_(ngram_tokens), ring_(static_cast<std::size_t>(k_ring_cap), 0) {
+        if (ngram_tokens_ > 0) {
+            ngram_hashes_.resize(static_cast<std::size_t>(k_ring_cap), 0);
+            prev_pos_.resize(static_cast<std::size_t>(k_ring_cap), -1);
+            bucket_head_.resize(static_cast<std::size_t>(k_hash_buckets), -1);
+            uint64_t p = 1;
+            for (int i = 1; i < ngram_tokens_; ++i) p *= k_roll_base;
+            roll_pow_ = p;
+        }
+    }
 
     void enter_recovery_mode() noexcept {
         recovery_mode_ = true;
@@ -366,6 +400,7 @@ class LoopMonitor {
         since_check_ = 0;
         since_suspicion_ = 0;
         suspected_ = false;
+        reset_ngram();
     }
 
     bool is_suspected() const noexcept { return suspected_; }
@@ -379,10 +414,17 @@ class LoopMonitor {
             since_check_ = 0;
             since_suspicion_ = 0;
             suspected_ = false;
+            reset_ngram();
         }
         ring_[static_cast<std::size_t>(count_ & k_ring_mask)] = token;
         ++count_;
         ++since_check_;
+
+        if (in_reasoning_ && !recovery_mode_ && ngram_tokens_ > 0) {
+            if (auto hit = observe_ngram(x, token); hit.has_value()) {
+                return hit;
+            }
+        }
 
         if (track_suspicion && in_reasoning_ && !recovery_mode_) {
             ++since_suspicion_;
@@ -404,14 +446,14 @@ class LoopMonitor {
                     detect_period(1, k_reason_short_max_period, k_reason_short_window, 1);
                 period > 0) {
                 log_loop(x, "reasoning_loop", period, k_reason_short_window);
-                return LoopHit{LoopKind::reasoning, period, k_reason_short_window};
+                return LoopHit{LoopKind::reasoning, period, k_reason_short_window, 0, 0, false};
             }
             if (count_ >= k_reason_long_window) {
                 if (const int period = detect_period(k_reason_short_max_period + 1, k_max_period,
                                                      k_reason_long_window, 1);
                     period > 0) {
                     log_loop(x, "reasoning_loop", period, k_reason_long_window);
-                    return LoopHit{LoopKind::reasoning, period, k_reason_long_window};
+                    return LoopHit{LoopKind::reasoning, period, k_reason_long_window, 0, 0, false};
                 }
             }
             return std::nullopt;
@@ -421,12 +463,88 @@ class LoopMonitor {
                                              k_content_min_distinct);
             period > 0) {
             log_loop(x, "repetition_loop", period, content_win);
-            return LoopHit{LoopKind::content, period, content_win};
+            return LoopHit{LoopKind::content, period, content_win, 0, 0, false};
         }
         return std::nullopt;
     }
 
   private:
+    static constexpr uint64_t mix_tok(int32_t tok) noexcept {
+        return math::splitmix64(static_cast<uint64_t>(static_cast<uint32_t>(tok)));
+    }
+
+    void reset_ngram() noexcept {
+        roll_hash_ = 0;
+        if (!bucket_head_.empty()) {
+            std::fill(bucket_head_.begin(), bucket_head_.end(), -1);
+        }
+    }
+
+    bool spans_equal(int a, int b, int len) const noexcept {
+        for (int i = 0; i < len; ++i) {
+            if (ring_[static_cast<std::size_t>((a + i) & k_ring_mask)] !=
+                ring_[static_cast<std::size_t>((b + i) & k_ring_mask)]) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    std::optional<LoopHit> observe_ngram(const Exchange& x, int32_t token) {
+        const int n = ngram_tokens_;
+        if (count_ <= n) {
+            roll_hash_ = roll_hash_ * k_roll_base + mix_tok(token);
+            if (count_ < n) return std::nullopt;
+        } else {
+            const int32_t dropped =
+                ring_[static_cast<std::size_t>((count_ - n - 1) & k_ring_mask)];
+            roll_hash_ = (roll_hash_ - mix_tok(dropped) * roll_pow_) * k_roll_base + mix_tok(token);
+        }
+
+        const int cur_start = count_ - n;
+        const uint64_t cur_hash = roll_hash_;
+        const std::size_t bucket = static_cast<std::size_t>(cur_hash & k_hash_bucket_mask);
+        const int min_start = std::max(0, cur_start - k_ngram_window);
+        const int extra = std::max(0, k_macro_block_tokens - n);
+
+        int prior_matches = 0;
+        int nearest_dist = 0;
+        for (int q = bucket_head_[bucket]; q >= min_start;
+             q = prev_pos_[static_cast<std::size_t>(q & k_ring_mask)]) {
+            if (ngram_hashes_[static_cast<std::size_t>(q & k_ring_mask)] != cur_hash) continue;
+            if (!spans_equal(q, cur_start, n)) continue;
+
+            const int dist = cur_start - q;
+            if (dist <= n) {
+                const int win = count_ - q;
+                log_loop(x, "reasoning_loop", dist, win, "ngram_adjacent");
+                return LoopHit{LoopKind::reasoning, dist, win, static_cast<std::size_t>(q),
+                               static_cast<std::size_t>(dist), true};
+            }
+            if (dist > k_max_period && q >= extra &&
+                (extra == 0 || spans_equal(q - extra, cur_start - extra, extra))) {
+                const int block_start = q - extra;
+                const int win = count_ - block_start;
+                log_loop(x, "reasoning_loop", dist, win, "ngram_macro");
+                return LoopHit{LoopKind::reasoning, dist, win, static_cast<std::size_t>(block_start),
+                               static_cast<std::size_t>(dist), true};
+            }
+            if (prior_matches == 0) nearest_dist = dist;
+            if (++prior_matches >= 2) {
+                const int win = count_ - q;
+                log_loop(x, "reasoning_loop", nearest_dist, win, "ngram_3x");
+                return LoopHit{LoopKind::reasoning, nearest_dist, win, static_cast<std::size_t>(q),
+                               static_cast<std::size_t>(cur_start - q), true};
+            }
+        }
+
+        const std::size_t slot = static_cast<std::size_t>(cur_start & k_ring_mask);
+        ngram_hashes_[slot] = cur_hash;
+        prev_pos_[slot] = bucket_head_[bucket];
+        bucket_head_[bucket] = cur_start;
+        return std::nullopt;
+    }
+
     int32_t at_tail(int offset_from_end) const noexcept {
         return ring_[static_cast<std::size_t>((count_ - 1 - offset_from_end) & k_ring_mask)];
     }
@@ -484,14 +602,26 @@ class LoopMonitor {
         return 0;
     }
 
-    static void log_loop(const Exchange& x, std::string_view kind, int period, int window) {
-        log::warn(std::string(kind) + " id=" + x.job->id + " period=" + std::to_string(period) +
-                  " window=" + std::to_string(window) +
-                  " prompt=" + std::to_string(x.job->prompt_ids.size()) +
-                  " reused=" + std::to_string(x.job->reused_tokens()));
+    static void log_loop(const Exchange& x, std::string_view kind, int period, int window,
+                         std::string_view detector = {}) {
+        std::string msg = std::string(kind) + " id=" + x.job->id +
+                          " period=" + std::to_string(period) +
+                          " window=" + std::to_string(window) +
+                          " prompt=" + std::to_string(x.job->prompt_ids.size()) +
+                          " reused=" + std::to_string(x.job->reused_tokens());
+        if (!detector.empty()) {
+            msg.append(" detector=").append(detector);
+        }
+        log::warn(msg);
     }
 
-    std::array<int32_t, k_ring_cap> ring_{};
+    int ngram_tokens_ = 0;
+    uint64_t roll_pow_ = 1;
+    uint64_t roll_hash_ = 0;
+    std::vector<int32_t> ring_;
+    std::vector<uint64_t> ngram_hashes_;
+    std::vector<int> prev_pos_;
+    std::vector<int> bucket_head_;
     int count_ = 0;
     int since_check_ = 0;
     int since_suspicion_ = 0;
@@ -515,7 +645,7 @@ void record_terminal_outcome(Exchange& x, std::atomic<uint64_t>& counter, std::s
     x.recovery.terminal_logged = true;
     counter.fetch_add(1, std::memory_order_relaxed);
     emit_loop_log(x, x.recovery.period, x.recovery.loop_start, x.recovery.cut, x.recovery.retained,
-                  x.recovery.bridge, outcome);
+                  x.recovery.bridge, x.recovery.clamped, outcome);
 }
 
 void record_relapse(Exchange& x, RecoveryContext& ctx, std::string_view detail) {
@@ -533,6 +663,7 @@ struct RecoveryPlan {
     Sampling sampling{};
     std::string clean_reasoning;
     std::string_view bridge = "none";
+    bool clamped = false;
 };
 
 struct RecoveryPlanResult {
@@ -541,7 +672,34 @@ struct RecoveryPlanResult {
     std::size_t loop_start = 0;
     std::size_t cut = 0;
     std::string_view bridge = "none";
+    bool clamped = false;
 };
+
+std::optional<std::size_t> resolve_loop_start(const Exchange& x, const LoopHit& hit) noexcept {
+    const std::size_t end = x.pre_content_tokens.size();
+    if (x.reasoning_run_begin > end) return std::nullopt;
+    if (hit.kind == LoopKind::budget) return end;
+    if (hit.has_explicit_offset) {
+        if (hit.loop_start_offset > end - x.reasoning_run_begin) return std::nullopt;
+        std::size_t loop_start = x.reasoning_run_begin + hit.loop_start_offset;
+        const std::size_t stride = hit.walk_stride;
+        while (stride > 0 && loop_start > x.reasoning_run_begin && loop_start - 1 + stride < end &&
+               x.pre_content_tokens[loop_start - 1] ==
+                   x.pre_content_tokens[loop_start - 1 + stride]) {
+            --loop_start;
+        }
+        return loop_start;
+    }
+    const std::size_t win = static_cast<std::size_t>(hit.window);
+    const std::size_t per = static_cast<std::size_t>(hit.period);
+    if (end < win || x.reasoning_run_begin > end - win) return std::nullopt;
+    std::size_t loop_start = end - win;
+    while (loop_start > x.reasoning_run_begin &&
+           x.pre_content_tokens[loop_start - 1] == x.pre_content_tokens[loop_start - 1 + per]) {
+        --loop_start;
+    }
+    return loop_start;
+}
 
 std::pair<std::span<const int32_t>, std::string_view> select_recovery_bridge(
     const Exchange& x, std::string_view clean_reasoning, const RecoveryContext& ctx) {
@@ -581,11 +739,12 @@ Sampling make_recovery_sampling(const Exchange& x) noexcept {
 RecoveryPlanResult plan_recovery(const Exchange& x, const LoopHit& hit, const RecoveryContext& ctx,
                                  bool saw_end) {
     auto skip = [&](std::string_view reason, std::size_t ls = 0, std::size_t c = 0,
-                    std::string_view br = "none") {
-        return RecoveryPlanResult{std::nullopt, reason, ls, c, br};
+                    std::string_view br = "none", bool clamped = false) {
+        return RecoveryPlanResult{std::nullopt, reason, ls, c, br, clamped};
     };
 
-    if (ctx.policy != ReasoningLoopPolicy::recover || x.recovered) return {};
+    const bool is_budget = hit.kind == LoopKind::budget;
+    if ((!is_budget && ctx.policy != ReasoningLoopPolicy::recover) || x.recovered) return {};
     if (ctx.close_thinking_ids.empty() || !ctx.close_thinking_token.has_value()) {
         return skip("no_close_sequence");
     }
@@ -594,45 +753,62 @@ RecoveryPlanResult plan_recovery(const Exchange& x, const LoopHit& hit, const Re
     }
     if (saw_end) return skip("job_ended");
 
-    const std::size_t end = x.pre_content_tokens.size();
-    const std::size_t win = static_cast<std::size_t>(hit.window);
-    const std::size_t per = static_cast<std::size_t>(hit.period);
-    if (end < win || x.reasoning_run_begin > end - win) return skip("window_mismatch");
-
-    std::size_t loop_start = end - win;
-    while (loop_start > x.reasoning_run_begin &&
-           x.pre_content_tokens[loop_start - 1] == x.pre_content_tokens[loop_start - 1 + per]) {
-        --loop_start;
-    }
+    const std::optional<std::size_t> resolved = resolve_loop_start(x, hit);
+    if (!resolved.has_value()) return skip("window_mismatch");
+    const std::size_t loop_start = *resolved;
 
     const int64_t delivered = static_cast<int64_t>(x.total_completion_tokens());
     const int64_t remaining_by_req = static_cast<int64_t>(x.job->max_new_tokens) - delivered;
-    if (remaining_by_req < k_min_recovery_answer_tokens) {
+    const int64_t min_answer = is_budget ? int64_t{1} : int64_t{k_min_recovery_answer_tokens};
+    if (remaining_by_req < min_answer) {
         return skip("budget_limit", loop_start, loop_start);
     }
+
     const std::size_t max_replay = static_cast<std::size_t>(std::max(0, ctx.max_replay_tokens));
-    if (x.reasoning_run_begin > max_replay ||
-        loop_start > max_replay + k_max_snap_back_tokens) {
+    const std::size_t close_len = ctx.close_thinking_ids.size();
+    if (x.reasoning_run_begin > max_replay || close_len > max_replay - x.reasoning_run_begin) {
         return skip("replay_limit", loop_start, loop_start);
     }
 
-    SnapResult snapped = snap_clean_thinking_prefix(
-        ctx.fmt, x.orig_prefill_ids, x.pre_content_tokens, x.reasoning_run_begin, loop_start);
-    const std::size_t cut = snapped.cut;
-    const auto [bridge_ids, bridge_name] = select_recovery_bridge(x, snapped.clean_reasoning, ctx);
-
     const int64_t orig_prompt_len = static_cast<int64_t>(x.job->prompt_ids.size());
+    const int64_t ctx_room_for_replay =
+        static_cast<int64_t>(ctx.max_ctx_tokens) - orig_prompt_len - min_answer;
+    if (ctx_room_for_replay < static_cast<int64_t>(x.reasoning_run_begin + close_len)) {
+        return skip("budget_limit", loop_start, loop_start);
+    }
+
+    const std::size_t max_replay_eff =
+        std::min(max_replay, static_cast<std::size_t>(ctx_room_for_replay));
+    const std::size_t max_bridge_len =
+        ctx.bridge == LoopRecoveryBridge::adaptive
+            ? std::max(ctx.bridge_en_ids.size(), ctx.bridge_zh_ids.size())
+            : std::size_t{0};
+    const bool allow_bridge =
+        x.reasoning_run_begin + max_bridge_len + close_len <= max_replay_eff;
+    const std::size_t max_cut =
+        allow_bridge ? (max_replay_eff - max_bridge_len - close_len)
+                     : (max_replay_eff - close_len);
+    const bool clamped = loop_start > max_cut;
+    const std::size_t snap_target = clamped ? max_cut : loop_start;
+
+    SnapResult snapped = snap_clean_thinking_prefix(
+        ctx.fmt, x.orig_prefill_ids, x.pre_content_tokens, x.reasoning_run_begin, snap_target);
+    const std::size_t cut = snapped.cut;
+    const auto [bridge_ids, bridge_name] =
+        allow_bridge ? select_recovery_bridge(x, snapped.clean_reasoning, ctx)
+                     : std::pair<std::span<const int32_t>, std::string_view>{{}, "none"};
+
     const int64_t replay_tokens = static_cast<int64_t>(cut) +
                                   static_cast<int64_t>(bridge_ids.size()) +
-                                  static_cast<int64_t>(ctx.close_thinking_ids.size());
-    if (replay_tokens > ctx.max_replay_tokens) {
-        return skip("replay_limit", loop_start, cut, bridge_name);
+                                  static_cast<int64_t>(close_len);
+    if (replay_tokens > static_cast<int64_t>(max_replay)) {
+        return skip("replay_limit", loop_start, cut, bridge_name, clamped);
     }
     const int64_t remaining_by_ctx =
         static_cast<int64_t>(ctx.max_ctx_tokens) - (orig_prompt_len + replay_tokens);
     const int64_t remaining_budget = std::min(remaining_by_req, remaining_by_ctx);
-    if (remaining_budget < k_min_recovery_answer_tokens) {
-        return skip("budget_limit", loop_start, cut, bridge_name);
+    if (remaining_budget < min_answer) {
+        return skip("budget_limit", loop_start, cut, bridge_name, clamped);
     }
 
     std::vector<int32_t> rebase_prompt;
@@ -653,30 +829,36 @@ RecoveryPlanResult plan_recovery(const Exchange& x, const LoopHit& hit, const Re
         .sampling = make_recovery_sampling(x),
         .clean_reasoning = std::move(snapped.clean_reasoning),
         .bridge = bridge_name,
+        .clamped = clamped,
     };
-    return RecoveryPlanResult{std::move(plan), {}, loop_start, cut, bridge_name};
+    return RecoveryPlanResult{std::move(plan), {}, loop_start, cut, bridge_name, clamped};
 }
 
 std::optional<std::string> apply_recovery(Exchange& x, const LoopHit& hit, RecoveryPlan&& plan,
-                                          RecoveryContext& ctx,
+                                          RecoveryContext& ctx, std::size_t current_tok_idx,
+                                          std::vector<text::Delta>& current_tok_deltas,
                                           std::vector<HeldReasoningDelta>& held_reasoning,
                                           std::vector<text::Delta>& deltas, LoopMonitor& monitor,
                                           Clock::time_point& idle_deadline) {
+    const bool is_budget = hit.kind == LoopKind::budget;
     Job::Rebase rebase{
         .prompt_ids = std::move(plan.prompt),
         .stable_prefix_tokens = static_cast<int>(x.job->prompt_ids.size()),
         .max_new_tokens = plan.budget,
         .sampling = plan.sampling,
-        .fallback_error = "reasoning_loop",
+        .fallback_error = is_budget ? "thinking_budget_close" : "reasoning_loop",
     };
     if (!x.job->request_rebase(std::move(rebase))) {
         ctx.counters.skipped.fetch_add(1, std::memory_order_relaxed);
         emit_loop_log(x, hit.period, plan.loop_start, plan.cut, plan.retained, plan.bridge,
-                      "skipped(job_retired)");
+                      plan.clamped, "skipped(job_retired)");
         return std::nullopt;
     }
 
     flush_held_reasoning(held_reasoning, deltas, plan.cut);
+    if (x.stream && plan.cut > current_tok_idx) {
+        for (text::Delta& d : current_tok_deltas) deltas.push_back(std::move(d));
+    }
     x.usage_base_completion += x.parser.num_tokens();
     x.usage_base_reasoning += x.parser.reasoning_tokens();
 
@@ -699,6 +881,8 @@ std::optional<std::string> apply_recovery(Exchange& x, const LoopHit& hit, Recov
         .cut = plan.cut,
         .retained = plan.retained,
         .bridge = plan.bridge,
+        .clamped = plan.clamped,
+        .budget_close = is_budget,
         .terminal_logged = false,
     };
     ctx.counters.attempted.fetch_add(1, std::memory_order_relaxed);
@@ -707,6 +891,7 @@ std::optional<std::string> apply_recovery(Exchange& x, const LoopHit& hit, Recov
 
 std::optional<std::string> attempt_reasoning_recovery(
     Exchange& x, const LoopHit& hit, RecoveryContext& ctx, bool saw_end,
+    std::size_t current_tok_idx, std::vector<text::Delta>& current_tok_deltas,
     std::vector<HeldReasoningDelta>& held_reasoning, std::vector<text::Delta>& deltas,
     LoopMonitor& monitor, Clock::time_point& idle_deadline) {
     RecoveryPlanResult res = plan_recovery(x, hit, ctx, saw_end);
@@ -717,12 +902,13 @@ std::optional<std::string> attempt_reasoning_recovery(
                 res.cut >= x.reasoning_run_begin ? (res.cut - x.reasoning_run_begin) : 0;
             std::string outcome("skipped(");
             outcome.append(res.skip_reason).append(")");
-            emit_loop_log(x, hit.period, res.loop_start, res.cut, retained, res.bridge, outcome);
+            emit_loop_log(x, hit.period, res.loop_start, res.cut, retained, res.bridge,
+                          res.clamped, outcome);
         }
         return std::nullopt;
     }
-    return apply_recovery(x, hit, std::move(*res.plan), ctx, held_reasoning, deltas, monitor,
-                          idle_deadline);
+    return apply_recovery(x, hit, std::move(*res.plan), ctx, current_tok_idx, current_tok_deltas,
+                          held_reasoning, deltas, monitor, idle_deadline);
 }
 
 void pump(Exchange& x, const std::function<bool()>& is_gone,
@@ -749,10 +935,14 @@ void pump(Exchange& x, const std::function<bool()>& is_gone,
     std::vector<text::Delta> deltas;
     std::vector<text::Delta> tok_deltas;
     std::vector<HeldReasoningDelta> held_reasoning;
-    LoopMonitor monitor;
+    LoopMonitor monitor(recovery.thinking_loop_ngram_tokens);
     bool saw_end = false;
     bool prev_in_reasoning = false;
     bool reasoning_suspected = false;
+    bool budget_close_tried = false;
+    const bool can_rebase_reasoning = recovery.policy == ReasoningLoopPolicy::recover ||
+                                      recovery.thinking_max_tokens > 0 ||
+                                      recovery.effective_answer_reserve > 0;
 
     for (;;) {
         const auto deadline = std::min(total_deadline, idle_deadline);
@@ -812,7 +1002,7 @@ void pump(Exchange& x, const std::function<bool()>& is_gone,
                 continue;
             }
 
-            if (recovery.policy == ReasoningLoopPolicy::recover && !x.saw_pre_recovery_output) {
+            if (can_rebase_reasoning && !x.saw_pre_recovery_output) {
                 x.pre_content_tokens.push_back(tok);
                 if (is_reasoning_tok && !prev_in_reasoning) {
                     x.reasoning_run_begin = x.pre_content_tokens.size() - 1;
@@ -837,7 +1027,8 @@ void pump(Exchange& x, const std::function<bool()>& is_gone,
             if (hit.has_value()) {
                 if (hit->kind == LoopKind::reasoning) {
                     rebased_clean_reasoning = attempt_reasoning_recovery(
-                        x, *hit, recovery, saw_end, held_reasoning, deltas, monitor, idle_deadline);
+                        x, *hit, recovery, saw_end, tok_idx, tok_deltas, held_reasoning, deltas,
+                        monitor, idle_deadline);
                     if (rebased_clean_reasoning.has_value()) {
                         reasoning_suspected = false;
                         prev_in_reasoning = false;
@@ -847,6 +1038,39 @@ void pump(Exchange& x, const std::function<bool()>& is_gone,
                 x.job->cancel();
                 x.failure = hit->kind == LoopKind::reasoning ? "reasoning_loop" : "repetition_loop";
                 return;
+            }
+
+            if (!budget_close_tried && !x.saw_pre_recovery_output && x.parser.in_reasoning() &&
+                !x.parser.content_emitted() && x.parser.tool_call_count() == 0 &&
+                !x.parser.finished()) {
+                const int reasoning_toks = x.total_reasoning_tokens();
+                const int64_t remaining_req =
+                    static_cast<int64_t>(x.job->max_new_tokens) -
+                    static_cast<int64_t>(x.total_completion_tokens());
+                const bool hit_max_think =
+                    recovery.thinking_max_tokens > 0 &&
+                    reasoning_toks >= recovery.thinking_max_tokens;
+                const bool hit_reserve =
+                    recovery.effective_answer_reserve > 0 &&
+                    remaining_req <= static_cast<int64_t>(recovery.effective_answer_reserve);
+                if (hit_max_think || hit_reserve) {
+                    budget_close_tried = true;
+                    const std::string_view reason =
+                        hit_max_think ? "thinking_max_tokens" : "answer_reserve";
+                    log::info("thinking_budget_close id=" + x.job->id +
+                              " reasoning_tokens=" + std::to_string(reasoning_toks) +
+                              " remaining=" + std::to_string(remaining_req) +
+                              " reason=" + std::string(reason));
+                    const LoopHit budget_hit{LoopKind::budget, 0, 0, 0, 0, false};
+                    rebased_clean_reasoning = attempt_reasoning_recovery(
+                        x, budget_hit, recovery, saw_end, tok_idx, tok_deltas, held_reasoning,
+                        deltas, monitor, idle_deadline);
+                    if (rebased_clean_reasoning.has_value()) {
+                        reasoning_suspected = false;
+                        prev_in_reasoning = false;
+                        break;
+                    }
+                }
             }
 
             if (track_suspicion && is_reasoning_tok && !has_non_reasoning_delta) {
@@ -922,7 +1146,11 @@ void pump(Exchange& x, const std::function<bool()>& is_gone,
     }
     if (x.recovered) {
         if (!x.failure.has_value()) {
-            record_terminal_outcome(x, recovery.counters.recovered, "recovered");
+            if (x.recovery.budget_close && !x.recovery.terminal_logged) {
+                recovery.counters.budget_closed.fetch_add(1, std::memory_order_relaxed);
+            }
+            record_terminal_outcome(x, recovery.counters.recovered,
+                                    x.recovery.budget_close ? "budget_close" : "recovered");
         } else {
             record_relapse(x, recovery, "failure");
         }
@@ -977,6 +1205,21 @@ void log_disconnect(const Exchange& x) {
     log::emit("cancel", fields);
 }
 
+int validate_thinking_loop_ngram(int value) {
+    if (value != 0 &&
+        (value < k_min_thinking_loop_ngram_tokens || value > k_max_thinking_loop_ngram_tokens)) {
+        throw std::invalid_argument("thinking_loop_ngram_tokens must be 0 or in [8, 128]");
+    }
+    return value;
+}
+
+int validate_non_negative_option(int value, const char* name) {
+    if (value < 0) {
+        throw std::invalid_argument(std::string(name) + " must be >= 0");
+    }
+    return value;
+}
+
 }
 
 std::optional<ReasoningLoopPolicy> parse_reasoning_loop_policy(std::string_view raw) {
@@ -991,6 +1234,34 @@ std::optional<LoopRecoveryBridge> parse_loop_recovery_bridge(std::string_view ra
     if (lower == "adaptive") return LoopRecoveryBridge::adaptive;
     if (lower == "none") return LoopRecoveryBridge::none;
     return std::nullopt;
+}
+
+std::optional<int> parse_thinking_loop_guard(std::string_view raw) {
+    const std::string_view trimmed = parse::trim_ascii(raw);
+    if (trimmed.empty()) return std::nullopt;
+    const std::string lower = parse::ascii_lower(trimmed);
+    if (lower == "off" || lower == "false") return 0;
+    if (lower == "on" || lower == "true") return k_default_thinking_loop_ngram_tokens;
+    int parsed = 0;
+    const char* end = trimmed.data() + trimmed.size();
+    const auto [stop, err] = std::from_chars(trimmed.data(), end, parsed);
+    if (err != std::errc{} || stop != end) return std::nullopt;
+    if (parsed == 0) return 0;
+    if (parsed < k_min_thinking_loop_ngram_tokens || parsed > k_max_thinking_loop_ngram_tokens) {
+        return std::nullopt;
+    }
+    return parsed;
+}
+
+int effective_thinking_answer_reserve(int max_new_tokens, int reserve_tokens,
+                                      bool has_tools) noexcept {
+    if (reserve_tokens <= 0 || max_new_tokens < 8) return 0;
+    const int target_reserve =
+        has_tools ? std::max(reserve_tokens,
+                             std::min(max_new_tokens / 3, k_tool_thinking_answer_reserve_tokens))
+                  : reserve_tokens;
+    const int min_res = std::min(64, max_new_tokens / 2);
+    return std::min({target_reserve, max_new_tokens - 1, std::max(min_res, max_new_tokens / 3)});
 }
 
 bool should_skip_system_patch(const httplib::Request& req) {
@@ -1013,6 +1284,10 @@ ChatService::ChatService(Engine& engine, const text::ChatFormat& fmt, ServerOpti
       loop_policy_(options.reasoning_loop_policy),
       loop_bridge_(options.loop_recovery_bridge),
       max_loop_recovery_replay_tokens_(std::max(0, options.max_loop_recovery_replay_tokens)),
+      thinking_loop_ngram_tokens_(validate_thinking_loop_ngram(options.thinking_loop_ngram_tokens)),
+      thinking_max_tokens_(validate_non_negative_option(options.thinking_max_tokens, "thinking_max_tokens")),
+      thinking_answer_reserve_tokens_(validate_non_negative_option(
+          options.thinking_answer_reserve_tokens, "thinking_answer_reserve_tokens")),
       close_thinking_ids_(fmt.close_thinking_ids()),
       close_thinking_token_(fmt.close_thinking_token()),
       bridge_en_ids_(fmt.tokenizer().encode(k_bridge_en, false)),
@@ -1034,7 +1309,8 @@ ChatService::~ChatService() { close(); }
 
 void ChatService::close() { scheduler_.close(); }
 
-RecoveryContext ChatService::recovery_context(std::function<void(const std::string&)> on_rebase) {
+RecoveryContext ChatService::recovery_context(int max_new_tokens, bool has_tools,
+                                              std::function<void(const std::string&)> on_rebase) {
     return RecoveryContext{
         .fmt = fmt_,
         .policy = loop_policy_,
@@ -1047,6 +1323,10 @@ RecoveryContext ChatService::recovery_context(std::function<void(const std::stri
         .max_replay_tokens = max_loop_recovery_replay_tokens_,
         .counters = loop_stats_,
         .on_rebase_reasoning = std::move(on_rebase),
+        .thinking_loop_ngram_tokens = thinking_loop_ngram_tokens_,
+        .thinking_max_tokens = thinking_max_tokens_,
+        .effective_answer_reserve = effective_thinking_answer_reserve(
+            max_new_tokens, thinking_answer_reserve_tokens_, has_tools),
     };
 }
 
@@ -1121,8 +1401,12 @@ Json ChatService::live_stats_json() const {
     out["loop_recovery"] = Json{
         {"policy", name_of(loop_policy_)},
         {"bridge", name_of(loop_bridge_)},
+        {"loop_guard_ngram", thinking_loop_ngram_tokens_},
+        {"thinking_max_tokens", thinking_max_tokens_},
+        {"thinking_answer_reserve", thinking_answer_reserve_tokens_},
         {"attempted", loop_stats_.attempted.load(std::memory_order_relaxed)},
         {"recovered", loop_stats_.recovered.load(std::memory_order_relaxed)},
+        {"budget_closed", loop_stats_.budget_closed.load(std::memory_order_relaxed)},
         {"relapsed", loop_stats_.relapsed.load(std::memory_order_relaxed)},
         {"abandoned", loop_stats_.abandoned.load(std::memory_order_relaxed)},
         {"skipped", loop_stats_.skipped.load(std::memory_order_relaxed)},
@@ -1186,10 +1470,10 @@ void ChatService::complete(const httplib::Request& req, httplib::Response& res, 
     text::StreamParser parser = fmt_.parser(request.prefill_ids, stream_opts);
     auto x = std::make_shared<Exchange>(std::move(job), std::move(parser),
                                         std::move(request.prefill_ids), std::move(stream_opts),
-                                        request.stream, request.include_usage);
+                                        request.stream, request.include_usage, request.has_tools);
 
     if (!x->stream) {
-        RecoveryContext rec = recovery_context();
+        RecoveryContext rec = recovery_context(x->job->max_new_tokens, x->has_tools);
         try {
             pump(*x, [&req] { return req.is_connection_closed(); }, [](std::vector<text::Delta>&) {},
                  request_timeout_s_, decode_idle_timeout_s_, rec);
@@ -1235,7 +1519,7 @@ void ChatService::complete(const httplib::Request& req, httplib::Response& res, 
                 }
                 Exchange& ex = *state->x;
                 SseTransport transport(sink, state->cancelled);
-                RecoveryContext rec = recovery_context();
+                RecoveryContext rec = recovery_context(ex.job->max_new_tokens, ex.has_tools);
                 try {
                     transport.write(sse_frame(dump(chunk_json(
                         ex.job->id, ex.created, model_id_, Json{{"role", "assistant"}, {"content", ""}},
@@ -1392,10 +1676,10 @@ void ChatService::complete_anthropic(const httplib::Request& req, httplib::Respo
     text::StreamParser parser = fmt_.parser(request.prefill_ids, stream_opts);
     auto x = std::make_shared<Exchange>(std::move(job), std::move(parser),
                                         std::move(request.prefill_ids), std::move(stream_opts),
-                                        request.stream, false);
+                                        request.stream, false, request.has_tools);
 
     if (!x->stream) {
-        RecoveryContext rec = recovery_context();
+        RecoveryContext rec = recovery_context(x->job->max_new_tokens, x->has_tools);
         try {
             pump(*x, [&req] { return req.is_connection_closed(); }, [](std::vector<text::Delta>&) {},
                  request_timeout_s_, decode_idle_timeout_s_, rec);
@@ -1442,7 +1726,7 @@ void ChatService::complete_anthropic(const httplib::Request& req, httplib::Respo
                 SseTransport transport(sink, state->cancelled, k_anthropic_heartbeat);
                 AnthropicStreamWriter writer(
                     msg_id, model_id_, [&](std::string_view frame) { transport.write(frame); });
-                RecoveryContext rec = recovery_context();
+                RecoveryContext rec = recovery_context(ex.job->max_new_tokens, ex.has_tools);
                 try {
                     writer.start(static_cast<int>(ex.job->prompt_ids.size()));
                     pump(ex, [&] { return transport.poll(); },
@@ -1609,10 +1893,10 @@ void ChatService::complete_responses(const httplib::Request& req, httplib::Respo
     text::StreamParser parser = fmt_.parser(request.prefill_ids, stream_opts);
     auto x = std::make_shared<Exchange>(std::move(job), std::move(parser),
                                         std::move(request.prefill_ids), std::move(stream_opts),
-                                        request.stream, false);
+                                        request.stream, false, request.has_tools);
 
     if (!x->stream) {
-        RecoveryContext rec = recovery_context();
+        RecoveryContext rec = recovery_context(x->job->max_new_tokens, x->has_tools);
         try {
             pump(*x, [&req] { return req.is_connection_closed(); }, [](std::vector<text::Delta>&) {},
                  request_timeout_s_, decode_idle_timeout_s_, rec);
@@ -1662,6 +1946,7 @@ void ChatService::complete_responses(const httplib::Request& req, httplib::Respo
                 ResponsesReply reply(resp_id, model_id_, ex.created, *shared_tr, true,
                                      [&](std::string_view frame) { transport.write(frame); });
                 RecoveryContext rec = recovery_context(
+                    ex.job->max_new_tokens, ex.has_tools,
                     [&](const std::string& clean) { reply.replace_reasoning(clean); });
                 try {
                     reply.start();

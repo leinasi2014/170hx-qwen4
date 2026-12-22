@@ -44,6 +44,7 @@ struct ChatRequest {
     Sampling sampling{};
     std::vector<std::string> stop;
     text::ToolParamTypes tool_param_types;
+    bool has_tools = false;
     bool stream = false;
     bool include_usage = false;
 };

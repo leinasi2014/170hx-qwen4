@@ -98,10 +98,13 @@ int serve(int argc, char** argv) {
     std::string append_system_file;
     std::string on_reasoning_loop = "recover";
     std::string loop_recovery_bridge = "adaptive";
+    std::string thinking_loop_guard = std::to_string(serve::k_default_thinking_loop_ngram_tokens);
     std::string log_level = "INFO";
     int port = 8003;
     int max_queue = 4;
     int max_model_len = 0;
+    int thinking_max_tokens = serve::k_default_thinking_max_tokens;
+    int thinking_answer_reserve = serve::k_default_thinking_answer_reserve_tokens;
     double request_timeout_s = 0.0;
     double decode_idle_timeout_s = 0.0;
     int image_max_tokens = 4096;
@@ -134,6 +137,15 @@ int serve(int argc, char** argv) {
     ap.option("--loop-recovery-bridge", "MODE",
               "recovery bridge mode: adaptive or none (default: adaptive; env: SEPPIA_LOOP_RECOVERY_BRIDGE)",
               &loop_recovery_bridge);
+    ap.option("--thinking-loop-guard", "MODE",
+              "thinking N-gram loop guard: off, on (32), 0, or [8, 128] (default: 32; env: SEPPIA_THINKING_LOOP_GUARD)",
+              &thinking_loop_guard);
+    ap.option("--thinking-max-tokens", "N",
+              "max thinking tokens before surgical close (default: 49152, 0 = unlimited; env: SEPPIA_THINKING_MAX_TOKENS)",
+              &thinking_max_tokens);
+    ap.option("--thinking-answer-reserve", "N",
+              "tokens reserved for final answer when thinking; auto-bumped to 1024 with tools (default: 512, 0 = off; env: SEPPIA_THINKING_ANSWER_RESERVE)",
+              &thinking_answer_reserve);
     ap.option("--log-level", "LEVEL", "TRACE, DEBUG, INFO, WARN, ERROR, OFF (default: INFO)", &log_level);
     ap.flag("--no-banner", "suppress startup banner", &no_banner);
     ap.option("--temperature", "F", "default sampling temperature [0, 2]", &temperature);
@@ -158,6 +170,37 @@ int serve(int argc, char** argv) {
         const std::string_view env_val = parse::trim_ascii(env_raw);
         if (!env_val.empty()) loop_recovery_bridge = std::string(env_val);
     }
+    if (!ap.given("--thinking-loop-guard")) {
+        const std::string env_raw = env::str("SEPPIA_THINKING_LOOP_GUARD");
+        const std::string_view env_val = parse::trim_ascii(env_raw);
+        if (!env_val.empty()) thinking_loop_guard = std::string(env_val);
+    }
+    if (!ap.given("--thinking-max-tokens")) {
+        const std::string env_raw = env::str("SEPPIA_THINKING_MAX_TOKENS");
+        const std::string_view env_val = parse::trim_ascii(env_raw);
+        if (!env_val.empty()) {
+            try {
+                thinking_max_tokens =
+                    parse::number<int>("SEPPIA_THINKING_MAX_TOKENS", env_raw, env_val);
+            } catch (const std::invalid_argument& e) {
+                std::cerr << "seppia serve: error: " << e.what() << "\n";
+                return 2;
+            }
+        }
+    }
+    if (!ap.given("--thinking-answer-reserve")) {
+        const std::string env_raw = env::str("SEPPIA_THINKING_ANSWER_RESERVE");
+        const std::string_view env_val = parse::trim_ascii(env_raw);
+        if (!env_val.empty()) {
+            try {
+                thinking_answer_reserve =
+                    parse::number<int>("SEPPIA_THINKING_ANSWER_RESERVE", env_raw, env_val);
+            } catch (const std::invalid_argument& e) {
+                std::cerr << "seppia serve: error: " << e.what() << "\n";
+                return 2;
+            }
+        }
+    }
 
     const auto parsed_loop_policy = serve::parse_reasoning_loop_policy(on_reasoning_loop);
     if (!parsed_loop_policy.has_value()) {
@@ -169,6 +212,20 @@ int serve(int argc, char** argv) {
     if (!parsed_loop_bridge.has_value()) {
         std::cerr << "seppia serve: error: unknown --loop-recovery-bridge '" << loop_recovery_bridge
                   << "' (expected adaptive or none)\n";
+        return 2;
+    }
+    const auto parsed_loop_guard = serve::parse_thinking_loop_guard(thinking_loop_guard);
+    if (!parsed_loop_guard.has_value()) {
+        std::cerr << "seppia serve: error: invalid --thinking-loop-guard '" << thinking_loop_guard
+                  << "' (expected off, on, 0, or [8, 128])\n";
+        return 2;
+    }
+    if (thinking_max_tokens < 0) {
+        std::cerr << "seppia serve: error: --thinking-max-tokens must be >= 0\n";
+        return 2;
+    }
+    if (thinking_answer_reserve < 0) {
+        std::cerr << "seppia serve: error: --thinking-answer-reserve must be >= 0\n";
         return 2;
     }
 
@@ -249,11 +306,20 @@ int serve(int argc, char** argv) {
         srv_opts.decode_idle_timeout_s = decode_idle_timeout_s;
         srv_opts.reasoning_loop_policy = *parsed_loop_policy;
         srv_opts.loop_recovery_bridge = *parsed_loop_bridge;
+        srv_opts.thinking_loop_ngram_tokens = *parsed_loop_guard;
+        srv_opts.thinking_max_tokens = thinking_max_tokens;
+        srv_opts.thinking_answer_reserve_tokens = thinking_answer_reserve;
         const auto close_ids = fmt.close_thinking_ids();
         log::info("serve: on_reasoning_loop=" +
                   std::string(serve::name_of(srv_opts.reasoning_loop_policy)) +
                   " loop_recovery_bridge=" +
                   std::string(serve::name_of(srv_opts.loop_recovery_bridge)) +
+                  " thinking_loop_guard=" +
+                  std::to_string(srv_opts.thinking_loop_ngram_tokens) +
+                  " thinking_max_tokens=" +
+                  std::to_string(srv_opts.thinking_max_tokens) +
+                  " thinking_answer_reserve=" +
+                  std::to_string(srv_opts.thinking_answer_reserve_tokens) +
                   " close_thinking_tokens=" + std::to_string(close_ids.size()) +
                   " close_thinking_source=" +
                   (fmt.close_thinking_from_template() ? "template" : "fallback"));
