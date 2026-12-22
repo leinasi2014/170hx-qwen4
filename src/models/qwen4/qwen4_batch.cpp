@@ -238,6 +238,8 @@ void Qwen4Runtime::reset_slot(int slot) {
     sl.ckpt_rope_pos_delta = 0;
     sl.ckpt_meta_dirty = false;
     sl.has_first_logits = false;
+    sl.suffix.reset();
+    sl.suffix_aimd.reset();
     sl.prefill.clear();
     sl.decode.clear();
 
@@ -339,6 +341,7 @@ void Qwen4Runtime::save_slot_checkpoint(int slot) {
     sl.ckpt_pos = sl.cur_pos;
     sl.ckpt_rope_pos_delta = sl.rope_pos_delta;
     sl.ckpt_meta_dirty = false;
+    sl.suffix.save_checkpoint();
     if (slot == 0) {
         sync_slot0_to_legacy();
     }
@@ -429,6 +432,8 @@ void Qwen4Runtime::restore_slot_checkpoint(int slot) {
         sl.ckpt_rope_pos_delta = meta.rope_pos_delta;
         sl.ckpt_meta_dirty = false;
         if (slot == 0) state_->ckpt_meta_dirty = false;
+        sl.suffix.reset();
+        sl.suffix.save_checkpoint();
     }
 
     sl.token_history = sl.ckpt_token_history;
@@ -438,6 +443,8 @@ void Qwen4Runtime::restore_slot_checkpoint(int slot) {
     sl.sealed_blocks = sealed_blocks_at(sl.cur_pos);
     sl.rope_pos_delta = sl.ckpt_rope_pos_delta;
     sl.has_first_logits = (sl.first_logits_dev != nullptr && sl.ckpt_logits != nullptr);
+    sl.suffix.restore_checkpoint();
+    sl.suffix_aimd.reset();
     sl.prefill.clear();
     sl.decode.clear();
 
@@ -514,6 +521,12 @@ void Qwen4Runtime::clone_slot_checkpoint(int src_slot, int dst_slot, int prefix_
     dst_sl.ckpt_meta_dirty = src_sl.ckpt_meta_dirty;
 
     restore_slot_checkpoint(dst_slot);
+    dst_sl.suffix.reset();
+    if (!dst_sl.token_history.empty()) {
+        dst_sl.suffix.append(0, dst_sl.token_history);
+    }
+    dst_sl.suffix.save_checkpoint();
+    dst_sl.suffix_aimd.reset();
 }
 
 void Qwen4Runtime::clone_slot_live(int src_slot, int dst_slot, int prefix_tokens) {
@@ -619,6 +632,11 @@ void Qwen4Runtime::clone_slot_live(int src_slot, int dst_slot, int prefix_tokens
             : std::min(src_sl.sealed_blocks, sealed_blocks_at(prefix_tokens));
     dst_sl.rope_pos_delta = src_sl.rope_pos_delta;
     dst_sl.has_first_logits = (prefix_tokens == src_sl.cur_pos) && src_sl.has_first_logits;
+    dst_sl.suffix.reset();
+    if (!dst_sl.token_history.empty()) {
+        dst_sl.suffix.append(0, dst_sl.token_history);
+    }
+    dst_sl.suffix_aimd.reset();
     dst_sl.prefill.clear();
     dst_sl.decode.clear();
 
@@ -717,13 +735,19 @@ void Qwen4Runtime::begin_slot_prefill(int slot, const PrefillRequest& req,
     if (req.start_pos < static_cast<int>(sl.token_history.size())) {
         sl.token_history.resize(static_cast<std::size_t>(req.start_pos));
         rebuild_prev_from_history(sl.token_history, sl.prev_tokens, sl.prev_tokens_len);
+        sl.suffix.truncate(req.start_pos);
+        sl.suffix_aimd.reset();
     } else if (req.start_pos == 0) {
         sl.token_history.clear();
         sl.prev_tokens = {-1, -1};
         sl.prev_tokens_len = 0;
+        sl.suffix.reset();
+        sl.suffix_aimd.reset();
     }
     if (req.start_pos < sl.cur_pos) {
         sl.sealed_blocks = std::min(sl.sealed_blocks, sealed_blocks_at(req.start_pos));
+        sl.suffix.truncate(req.start_pos);
+        sl.suffix_aimd.reset();
     }
     sl.cur_pos = req.start_pos;
 
@@ -830,31 +854,57 @@ PrefillSliceStatus Qwen4Runtime::advance_slot_prefill(int slot, int max_slice_to
     const int hc_count = model_.hc_count > 0 ? model_.hc_count : k_hc_count;
     const int hc_dim = hc_count * hidden;
     const int ple_layer = state_->has_ple ? model_.ple_layer_idx : -1;
-    const bool use_prefill_ple_buf =
-        state_->has_ple && state_->prefill_ple_max_stage_tokens > 0 &&
-        static_cast<bool>(state_->front().prefill_ple_dev_raw);
-
-    auto stage_ple_for = [&](int offset) {
-        const int cur_n = std::min(chunk_cap, target_end - offset);
-        const std::span<const int32_t> cur_toks(ps.tokens.data() + offset,
-                                                static_cast<std::size_t>(cur_n));
-        const int n_prev = std::max(0, weights_->ple_table.params().ngram_size - 1);
-        const std::span<const int32_t> prev_span = slot_ple_prev_span(sl, n_prev);
-        stage_ple_prefill_async(cur_toks, prev_span);
-        if (offset + cur_n < total) {
-            const int next_n = std::min(chunk_cap, total - (offset + cur_n));
-            const std::span<const int32_t> next_toks(ps.tokens.data() + offset + cur_n,
-                                                     static_cast<std::size_t>(next_n));
-            const int next_prev = std::min(n_prev, cur_n);
-            const std::span<const int32_t> next_prev_span(
-                next_prev > 0 ? (cur_toks.data() + (cur_n - next_prev)) : nullptr,
-                static_cast<std::size_t>(next_prev));
-            pretouch_ple_async(next_toks, next_prev_span);
+    struct SlotPlePrefetchGuard {
+        PlePrefetchWorker* worker = nullptr;
+        ~SlotPlePrefetchGuard() noexcept {
+            if (worker != nullptr) worker->cancel_noexcept();
         }
     };
+    SlotPlePrefetchGuard prefetch_guard{&state_->ple_prefetch};
+    const int slice_total = target_end - ps.cursor;
+    const bool use_direct_uva =
+        state_->has_ple && has_ple_uva() && slice_total < k_ple_uva_prefill_direct_max;
+    const bool use_prefill_ple_buf =
+        state_->has_ple && !use_direct_uva && state_->prefill_ple_max_stage_tokens > 0 &&
+        static_cast<bool>(state_->front().prefill_ple_dev_raw[0]) &&
+        static_cast<bool>(state_->front().prefill_ple_dev_raw[1]);
+    const int ple_n_prev =
+        state_->has_ple ? std::max(0, weights_->ple_table.params().ngram_size - 1) : 0;
+
+    auto build_slot_prev_after =
+        [&](std::span<const int32_t> added,
+            std::array<int32_t, k_max_ple_ngram>& buf) -> std::span<const int32_t> {
+        if (ple_n_prev <= 0) return {};
+        const std::span<const int32_t> base = slot_ple_prev_span(sl, ple_n_prev);
+        const int base_len = static_cast<int>(base.size());
+        const int add_len = static_cast<int>(added.size());
+        const int take_add = std::min(ple_n_prev, add_len);
+        const int take_base = std::min(ple_n_prev - take_add, base_len);
+        int out_n = 0;
+        for (int i = 0; i < take_base; ++i) {
+            buf[static_cast<std::size_t>(out_n++)] =
+                base[static_cast<std::size_t>(base_len - take_base + i)];
+        }
+        for (int i = 0; i < take_add; ++i) {
+            buf[static_cast<std::size_t>(out_n++)] =
+                added[static_cast<std::size_t>(add_len - take_add + i)];
+        }
+        return std::span<const int32_t>(buf.data(), static_cast<std::size_t>(out_n));
+    };
+
+    int cur_ple_slot = 0;
+    bool cur_ple_submitted = false;
+    bool next_ple_submitted = false;
+    if (use_prefill_ple_buf && ps.cursor < target_end) {
+        const int first_n = std::min(chunk_cap, target_end - ps.cursor);
+        std::array<int32_t, k_max_ple_ngram> p0{};
+        submit_ple_prefetch(
+            0, std::span<const int32_t>(ps.tokens.data() + ps.cursor, static_cast<std::size_t>(first_n)),
+            build_slot_prev_after({}, p0));
+        cur_ple_submitted = true;
+    }
 
     int processed = 0;
-    bool ple_staged_for_cur = false;
     while (ps.cursor < target_end) {
         if (cancel.is_requested()) {
             if (slot == 0) sync_slot0_to_legacy();
@@ -872,9 +922,36 @@ PrefillSliceStatus Qwen4Runtime::advance_slot_prefill(int slot, int max_slice_to
                 : std::span<const int32_t>(ps.sanitized_tokens.data() + done,
                                            static_cast<std::size_t>(n));
 
-        if (state_->has_ple && ple_layer == 0 && !ple_staged_for_cur) {
-            stage_ple_for(done);
-            ple_staged_for_cur = true;
+        next_ple_submitted = false;
+        bool cur_ple_h2d_done = false;
+        auto prepare_staged_ple_for_chunk = [&] {
+            if (!state_->has_ple || use_direct_uva || cur_ple_h2d_done) return;
+            cur_ple_h2d_done = true;
+            if (use_prefill_ple_buf) {
+                if (!cur_ple_submitted) {
+                    std::array<int32_t, k_max_ple_ngram> pcur{};
+                    submit_ple_prefetch(cur_ple_slot, chunk_toks, build_slot_prev_after({}, pcur));
+                    cur_ple_submitted = true;
+                }
+                finish_ple_prefetch_h2d(cur_ple_slot, n);
+                if (done + n < target_end && !cancel.is_requested()) {
+                    const int next_n = std::min(chunk_cap, target_end - (done + n));
+                    std::array<int32_t, k_max_ple_ngram> pnext{};
+                    submit_ple_prefetch(
+                        cur_ple_slot ^ 1,
+                        std::span<const int32_t>(ps.tokens.data() + done + n,
+                                                 static_cast<std::size_t>(next_n)),
+                        build_slot_prev_after(chunk_toks, pnext));
+                    next_ple_submitted = true;
+                }
+            } else {
+                std::array<int32_t, k_max_ple_ngram> pcur{};
+                stage_ple_async(chunk_toks, build_slot_prev_after({}, pcur));
+            }
+        };
+
+        if (state_->has_ple && !use_direct_uva && ple_layer == 0) {
+            prepare_staged_ple_for_chunk();
         }
 
         if (is_tp()) {
@@ -998,6 +1075,8 @@ PrefillSliceStatus Qwen4Runtime::advance_slot_prefill(int slot, int max_slice_to
             std::array<bool, k_max_stages> hc_q8_valid{};
 
             auto run_tp_range = [&](int l_begin, int l_end) {
+                const int pslot = use_prefill_ple_buf ? cur_ple_slot : -1;
+                const auto psu = static_cast<std::size_t>(cur_ple_slot);
                 tp_pool_.run_all(tp, [&](int r) {
                     const auto ru = static_cast<std::size_t>(r);
                     StageState& st = state_->stages[ru];
@@ -1007,11 +1086,11 @@ PrefillSliceStatus Qwen4Runtime::advance_slot_prefill(int slot, int max_slice_to
                                   hc_q8_valid[ru], next_layer_norm_w(st, il, l_end, false), false,
                                   pos0, nullptr, ps.has_images ? mropes[ru].data : nullptr, true,
                                   false, false, (r == 0 && ps.record_taps) ? taps0.data : nullptr,
-                                  0, 1, 1, slot, use_prefill_ple_buf);
+                                  0, 1, 1, slot, pslot);
                         if (state_->has_ple && il == ple_layer) {
-                            if (use_prefill_ple_buf && st.prefill_ple_dev_raw) {
-                                st.prefill_ple_consumed_event.record(st.stream.get());
-                                st.prefill_ple_dev_in_use = true;
+                            if (use_prefill_ple_buf && st.prefill_ple_dev_raw[psu]) {
+                                st.prefill_ple_consumed_event[psu].record(st.stream.get());
+                                st.prefill_ple_dev_in_use[psu] = true;
                             } else {
                                 st.ple_consumed_event.record(st.stream.get());
                                 st.ple_dev_in_use = true;
@@ -1022,11 +1101,12 @@ PrefillSliceStatus Qwen4Runtime::advance_slot_prefill(int slot, int max_slice_to
             };
 
             auto wait_ple_ready = [&] {
+                const auto psu = static_cast<std::size_t>(cur_ple_slot);
                 for (StageState& st : state_->stages) {
                     if (!st.front) continue;
                     const cuda::ScopedDevice guard(st.spec.device);
-                    if (use_prefill_ple_buf && st.prefill_ple_dev_raw) {
-                        st.prefill_ple_ready_event.wait(st.stream.get());
+                    if (use_prefill_ple_buf && st.prefill_ple_dev_raw[psu]) {
+                        st.prefill_ple_ready_event[psu].wait(st.stream.get());
                     } else {
                         st.ple_ready_event.wait(st.stream.get());
                     }
@@ -1035,10 +1115,7 @@ PrefillSliceStatus Qwen4Runtime::advance_slot_prefill(int slot, int max_slice_to
 
             if (state_->has_ple && ple_layer > 0) {
                 run_tp_range(0, ple_layer);
-                if (!ple_staged_for_cur) {
-                    stage_ple_for(done);
-                    ple_staged_for_cur = true;
-                }
+                prepare_staged_ple_for_chunk();
                 wait_ple_ready();
                 run_tp_range(ple_layer, model_.num_layers);
             } else {
@@ -1123,6 +1200,27 @@ PrefillSliceStatus Qwen4Runtime::advance_slot_prefill(int slot, int max_slice_to
                 auto taps = (st.head && ps.record_taps) ? c.alloc<uint16_t>(n, num_taps_ * hidden)
                                                         : nn::Tensor<uint16_t>{};
                 auto mrope_dev = ps.has_images ? c.alloc<int32_t>(n, 3) : nn::Tensor<int32_t>{};
+                nn::Tensor<int32_t> uva_tok_dev{};
+                nn::Tensor<int32_t> uva_prev_dev{};
+                if (st.front && use_direct_uva) {
+                    uva_tok_dev = c.alloc<int32_t>(n, 1);
+                    uva_prev_dev = c.alloc<int32_t>(k_max_ple_ngram, 1);
+                    wait_penalty_h2d_all();
+                    std::memcpy(state_->host_penalty_tokens_pinned, chunk_toks.data(),
+                                static_cast<std::size_t>(n) * sizeof(int32_t));
+                    std::array<int32_t, k_max_ple_ngram> pcur{};
+                    pack_ple_prev(state_->host_penalty_tokens_pinned + n, ple_n_prev,
+                                  build_slot_prev_after({}, pcur));
+                    CUDA_CHECK(cudaMemcpyAsync(uva_tok_dev.data, state_->host_penalty_tokens_pinned,
+                                               static_cast<std::size_t>(n) * sizeof(int32_t),
+                                               cudaMemcpyHostToDevice, stream));
+                    CUDA_CHECK(cudaMemcpyAsync(
+                        uva_prev_dev.data, state_->host_penalty_tokens_pinned + n,
+                        static_cast<std::size_t>(k_max_ple_ngram) * sizeof(int32_t),
+                        cudaMemcpyHostToDevice, stream));
+                    st.penalty_h2d_done.record(stream);
+                    st.penalty_h2d_in_flight = true;
+                }
                 if (ps.has_images) {
                     CUDA_CHECK(cudaMemcpyAsync(
                         mrope_dev.data, ps.mrope_thw.data() + static_cast<std::size_t>(pos0) * 3u,
@@ -1172,14 +1270,13 @@ PrefillSliceStatus Qwen4Runtime::advance_slot_prefill(int slot, int max_slice_to
 
                 bool hc_norm_valid = false;
                 bool hc_q8_valid = false;
+                const int pslot = use_prefill_ple_buf ? cur_ple_slot : -1;
+                const auto psu = static_cast<std::size_t>(cur_ple_slot);
                 for (int il = st.spec.layer_begin; il < st.spec.layer_end; ++il) {
-                    if (st.front && state_->has_ple && il == ple_layer) {
-                        if (ple_layer > 0 && !ple_staged_for_cur) {
-                            stage_ple_for(done);
-                            ple_staged_for_cur = true;
-                        }
-                        if (use_prefill_ple_buf && st.prefill_ple_dev_raw) {
-                            st.prefill_ple_ready_event.wait(stream);
+                    if (st.front && state_->has_ple && !use_direct_uva && il == ple_layer) {
+                        if (ple_layer > 0) prepare_staged_ple_for_chunk();
+                        if (use_prefill_ple_buf && st.prefill_ple_dev_raw[psu]) {
+                            st.prefill_ple_ready_event[psu].wait(stream);
                         } else {
                             st.ple_ready_event.wait(stream);
                         }
@@ -1188,11 +1285,12 @@ PrefillSliceStatus Qwen4Runtime::advance_slot_prefill(int slot, int max_slice_to
                               next_layer_norm_w(st, il, st.spec.layer_end, false), false, pos0,
                               nullptr, ps.has_images ? mrope_dev.data : nullptr, true, false, false,
                               (st.head && ps.record_taps) ? taps.data : nullptr, 0, 1, 1, slot,
-                              use_prefill_ple_buf);
-                    if (st.front && state_->has_ple && il == ple_layer) {
-                        if (use_prefill_ple_buf && st.prefill_ple_dev_raw) {
-                            st.prefill_ple_consumed_event.record(stream);
-                            st.prefill_ple_dev_in_use = true;
+                              pslot, use_direct_uva ? uva_tok_dev.data : nullptr,
+                              use_direct_uva ? uva_prev_dev.data : nullptr);
+                    if (st.front && state_->has_ple && !use_direct_uva && il == ple_layer) {
+                        if (use_prefill_ple_buf && st.prefill_ple_dev_raw[psu]) {
+                            st.prefill_ple_consumed_event[psu].record(stream);
+                            st.prefill_ple_dev_in_use[psu] = true;
                         } else {
                             st.ple_consumed_event.record(stream);
                             st.ple_dev_in_use = true;
@@ -1244,6 +1342,7 @@ PrefillSliceStatus Qwen4Runtime::advance_slot_prefill(int slot, int max_slice_to
 
         sl.token_history.insert(sl.token_history.end(), chunk_toks.begin(), chunk_toks.end());
         push_prev_tokens(sl.prev_tokens, sl.prev_tokens_len, chunk_toks);
+        sl.suffix.append(pos0, chunk_toks);
         ps.cursor += n;
         processed += n;
         sl.cur_pos = pos0 + n;
@@ -1254,10 +1353,9 @@ PrefillSliceStatus Qwen4Runtime::advance_slot_prefill(int slot, int max_slice_to
                 kv::k_seal_block_tokens;
             sl.sealed_blocks = std::max(sl.sealed_blocks, chunk_sealed);
         }
-        ple_staged_for_cur = false;
-        if (state_->has_ple && ps.cursor < target_end && !cancel.is_requested()) {
-            stage_ple_for(ps.cursor);
-            ple_staged_for_cur = true;
+        if (use_prefill_ple_buf) {
+            cur_ple_slot ^= 1;
+            cur_ple_submitted = next_ple_submitted;
         }
     }
 
@@ -1342,6 +1440,7 @@ SlotStepResult Qwen4Runtime::begin_slot_decode(int slot, int max_new_tokens,
     const kernels::head::Workspace hws{state_->head_scratch, state_->head_scratch_bytes,
                                        state_->head_counters, state_->head_counter_bytes};
 
+    wait_penalty_h2d_all();
     init_slot_penalty_state(*state_, sl, model_.vocab_size, dec.pen, prompt_ids, hs);
 
     const float* const src_logits =
@@ -1378,6 +1477,10 @@ SlotStepResult Qwen4Runtime::begin_slot_decode(int slot, int max_new_tokens,
     dec.pending_anchor = anchor;
     dec.pending_draft_count = 0;
     sl.has_first_logits = false;
+    {
+        const std::array<int32_t, 1> anchor_arr{anchor};
+        sl.suffix.append(sl.cur_pos, anchor_arr);
+    }
 
     res.tokens[0] = anchor;
     res.token_count = 1;
@@ -1485,6 +1588,130 @@ void Qwen4Runtime::step_decode_batch(std::span<const int> active_slots,
     const cuda::ScopedDevice head_guard(head.spec.device);
     const Stream hs = head.stream.get();
 
+    if (active_B == 1) {
+        const int slot = run_slots[0];
+        SlotState& sl = state_->slots[static_cast<std::size_t>(slot)];
+        SlotDecodeState& dec = sl.decode;
+        const bool is_forced =
+            static_cast<std::size_t>(dec.generated) < sl.prefill.sanitized_tokens.size();
+        const int rem_ctx = state_->max_ctx - sl.cur_pos;
+        const int rem_gen = dec.max_new_tokens - dec.generated;
+        const int wide_min = wide_verify_min_draft();
+        const int wide_cap = std::min({15, wide_verify_max_draft(), rem_ctx - 1, rem_gen - 1});
+        if (dec.use_spec && dec.drafter != nullptr && !is_forced && dec.samp.temperature <= 0.0f &&
+            wide_cap >= wide_min &&
+            can_wide_suffix_verify(dec.pen.active(), sl.rope_pos_delta != 0)) {
+            std::array<int32_t, 15> wide_buf{};
+            const int wide_k = draft::lookup_wide_suffix(
+                sl.suffix, sl.suffix_aimd, wide_cap,
+                std::span<int32_t>(wide_buf.data(), static_cast<std::size_t>(wide_cap)),
+                dec.samp.temperature);
+            if (wide_k >= wide_min) {
+                if (slot == 0) sync_slot0_to_legacy();
+                const int round_pos = sl.cur_pos;
+                const int wm = wide_k + 1;
+                std::array<int32_t, 16> wide_batch{};
+                std::array<int32_t, 16> wide_committed{};
+                wide_batch[0] = dec.pending_anchor;
+                for (int i = 0; i < wide_k; ++i) {
+                    wide_batch[static_cast<std::size_t>(i + 1)] =
+                        wide_buf[static_cast<std::size_t>(i)];
+                }
+                WideVerifyState ws{};
+                const WideVerifyResult wres = run_wide_suffix_verify(
+                    slot, std::span<const int32_t>(wide_batch.data(), static_cast<std::size_t>(wm)),
+                    round_pos, dec.drafter->has_taps() && num_taps_ > 0, ws);
+                const int w_acc = std::clamp(wres.accepted, 0, wide_k);
+                for (int i = 0; i < w_acc; ++i) {
+                    wide_committed[static_cast<std::size_t>(i)] =
+                        wide_buf[static_cast<std::size_t>(i)];
+                }
+                wide_committed[static_cast<std::size_t>(w_acc)] = wres.next_tok;
+
+                const int w_round_len = w_acc + 1;
+                bool w_stop = false;
+                int w_emit = 0;
+                for (int i = 0; i < w_round_len; ++i) {
+                    if (dec.generated + w_emit >= dec.max_new_tokens) break;
+                    ++w_emit;
+                    if (is_stop_token(wide_committed[static_cast<std::size_t>(i)], dec.stop_ids)) {
+                        w_stop = true;
+                        break;
+                    }
+                }
+                const int w_keep = std::max(0, w_emit - 1);
+                const int new_pos = round_pos + w_keep + 1;
+                const bool hit_len = (dec.generated + w_emit >= dec.max_new_tokens);
+                const bool hit_ctx =
+                    (round_pos + w_emit >= state_->max_ctx) || (new_pos >= state_->max_ctx);
+                const bool terminal = w_stop || hit_len || hit_ctx;
+
+                commit_wide_suffix_verify(ws, w_keep + 1);
+                sl.suffix_aimd.on_round(wide_k, w_acc);
+                const std::span<const int32_t> mat_span(wide_batch.data(),
+                                                        static_cast<std::size_t>(w_keep + 1));
+                sl.token_history.insert(sl.token_history.end(), mat_span.begin(), mat_span.end());
+                push_prev_tokens(sl.prev_tokens, sl.prev_tokens_len, mat_span);
+                const std::span<const int32_t> emit_span(wide_committed.data(),
+                                                         static_cast<std::size_t>(w_emit));
+                sl.suffix.append(round_pos + 1, emit_span);
+                sl.cur_pos = new_pos;
+                dec.generated += w_emit;
+
+                SlotStepResult& out_res = results[static_cast<std::size_t>(run_out_idx[0])];
+                out_res = SlotStepResult{};
+                for (int i = 0; i < w_emit; ++i) {
+                    out_res.tokens[static_cast<std::size_t>(i)] =
+                        wide_committed[static_cast<std::size_t>(i)];
+                }
+                out_res.token_count = w_emit;
+                out_res.draft_proposed = wide_k;
+                out_res.draft_accepted = w_acc;
+                out_res.rounds = 1;
+                out_res.new_pos = new_pos;
+                out_res.decode_graph_on = default_dec_graph_on;
+                out_res.spec_graph_on = default_spec_graph_on;
+                out_res.graph_off_reason = default_graph_reason;
+                out_res.drafter_synced = true;
+
+                if (terminal) {
+                    dec.drafter->finish_round_slot(
+                        slot,
+                        std::span<const int32_t>(wide_committed.data(),
+                                                 static_cast<std::size_t>(w_keep)),
+                        nullptr, wres.taps_dev, round_pos + 1, hs);
+                    dec.active = false;
+                    dec.finished = true;
+                    dec.has_pending_proposal = false;
+                    dec.drafter_synced = true;
+                    out_res.finished = true;
+                    out_res.finish = finish_reason_of(false, w_stop, hit_len, false);
+                } else {
+                    dec.pending_anchor = wres.next_tok;
+                    const uint64_t draft_seed =
+                        dec.rng.seed + static_cast<uint64_t>(dec.pending_draft_count++);
+                    if (w_acc > k_max_decode_m) {
+                        dec.drafter->finish_round_slot(
+                            slot,
+                            std::span<const int32_t>(wide_committed.data(),
+                                                     static_cast<std::size_t>(w_acc)),
+                            nullptr, wres.taps_dev, round_pos + 1, hs);
+                        dec.pending_prop = dec.drafter->propose_slot(
+                            slot, wres.next_tok, new_pos, dec.samp.temperature, draft_seed, hs);
+                    } else {
+                        dec.pending_prop = dec.drafter->advance_slot(
+                            slot, emit_span, nullptr, wres.taps_dev, round_pos + 1,
+                            dec.samp.temperature, draft_seed, hs);
+                    }
+                    dec.has_pending_proposal = true;
+                    out_res.finished = false;
+                }
+                if (slot == 0) sync_slot0_to_legacy();
+                return;
+            }
+        }
+    }
+
     const int b_bucket = bucket_batch_size(active_B);
     const int draft_cap = batch_draft_cap(b_bucket);
 
@@ -1575,6 +1802,49 @@ void Qwen4Runtime::step_decode_batch(std::span<const int> active_slots,
     const bool spec_batch = any_k_draft;
     const int m_stride =
         active_B == 1 ? (k_draft_arr[0] + 1) : bucket_m_stride(max_slot_m);
+    const int m_total = use_single_slot0 ? m_stride : (b_bucket * m_stride);
+
+    HeadMode batch_head_mode = HeadMode::full_logits;
+    int batch_top_k = 0;
+    if (!is_sharded_head()) {
+        bool all_eligible = true;
+        bool all_greedy = true;
+        int max_k_req = 1;
+        for (int b = 0; b < active_B; ++b) {
+            const auto bu = static_cast<std::size_t>(b);
+            const SlotState& sl = state_->slots[static_cast<std::size_t>(run_slots[bu])];
+            const SlotDecodeState& dec = sl.decode;
+            const bool is_forced =
+                static_cast<std::size_t>(dec.generated) < sl.prefill.sanitized_tokens.size();
+            if (is_forced || dec.pen.active()) {
+                all_eligible = false;
+                break;
+            }
+            if (k_draft_arr[bu] > 0 && dec.pending_prop.mode != draft::Mode::greedy_only) {
+                all_eligible = false;
+                break;
+            }
+            const bool lane_greedy = (dec.samp.temperature <= 0.0f || dec.samp.top_k == 1);
+            if (!lane_greedy) {
+                all_greedy = false;
+                if (dec.samp.top_k < 1 || dec.samp.top_k > kernels::head::pruned::k_max_top_k) {
+                    all_eligible = false;
+                    break;
+                }
+                max_k_req = std::max(max_k_req, dec.samp.top_k);
+            }
+        }
+        if (all_eligible) {
+            const HeadMode cand =
+                select_unsharded_head_mode(m_total, all_greedy, max_k_req, false);
+            if (cand == HeadMode::pruned_argmax || cand == HeadMode::fused_argmax) {
+                batch_head_mode = cand;
+            } else if (cand == HeadMode::pruned_topk) {
+                batch_head_mode = HeadMode::pruned_topk;
+                batch_top_k = max_k_req;
+            }
+        }
+    }
 
     bool step_dec_graph_on = graphs_enabled_;
     bool step_spec_graph_on = graphs_enabled_;
@@ -1585,7 +1855,8 @@ void Qwen4Runtime::step_decode_batch(std::span<const int> active_slots,
         set_inputs(std::span<const int32_t>(lane_tokens[0].data(),
                                             static_cast<std::size_t>(m_stride)),
                    round_pos_arr[0]);
-        (void)run_decode_impl(m_stride, graphs_enabled_, spec_batch);
+        (void)run_decode_impl(m_stride, graphs_enabled_, spec_batch, batch_head_mode, false,
+                              batch_top_k);
         step_dec_graph_on = graphs_enabled_ && !perf::state().decode_graph.off;
         step_spec_graph_on = graphs_enabled_ && !perf::state().spec_graph.off;
         step_graph_err =
@@ -1600,6 +1871,8 @@ void Qwen4Runtime::step_decode_batch(std::span<const int> active_slots,
         const int idx_budget = model_.indexer_budget > 0 ? model_.indexer_budget : k_idx_budget;
         const int top_blocks = idx_budget / idx_ratio;
         const bool batch_sparse = (max_end_pos > idx_budget && top_blocks > 0);
+        const int ple_n_prev =
+            state_->has_ple ? std::max(0, weights_->ple_table.params().ngram_size - 1) : 0;
 
         BatchInputStageSlot batch_in{};
         for (int b = 0; b < kernels_q4::k_max_batch; ++b) {
@@ -1638,6 +1911,10 @@ void Qwen4Runtime::step_decode_batch(std::span<const int> active_slots,
                     batch_in.tokens[b * m_stride + j] =
                         lane_tokens[bu][static_cast<std::size_t>(j)];
                 }
+                if (state_->has_ple) {
+                    pack_ple_prev(batch_in.ple_prev + b * k_max_ple_ngram, ple_n_prev,
+                                  slot_ple_prev_span(sl, ple_n_prev));
+                }
             } else {
                 batch_in.attn_lanes[b] =
                     kernels::attn::AttnLaneControl{state_->dummy_slot, 0, 0, 0, 0, 0, 1};
@@ -1646,13 +1923,16 @@ void Qwen4Runtime::step_decode_batch(std::span<const int> active_slots,
                 batch_in.q4_lanes[b] =
                     kernels_q4::Qwen4BatchLaneDesc{state_->dummy_slot, 0, 0, 0, 0, -1};
                 batch_in.pen_params[b] = kernels_q4::PenaltyParams{1.0f, 0.0f, 0.0f};
+                for (int j = 0; j < k_max_ple_ngram; ++j) {
+                    batch_in.ple_prev[b * k_max_ple_ngram + j] = -1;
+                }
             }
         }
 
         bool graph_ok = graphs_enabled_;
         const char* graph_err = graphs_enabled_ ? nullptr : "disabled by config";
         (void)run_decode_batch_impl(b_bucket, m_stride, batch_in, graphs_enabled_, spec_batch,
-                                    max_end_pos, graph_ok, graph_err);
+                                    max_end_pos, graph_ok, graph_err, batch_head_mode, batch_top_k);
         if (spec_batch) {
             step_dec_graph_on = graphs_enabled_ && !perf::state().decode_graph.off;
             step_spec_graph_on = graph_ok;
@@ -1668,7 +1948,28 @@ void Qwen4Runtime::step_decode_batch(std::span<const int> active_slots,
         }
     }
 
-    {
+    const bool fast_argmax_head =
+        (batch_head_mode == HeadMode::pruned_argmax || batch_head_mode == HeadMode::fused_argmax);
+    const bool fast_topk_head = (batch_head_mode == HeadMode::pruned_topk);
+
+    if (fast_argmax_head) {
+        const cuda::ScopedDevice guard_after_fwd(head.spec.device);
+        CUDA_CHECK(cudaMemcpyAsync(state_->host_out_token_pinned, state_->dev_argmax,
+                                   static_cast<std::size_t>(m_total) * sizeof(int32_t),
+                                   cudaMemcpyDeviceToHost, hs));
+        cuda::sync_download(hs);
+        check_allreduce();
+    } else if (fast_topk_head) {
+        const cuda::ScopedDevice guard_after_fwd(head.spec.device);
+        const std::size_t elems =
+            static_cast<std::size_t>(m_total) * static_cast<std::size_t>(batch_top_k);
+        CUDA_CHECK(cudaMemcpyAsync(state_->host_topk_ids_pinned, state_->dev_topk_ids,
+                                   elems * sizeof(int32_t), cudaMemcpyDeviceToHost, hs));
+        CUDA_CHECK(cudaMemcpyAsync(state_->host_topk_vals_pinned, state_->dev_topk_vals,
+                                   elems * sizeof(float), cudaMemcpyDeviceToHost, hs));
+        cuda::sync_download(hs);
+        check_allreduce();
+    } else {
         const cuda::ScopedDevice guard_after_fwd(head.spec.device);
         bool any_pen_active = false;
         for (int b = 0; b < active_B; ++b) {
@@ -1780,17 +2081,54 @@ void Qwen4Runtime::step_decode_batch(std::span<const int> active_slots,
 
     for (int b = 0; b < active_B; ++b) {
         const auto bu = static_cast<std::size_t>(b);
-        const SlotState& sl = state_->slots[static_cast<std::size_t>(run_slots[bu])];
-        const SlotDecodeState& dec = sl.decode;
+        SlotState& sl = state_->slots[static_cast<std::size_t>(run_slots[bu])];
+        SlotDecodeState& dec = sl.decode;
         const int kd = k_draft_arr[bu];
         const bool is_forced =
             static_cast<std::size_t>(dec.generated) < sl.prefill.sanitized_tokens.size();
+        const int row0 = use_single_slot0 ? 0 : (b * m_stride);
 
         int accepted = 0;
         int32_t next_tok = 0;
         if (is_forced) {
             accepted = 0;
             next_tok = sl.prefill.sanitized_tokens[static_cast<std::size_t>(dec.generated)];
+        } else if (fast_argmax_head) {
+            int acc = 0;
+            while (acc < kd && state_->host_out_token_pinned[row0 + acc] ==
+                                   lane_tokens[bu][static_cast<std::size_t>(acc + 1)]) {
+                ++acc;
+            }
+            accepted = acc;
+            next_tok = state_->host_out_token_pinned[row0 + acc];
+        } else if (fast_topk_head) {
+            const int32_t* const lane_ids =
+                state_->host_topk_ids_pinned +
+                static_cast<std::size_t>(row0) * static_cast<std::size_t>(batch_top_k);
+            const float* const lane_vals =
+                state_->host_topk_vals_pinned +
+                static_cast<std::size_t>(row0) * static_cast<std::size_t>(batch_top_k);
+            const bool lane_greedy = (dec.samp.temperature <= 0.0f || dec.samp.top_k == 1);
+            if (lane_greedy) {
+                int acc = 0;
+                while (acc < kd && lane_ids[acc * batch_top_k] ==
+                                       lane_tokens[bu][static_cast<std::size_t>(acc + 1)]) {
+                    ++acc;
+                }
+                accepted = acc;
+                next_tok = lane_ids[acc * batch_top_k];
+            } else if (kd > 0) {
+                const kernels::head::AcceptResult ar = verify_accept_topk_host(
+                    lane_ids, lane_vals, kd + 1, dec.samp.top_k, batch_top_k,
+                    std::span<const int32_t>(lane_tokens[bu].data() + 1,
+                                             static_cast<std::size_t>(kd)),
+                    dec.samp, dec.rng);
+                accepted = std::clamp(ar.accepted, 0, kd);
+                next_tok = ar.next;
+            } else {
+                accepted = 0;
+                next_tok = sample_topk_host(lane_ids, lane_vals, dec.samp.top_k, dec.samp, dec.rng);
+            }
         } else if (kd > 0) {
             accepted = std::clamp(state_->host_accept_pinned[b].accepted, 0, kd);
             next_tok = state_->host_accept_pinned[b].next;
@@ -1955,6 +2293,9 @@ void Qwen4Runtime::step_decode_batch(std::span<const int> active_slots,
                                                 static_cast<std::size_t>(keep_acc + 1));
         sl.token_history.insert(sl.token_history.end(), mat_span.begin(), mat_span.end());
         push_prev_tokens(sl.prev_tokens, sl.prev_tokens_len, mat_span);
+        sl.suffix.append(round_pos_arr[bu] + 1,
+                         std::span<const int32_t>(committed[bu].data(),
+                                                  static_cast<std::size_t>(emit_n)));
         sl.cur_pos = new_pos;
         if (!use_single_slot0 || spec_batch) {
             seal_slot_committed_blocks(slot, new_pos);
@@ -2132,6 +2473,7 @@ void Qwen4Runtime::abort_slot(int slot, draft::Drafter* drafter) {
 
     sl.prefill.clear();
     sl.decode.clear();
+    sl.suffix_aimd.reset();
     sl.decode.drafter_synced = false;
     sl.has_first_logits = false;
     if (slot == 0) {

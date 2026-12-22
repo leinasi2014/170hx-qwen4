@@ -69,6 +69,171 @@ float host_log_min_p(float min_p) noexcept {
     return std::log(min_p);
 }
 
+constexpr uint64_t splitmix64_u64(uint64_t x) noexcept {
+    x += 0x9E3779B97F4A7C15ULL;
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
+    return x ^ (x >> 31);
+}
+
+constexpr uint32_t random_bits_u32(uint64_t seed, uint64_t counter, uint32_t row,
+                                   uint32_t index) noexcept {
+    const uint64_t k = splitmix64_u64(seed ^ (counter * 0xD1B54A32D192ED03ULL));
+    return static_cast<uint32_t>(
+        splitmix64_u64(k ^ ((static_cast<uint64_t>(row) << 32) | index)) >> 40);
+}
+
+void compute_sorted_topk_probs(const float* vals, int k, float temp, float top_p, float min_p,
+                               float softcap, float* probs) noexcept {
+    if (k <= 0) return;
+    if (temp <= 0.0f || k == 1) {
+        probs[0] = 1.0f;
+        for (int i = 1; i < k; ++i) probs[i] = 0.0f;
+        return;
+    }
+    const float inv_t = 1.0f / std::max(temp, 1e-6f);
+    const float inv_sc = softcap > 0.0f ? (1.0f / softcap) : 0.0f;
+    auto xform = [&](float x) noexcept {
+        if (softcap > 0.0f) x = std::tanh(x * inv_sc) * softcap;
+        return x * inv_t;
+    };
+    const float zmax = xform(vals[0]);
+    const float min_z =
+        (min_p > 0.0f) ? (min_p >= 1.0f ? zmax : std::min(zmax + std::log(min_p), zmax))
+                       : -INFINITY;
+    double sum = 0.0;
+    for (int i = 0; i < k; ++i) {
+        const float z = xform(vals[i]);
+        const float w = (i == 0 || z >= min_z) ? std::exp(z - zmax) : 0.0f;
+        probs[i] = w;
+        sum += static_cast<double>(w);
+    }
+    if (sum <= 0.0) {
+        probs[0] = 1.0f;
+        for (int i = 1; i < k; ++i) probs[i] = 0.0f;
+        return;
+    }
+    const double inv_sum = 1.0 / sum;
+    for (int i = 0; i < k; ++i) {
+        probs[i] = static_cast<float>(static_cast<double>(probs[i]) * inv_sum);
+    }
+    if (top_p > 0.0f && top_p < 1.0f) {
+        double cdf = 0.0;
+        double kept = 0.0;
+        for (int i = 0; i < k; ++i) {
+            if (i == 0 || (probs[i] > 0.0f && cdf < static_cast<double>(top_p))) {
+                cdf += static_cast<double>(probs[i]);
+                kept += static_cast<double>(probs[i]);
+            } else {
+                probs[i] = 0.0f;
+            }
+        }
+        if (kept > 0.0) {
+            const double inv_k = 1.0 / kept;
+            for (int i = 0; i < k; ++i) {
+                probs[i] = static_cast<float>(static_cast<double>(probs[i]) * inv_k);
+            }
+        } else {
+            probs[0] = 1.0f;
+            for (int i = 1; i < k; ++i) probs[i] = 0.0f;
+        }
+    }
+}
+
+int32_t sample_from_probs(const int32_t* ids, const float* probs, int k, float u) noexcept {
+    float cdf = 0.0f;
+    int32_t last_nz = ids[0];
+    for (int i = 0; i < k; ++i) {
+        if (probs[i] > 0.0f) last_nz = ids[i];
+        cdf += probs[i];
+        if (cdf > u) return ids[i];
+    }
+    return last_nz;
+}
+
+}
+
+int32_t Qwen4Runtime::sample_topk_host(const int32_t* ids, const float* vals, int top_k,
+                                       const kernels::head::SamplingParams& params,
+                                       kernels::head::SamplerRng& rng) noexcept {
+    const int k = std::clamp(top_k, 1, kernels::head::pruned::k_max_top_k);
+    if (params.temperature <= 0.0f || k == 1) return ids[0];
+    std::array<float, kernels::head::pruned::k_max_top_k> probs{};
+    compute_sorted_topk_probs(vals, k, params.temperature, params.top_p, params.min_p,
+                              params.softcap, probs.data());
+    const uint64_t g_ctr = rng.counter++;
+    const float u = static_cast<float>(random_bits_u32(rng.seed, g_ctr, 0x544F504Bu, 0u)) *
+                    (1.0f / 16777216.0f);
+    return sample_from_probs(ids, probs.data(), k, u);
+}
+
+kernels::head::AcceptResult Qwen4Runtime::verify_accept_topk_host(
+    const int32_t* topk_ids, const float* topk_vals, int m, int top_k, int row_stride_k,
+    std::span<const int32_t> drafts, const kernels::head::SamplingParams& params,
+    kernels::head::SamplerRng& rng) noexcept {
+    const int k = std::clamp(top_k, 1, kernels::head::pruned::k_max_top_k);
+    const int stride = std::max(k, row_stride_k);
+    const int n = std::min(static_cast<int>(drafts.size()), std::max(0, m - 1));
+    if (params.temperature <= 0.0f || k == 1) {
+        int acc = 0;
+        while (acc < n && topk_ids[acc * stride] == drafts[static_cast<std::size_t>(acc)]) {
+            ++acc;
+        }
+        return kernels::head::AcceptResult{acc, topk_ids[acc * stride]};
+    }
+    const uint64_t u_ctr = (n > 0) ? rng.counter++ : 0ULL;
+    std::array<float, kernels::head::pruned::k_max_top_k> probs{};
+    int acc = 0;
+    bool have_probs = false;
+    for (int r = 0; r < n; ++r) {
+        const int32_t* const r_ids = topk_ids + r * stride;
+        const float* const r_vals = topk_vals + r * stride;
+        compute_sorted_topk_probs(r_vals, k, params.temperature, params.top_p, params.min_p,
+                                  params.softcap, probs.data());
+        const int32_t dtok = drafts[static_cast<std::size_t>(r)];
+        float pd = 0.0f;
+        for (int j = 0; j < k; ++j) {
+            if (r_ids[j] == dtok) {
+                pd = probs[static_cast<std::size_t>(j)];
+                break;
+            }
+        }
+        const float u = static_cast<float>(random_bits_u32(rng.seed, u_ctr, 0xFFFFFFFFu,
+                                                           static_cast<uint32_t>(r))) *
+                        (1.0f / 16777216.0f);
+        if (!(u < pd)) {
+            have_probs = true;
+            break;
+        }
+        ++acc;
+    }
+    const int32_t* const r_ids = topk_ids + acc * stride;
+    const float* const r_vals = topk_vals + acc * stride;
+    if (!have_probs) {
+        compute_sorted_topk_probs(r_vals, k, params.temperature, params.top_p, params.min_p,
+                                  params.softcap, probs.data());
+    }
+    if (acc < n) {
+        const int32_t rej_tok = drafts[static_cast<std::size_t>(acc)];
+        double resid_sum = 0.0;
+        for (int j = 0; j < k; ++j) {
+            if (r_ids[j] != rej_tok) resid_sum += static_cast<double>(probs[static_cast<std::size_t>(j)]);
+        }
+        if (resid_sum > 0.0) {
+            const double inv_r = 1.0 / resid_sum;
+            for (int j = 0; j < k; ++j) {
+                probs[static_cast<std::size_t>(j)] =
+                    (r_ids[j] == rej_tok)
+                        ? 0.0f
+                        : static_cast<float>(static_cast<double>(probs[static_cast<std::size_t>(j)]) *
+                                             inv_r);
+            }
+        }
+    }
+    const uint64_t g_ctr = rng.counter++;
+    const float u = static_cast<float>(random_bits_u32(rng.seed, g_ctr, 0x544F504Bu, 0u)) *
+                    (1.0f / 16777216.0f);
+    return kernels::head::AcceptResult{acc, sample_from_probs(r_ids, probs.data(), k, u)};
 }
 
 void Qwen4Runtime::wait_penalty_h2d_all() {
@@ -222,18 +387,6 @@ void Qwen4Runtime::run_sharded_step1(int32_t tok, int pos, bool greedy, bool tem
         (void)run_decode_impl(1, true, false, HeadMode::sharded_logits, false);
         run_sharded_topk_sample_step1(pen, params, rng);
     }
-    state_->token_history.push_back(tok);
-    state_->cur_pos = pos + 1;
-}
-
-void Qwen4Runtime::run_fused_argmax_step1(int32_t tok, int pos,
-                                          const kernels::head::PenaltyParams& pen) {
-    if (pos < static_cast<int>(state_->token_history.size())) {
-        state_->token_history.resize(static_cast<std::size_t>(pos));
-    }
-    const std::array<int32_t, 1> tok_arr{tok};
-    set_inputs(tok_arr, pos);
-    (void)run_decode_impl(1, true, false, HeadMode::fused_argmax, pen.active());
     state_->token_history.push_back(tok);
     state_->cur_pos = pos + 1;
 }
@@ -414,6 +567,19 @@ void Qwen4Runtime::set_inputs(std::span<const int32_t> tokens, int position) {
     slot.pos[1] = static_cast<int64_t>(position) + state_->rope_pos_delta;
     if (position < state_->cur_pos) {
         state_->sealed_blocks = std::min(state_->sealed_blocks, sealed_blocks_at(position));
+        if (!state_->slots.empty()) {
+            state_->slots[0].suffix.truncate(position);
+            state_->slots[0].suffix_aimd.reset();
+        }
+    }
+    if (state_->has_ple) {
+        const int n_prev = std::max(0, weights_->ple_table.params().ngram_size - 1);
+        const int hist_len = static_cast<int>(state_->token_history.size());
+        const int take = std::min(n_prev, hist_len);
+        const std::span<const int32_t> prev_span(
+            take > 0 ? (state_->token_history.data() + (hist_len - take)) : nullptr,
+            static_cast<std::size_t>(take));
+        pack_ple_prev(slot.ple_prev, n_prev, prev_span);
     }
     state_->last_set_m = m;
     state_->cur_pos = position;
@@ -424,6 +590,11 @@ void Qwen4Runtime::set_inputs(std::span<const int32_t> tokens, int position) {
         if (st.front || st.head) {
             CUDA_CHECK(cudaMemcpyAsync(st.dev_tokens, slot.tokens,
                                        static_cast<std::size_t>(m) * sizeof(int32_t),
+                                       cudaMemcpyHostToDevice, s));
+        }
+        if (st.front && has_ple_uva() && st.dev_ple_prev != nullptr) {
+            CUDA_CHECK(cudaMemcpyAsync(st.dev_ple_prev, slot.ple_prev,
+                                       static_cast<std::size_t>(k_max_ple_ngram) * sizeof(int32_t),
                                        cudaMemcpyHostToDevice, s));
         }
         CUDA_CHECK(cudaMemcpyAsync(st.dev_pos, slot.pos, 2 * sizeof(int64_t),
@@ -442,8 +613,9 @@ void Qwen4Runtime::run_greedy_step1() {
         (void)run_decode_impl(1, true, false, HeadMode::sharded_argmax, false);
         return;
     }
-    if (can_fuse_unsharded_argmax(1)) {
-        (void)run_decode_impl(1, true, false, HeadMode::fused_argmax, false);
+    const HeadMode hm = select_unsharded_head_mode(1, true, 1, false);
+    if (hm == HeadMode::pruned_argmax || hm == HeadMode::fused_argmax) {
+        (void)run_decode_impl(1, true, false, hm, false);
         return;
     }
     const float* logits = run_decode_impl(1, true, false);
@@ -508,14 +680,16 @@ SpecStats Qwen4Runtime::run_plain_decode(
     const kernels::head::PenaltyParams pen = to_penalty_params(sampling);
     kernels::head::SamplerRng rng{os::resolve_seed(sampling.seed), 0ULL};
     init_penalties_all(pen, prompt_ids);
-    const bool sharded_greedy = is_sharded_head() && sampling.forced.empty() &&
-                                (sampler.params.temperature <= 0.0f || sampler.params.top_k == 1);
-    const bool fused_greedy = can_fuse_unsharded_argmax(1) && sampling.forced.empty() &&
-                              (sampler.params.temperature <= 0.0f || sampler.params.top_k == 1);
+    const bool greedy_plain = (sampler.params.temperature <= 0.0f || sampler.params.top_k == 1);
+    const bool sharded_greedy = is_sharded_head() && sampling.forced.empty() && greedy_plain;
     const bool sharded_temp = is_sharded_head() && sampling.forced.empty() &&
                               supports_sharded_temp_sampling(sampler.params);
     const bool sharded_topk = is_sharded_head() && sampling.forced.empty() &&
                               supports_sharded_topk_sampling(sampler.params);
+    const HeadMode unsharded_hm =
+        (!is_sharded_head() && sampling.forced.empty())
+            ? select_unsharded_head_mode(1, greedy_plain, sampler.params.top_k, pen.active())
+            : HeadMode::full_logits;
 
     auto download_argmax0 = [&]() -> int32_t {
         CUDA_CHECK(cudaMemcpyAsync(state_->host_out_token_pinned, state_->dev_argmax,
@@ -523,6 +697,20 @@ SpecStats Qwen4Runtime::run_plain_decode(
         cuda::sync_download(hs);
         check_allreduce();
         return *state_->host_out_token_pinned;
+    };
+
+    auto download_pruned_topk0 = [&]() -> int32_t {
+        const int tk = sampler.params.top_k;
+        CUDA_CHECK(cudaMemcpyAsync(state_->host_topk_ids_pinned, state_->dev_topk_ids,
+                                   static_cast<std::size_t>(tk) * sizeof(int32_t),
+                                   cudaMemcpyDeviceToHost, hs));
+        CUDA_CHECK(cudaMemcpyAsync(state_->host_topk_vals_pinned, state_->dev_topk_vals,
+                                   static_cast<std::size_t>(tk) * sizeof(float),
+                                   cudaMemcpyDeviceToHost, hs));
+        cuda::sync_download(hs);
+        check_allreduce();
+        return sample_topk_host(state_->host_topk_ids_pinned, state_->host_topk_vals_pinned, tk,
+                                sampler.params, rng);
     };
 
     auto select_token = [&](const float* logits_dev, int gen_idx) -> int32_t {
@@ -544,8 +732,9 @@ SpecStats Qwen4Runtime::run_plain_decode(
         return download_argmax0();
     };
 
+    enum class PendingPlain : uint8_t { logits, argmax, pruned_topk };
     const float* logits = first_logits_dev;
-    bool dev_argmax_ready = false;
+    PendingPlain pending = PendingPlain::logits;
     int pos = start_pos;
     stats.finish = FinishReason::length;
 
@@ -554,10 +743,21 @@ SpecStats Qwen4Runtime::run_plain_decode(
             stats.finish = FinishReason::cancelled;
             break;
         }
-        const int32_t tok = dev_argmax_ready ? download_argmax0() : select_token(logits, step);
-        dev_argmax_ready = false;
+        int32_t tok = 0;
+        if (pending == PendingPlain::argmax) {
+            tok = download_argmax0();
+        } else if (pending == PendingPlain::pruned_topk) {
+            tok = download_pruned_topk0();
+        } else {
+            tok = select_token(logits, step);
+        }
+        pending = PendingPlain::logits;
         ++stats.generated_tokens;
         ++stats.rounds;
+        if (!state_->slots.empty()) {
+            const std::array<int32_t, 1> suf_tok{tok};
+            state_->slots[0].suffix.append(pos, suf_tok);
+        }
 
         bool stopped_by_cb = false;
         if (on_tokens) {
@@ -578,10 +778,29 @@ SpecStats Qwen4Runtime::run_plain_decode(
         }
         if (sharded_greedy || sharded_temp || sharded_topk) {
             run_sharded_step1(tok, pos, sharded_greedy, sharded_temp, pen, sampler.params, rng);
-            dev_argmax_ready = true;
-        } else if (fused_greedy) {
-            run_fused_argmax_step1(tok, pos, pen);
-            dev_argmax_ready = true;
+            pending = PendingPlain::argmax;
+        } else if (unsharded_hm == HeadMode::pruned_argmax ||
+                   unsharded_hm == HeadMode::fused_argmax) {
+            if (pos < static_cast<int>(state_->token_history.size())) {
+                state_->token_history.resize(static_cast<std::size_t>(pos));
+            }
+            const std::array<int32_t, 1> tok_arr{tok};
+            set_inputs(tok_arr, pos);
+            (void)run_decode_impl(1, true, false, unsharded_hm, pen.active());
+            state_->token_history.push_back(tok);
+            state_->cur_pos = pos + 1;
+            pending = PendingPlain::argmax;
+        } else if (unsharded_hm == HeadMode::pruned_topk) {
+            if (pos < static_cast<int>(state_->token_history.size())) {
+                state_->token_history.resize(static_cast<std::size_t>(pos));
+            }
+            const std::array<int32_t, 1> tok_arr{tok};
+            set_inputs(tok_arr, pos);
+            (void)run_decode_impl(1, true, false, HeadMode::pruned_topk, false,
+                                  sampler.params.top_k);
+            state_->token_history.push_back(tok);
+            state_->cur_pos = pos + 1;
+            pending = PendingPlain::pruned_topk;
         } else {
             logits = decode_logits(tok, pos);
         }
@@ -627,8 +846,8 @@ SpecStats Qwen4Runtime::run_spec_decode(
     const kernels::head::VerifyScratch vsc{state_->verify_probs, state_->verify_resid, nullptr,
                                            nullptr};
     init_penalties_all(pen, prompt_ids);
+    const bool greedy_spec = (sampler.params.temperature <= 0.0f || sampler.params.top_k == 1);
     const bool sharded_greedy = is_sharded_head() && sampler.params.temperature <= 0.0f;
-    const bool fused_greedy = !is_sharded_head() && sampler.params.temperature <= 0.0f;
     const bool sharded_temp_base =
         is_sharded_head() && supports_sharded_temp_sampling(sampler.params);
     const bool sharded_topk_base =
@@ -655,6 +874,10 @@ SpecStats Qwen4Runtime::run_spec_decode(
 
     int32_t anchor = sample_first(first_logits_dev);
     ++stats.generated_tokens;
+    if (!state_->slots.empty()) {
+        const std::array<int32_t, 1> anchor_arr{anchor};
+        state_->slots[0].suffix.append(start_pos, anchor_arr);
+    }
     bool anchor_stopped = false;
     if (on_tokens) {
         const std::array<int32_t, 1> emitted{anchor};
@@ -686,6 +909,9 @@ SpecStats Qwen4Runtime::run_spec_decode(
                                            next_draft_seed(), state_->head().stream.get());
     std::array<int32_t, k_max_decode_m> batch_tokens{};
     std::array<int32_t, k_max_decode_m> committed{};
+    std::array<int32_t, draft::k_suffix_wide_max_tokens> wide_buf{};
+    std::array<int32_t, k_wide_verify_max_m> wide_batch{};
+    std::array<int32_t, k_wide_verify_max_m> wide_committed{};
 
     while (stats.generated_tokens < max_new_tokens) {
         if (cancel.is_requested()) {
@@ -699,8 +925,97 @@ SpecStats Qwen4Runtime::run_spec_decode(
             break;
         }
 
+        const int round_pos = pos;
         const int rem_ctx = state_->max_ctx - pos;
         const int rem_gen = max_new_tokens - stats.generated_tokens;
+
+        const int wide_min = wide_verify_min_draft();
+        const int wide_cap = std::min({wide_verify_max_draft(), rem_ctx - 1, rem_gen - 1});
+        if (sampler.params.temperature <= 0.0f && !state_->slots.empty() && wide_cap >= wide_min &&
+            can_wide_suffix_verify(pen.active(), state_->rope_pos_delta != 0)) {
+            const int wide_k = draft::lookup_wide_suffix(
+                state_->slots[0].suffix, state_->slots[0].suffix_aimd, wide_cap,
+                std::span<int32_t>(wide_buf.data(), static_cast<std::size_t>(wide_cap)),
+                sampler.params.temperature);
+            if (wide_k >= wide_min) {
+                const int wm = wide_k + 1;
+                wide_batch[0] = anchor;
+                for (int i = 0; i < wide_k; ++i) {
+                    wide_batch[static_cast<std::size_t>(i + 1)] =
+                        wide_buf[static_cast<std::size_t>(i)];
+                }
+                WideVerifyState ws{};
+                const WideVerifyResult wres = run_wide_suffix_verify(
+                    0, std::span<const int32_t>(wide_batch.data(), static_cast<std::size_t>(wm)),
+                    round_pos, drafter.has_taps() && num_taps_ > 0, ws);
+                const int w_acc = std::clamp(wres.accepted, 0, wide_k);
+                for (int i = 0; i < w_acc; ++i) {
+                    wide_committed[static_cast<std::size_t>(i)] =
+                        wide_buf[static_cast<std::size_t>(i)];
+                }
+                wide_committed[static_cast<std::size_t>(w_acc)] = wres.next_tok;
+
+                const int w_round_len = w_acc + 1;
+                bool w_stop = false;
+                int w_emit = 0;
+                for (int i = 0; i < w_round_len; ++i) {
+                    if (stats.generated_tokens + w_emit >= max_new_tokens) break;
+                    ++w_emit;
+                    if (is_stop_token(wide_committed[static_cast<std::size_t>(i)], stop_ids)) {
+                        w_stop = true;
+                        break;
+                    }
+                }
+                stats.rounds += 1;
+                stats.accepted_tokens += w_acc;
+                stats.generated_tokens += w_emit;
+
+                const int w_keep = std::max(0, w_emit - 1);
+                commit_wide_suffix_verify(ws, w_keep + 1);
+                state_->slots[0].suffix_aimd.on_round(wide_k, w_acc);
+                for (int i = 0; i <= w_keep; ++i) {
+                    state_->token_history.push_back(wide_batch[static_cast<std::size_t>(i)]);
+                }
+                const std::span<const int32_t> w_emit_span(wide_committed.data(),
+                                                           static_cast<std::size_t>(w_emit));
+                state_->slots[0].suffix.append(round_pos + 1, w_emit_span);
+                pos = round_pos + w_keep + 1;
+                state_->cur_pos = pos;
+
+                const bool pre_cancelled = cancel.is_requested();
+                const bool stopped_by_cb =
+                    (on_tokens && !w_emit_span.empty() && !on_tokens(w_emit_span));
+                const bool cancelled = pre_cancelled || cancel.is_requested();
+                const bool hit_len = stats.generated_tokens >= max_new_tokens;
+                const bool hit_ctx = (round_pos + w_emit) >= state_->max_ctx;
+                const bool terminal = cancelled || w_stop || hit_len || stopped_by_cb || hit_ctx;
+                if (terminal) {
+                    drafter.finish_round(
+                        std::span<const int32_t>(wide_committed.data(),
+                                                 static_cast<std::size_t>(w_keep)),
+                        nullptr, wres.taps_dev, round_pos + 1, hs);
+                    stats.finish = finish_reason_of(cancelled, w_stop, hit_len, stopped_by_cb);
+                    break;
+                }
+                anchor = wres.next_tok;
+                if (w_acc > k_max_decode_m) {
+                    drafter.finish_round(
+                        std::span<const int32_t>(wide_committed.data(),
+                                                 static_cast<std::size_t>(w_acc)),
+                        nullptr, wres.taps_dev, round_pos + 1, hs);
+                    prop = drafter.propose(anchor, pos, sampler.params.temperature,
+                                           next_draft_seed(), hs);
+                } else {
+                    prop = drafter.advance(
+                        std::span<const int32_t>(wide_committed.data(),
+                                                 static_cast<std::size_t>(w_round_len)),
+                        nullptr, wres.taps_dev, round_pos + 1, sampler.params.temperature,
+                        next_draft_seed(), hs);
+                }
+                continue;
+            }
+        }
+
         const int max_k = std::min({prop.max_tokens, k_max_decode_m - 1, rem_ctx - 1, rem_gen - 1});
         int k_draft = 0;
         if (max_k > 0 && prop.tokens_dev != nullptr) {
@@ -730,8 +1045,6 @@ SpecStats Qwen4Runtime::run_spec_decode(
             }
         }
 
-        const int round_pos = pos;
-
         if (k_draft == 0) {
             int32_t next_tok = 0;
             if (sharded_greedy || sharded_temp_base || sharded_topk_base) {
@@ -743,21 +1056,58 @@ SpecStats Qwen4Runtime::run_spec_decode(
                 cuda::sync_download(hs);
                 check_allreduce();
                 next_tok = *state_->host_out_token_pinned;
-            } else if (fused_greedy && can_fuse_unsharded_argmax(1)) {
-                run_fused_argmax_step1(anchor, round_pos, pen);
-                pos = round_pos + 1;
-                CUDA_CHECK(cudaMemcpyAsync(state_->host_out_token_pinned, state_->dev_argmax,
-                                           sizeof(int32_t), cudaMemcpyDeviceToHost, hs));
-                cuda::sync_download(hs);
-                check_allreduce();
-                next_tok = *state_->host_out_token_pinned;
             } else {
-                const float* logits = decode_logits(anchor, round_pos);
-                pos = round_pos + 1;
-                next_tok = sample_first(logits);
+                const HeadMode hm0 =
+                    select_unsharded_head_mode(1, greedy_spec, sampler.params.top_k, pen.active());
+                if (hm0 == HeadMode::pruned_argmax || hm0 == HeadMode::fused_argmax) {
+                    if (round_pos < static_cast<int>(state_->token_history.size())) {
+                        state_->token_history.resize(static_cast<std::size_t>(round_pos));
+                    }
+                    const std::array<int32_t, 1> tok_arr{anchor};
+                    set_inputs(tok_arr, round_pos);
+                    (void)run_decode_impl(1, true, false, hm0, pen.active());
+                    state_->token_history.push_back(anchor);
+                    state_->cur_pos = round_pos + 1;
+                    pos = round_pos + 1;
+                    CUDA_CHECK(cudaMemcpyAsync(state_->host_out_token_pinned, state_->dev_argmax,
+                                               sizeof(int32_t), cudaMemcpyDeviceToHost, hs));
+                    cuda::sync_download(hs);
+                    check_allreduce();
+                    next_tok = *state_->host_out_token_pinned;
+                } else if (hm0 == HeadMode::pruned_topk) {
+                    if (round_pos < static_cast<int>(state_->token_history.size())) {
+                        state_->token_history.resize(static_cast<std::size_t>(round_pos));
+                    }
+                    const std::array<int32_t, 1> tok_arr{anchor};
+                    set_inputs(tok_arr, round_pos);
+                    const int tk = sampler.params.top_k;
+                    (void)run_decode_impl(1, true, false, HeadMode::pruned_topk, false, tk);
+                    state_->token_history.push_back(anchor);
+                    state_->cur_pos = round_pos + 1;
+                    pos = round_pos + 1;
+                    CUDA_CHECK(cudaMemcpyAsync(state_->host_topk_ids_pinned, state_->dev_topk_ids,
+                                               static_cast<std::size_t>(tk) * sizeof(int32_t),
+                                               cudaMemcpyDeviceToHost, hs));
+                    CUDA_CHECK(cudaMemcpyAsync(state_->host_topk_vals_pinned, state_->dev_topk_vals,
+                                               static_cast<std::size_t>(tk) * sizeof(float),
+                                               cudaMemcpyDeviceToHost, hs));
+                    cuda::sync_download(hs);
+                    check_allreduce();
+                    next_tok = sample_topk_host(state_->host_topk_ids_pinned,
+                                                state_->host_topk_vals_pinned, tk, sampler.params,
+                                                rng);
+                } else {
+                    const float* logits = decode_logits(anchor, round_pos);
+                    pos = round_pos + 1;
+                    next_tok = sample_first(logits);
+                }
             }
             ++stats.generated_tokens;
             ++stats.rounds;
+            if (!state_->slots.empty()) {
+                const std::array<int32_t, 1> nxt_arr{next_tok};
+                state_->slots[0].suffix.append(round_pos + 1, nxt_arr);
+            }
             const bool pre_cancelled = cancel.is_requested();
             bool stopped_by_cb = false;
             if (on_tokens) {
@@ -792,12 +1142,11 @@ SpecStats Qwen4Runtime::run_spec_decode(
         draft::Proposal clipped = prop;
         clipped.max_tokens = k_draft;
         clipped.host_count = k_draft;
+        int accepted = 0;
+        int32_t next_tok = 0;
+        bool host_accept_done = false;
         if (sharded_greedy) {
             (void)run_decode_impl(m, true, true, HeadMode::sharded_argmax, pen.active());
-            kernels::head::verify_accept_greedy(state_->dev_argmax, m, clipped, state_->dev_accept,
-                                                hs);
-        } else if (fused_greedy && can_fuse_unsharded_argmax(m)) {
-            (void)run_decode_impl(m, true, true, HeadMode::fused_argmax, pen.active());
             kernels::head::verify_accept_greedy(state_->dev_argmax, m, clipped, state_->dev_accept,
                                                 hs);
         } else if (sharded_temp_base && clipped.mode == draft::Mode::greedy_only) {
@@ -807,25 +1156,53 @@ SpecStats Qwen4Runtime::run_spec_decode(
             (void)run_decode_impl(m, true, true, HeadMode::sharded_logits, false);
             run_sharded_topk_verify(m, clipped, pen, sampler.params, rng);
         } else {
-            const float* logits = run_decode_impl(m, true, true);
-            if (pen.active()) {
-                kernels::head::apply_penalties(state_->dev_logits, m, model_.vocab_size,
-                                               model_.vocab_size, state_->dev_penalty_state,
-                                               clipped.tokens_dev, pen, hs);
+            const int req_k =
+                (clipped.mode == draft::Mode::greedy_only) ? sampler.params.top_k : 0;
+            const HeadMode hm = select_unsharded_head_mode(m, greedy_spec, req_k, pen.active());
+            if (hm == HeadMode::pruned_argmax || hm == HeadMode::fused_argmax) {
+                (void)run_decode_impl(m, true, true, hm, pen.active());
+                kernels::head::verify_accept_greedy(state_->dev_argmax, m, clipped,
+                                                    state_->dev_accept, hs);
+            } else if (hm == HeadMode::pruned_topk) {
+                const int tk = sampler.params.top_k;
+                (void)run_decode_impl(m, true, true, HeadMode::pruned_topk, false, tk);
+                const std::size_t elems = static_cast<std::size_t>(m) * static_cast<std::size_t>(tk);
+                CUDA_CHECK(cudaMemcpyAsync(state_->host_topk_ids_pinned, state_->dev_topk_ids,
+                                           elems * sizeof(int32_t), cudaMemcpyDeviceToHost, hs));
+                CUDA_CHECK(cudaMemcpyAsync(state_->host_topk_vals_pinned, state_->dev_topk_vals,
+                                           elems * sizeof(float), cudaMemcpyDeviceToHost, hs));
+                cuda::sync_download(hs);
+                check_allreduce();
+                const kernels::head::AcceptResult ar = verify_accept_topk_host(
+                    state_->host_topk_ids_pinned, state_->host_topk_vals_pinned, m, tk, tk,
+                    std::span<const int32_t>(batch_tokens.data() + 1,
+                                             static_cast<std::size_t>(k_draft)),
+                    sampler.params, rng);
+                accepted = std::clamp(ar.accepted, 0, k_draft);
+                next_tok = ar.next;
+                host_accept_done = true;
+            } else {
+                const float* logits = run_decode_impl(m, true, true);
+                if (pen.active()) {
+                    kernels::head::apply_penalties(state_->dev_logits, m, model_.vocab_size,
+                                                   model_.vocab_size, state_->dev_penalty_state,
+                                                   clipped.tokens_dev, pen, hs);
+                }
+                nn::Ctx c = nn::Ctx::over(state_->head().decode_scratch.data(),
+                                          state_->head().decode_scratch.capacity_bytes(), hs);
+                sampler.verify(c, {logits, m, model_.vocab_size}, clipped, rng, state_->dev_accept,
+                               model_.vocab_size, vsc, hws);
             }
-            nn::Ctx c = nn::Ctx::over(state_->head().decode_scratch.data(),
-                                      state_->head().decode_scratch.capacity_bytes(), hs);
-            sampler.verify(c, {logits, m, model_.vocab_size}, clipped, rng, state_->dev_accept,
-                           model_.vocab_size, vsc, hws);
         }
-        CUDA_CHECK(cudaMemcpyAsync(state_->host_accept_pinned, state_->dev_accept,
-                                   sizeof(kernels::head::AcceptResult), cudaMemcpyDeviceToHost,
-                                   hs));
-        cuda::sync_download(hs);
-        check_allreduce();
-
-        const int accepted = std::clamp(state_->host_accept_pinned->accepted, 0, k_draft);
-        const int32_t next_tok = state_->host_accept_pinned->next;
+        if (!host_accept_done) {
+            CUDA_CHECK(cudaMemcpyAsync(state_->host_accept_pinned, state_->dev_accept,
+                                       sizeof(kernels::head::AcceptResult), cudaMemcpyDeviceToHost,
+                                       hs));
+            cuda::sync_download(hs);
+            check_allreduce();
+            accepted = std::clamp(state_->host_accept_pinned->accepted, 0, k_draft);
+            next_tok = state_->host_accept_pinned->next;
+        }
 
         for (int i = 0; i < accepted; ++i) {
             committed[static_cast<std::size_t>(i)] = state_->host_draft_tokens_pinned[i];
@@ -857,6 +1234,9 @@ SpecStats Qwen4Runtime::run_spec_decode(
         seal_committed_blocks(pos);
 
         const std::span<const int32_t> emit_span(committed.data(), static_cast<std::size_t>(emit_n));
+        if (!state_->slots.empty()) {
+            state_->slots[0].suffix.append(round_pos + 1, emit_span);
+        }
         const bool pre_cancelled = cancel.is_requested();
         const bool stopped_by_cb = (on_tokens && !emit_span.empty() && !on_tokens(emit_span));
         const bool cancelled = pre_cancelled || cancel.is_requested();

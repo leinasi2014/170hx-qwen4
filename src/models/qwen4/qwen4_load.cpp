@@ -1717,7 +1717,14 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
     if (model.ple_layer_idx >= 0) {
         const PleParams ple_params = PleParams::from_bundle(model, bundle);
         w->has_ple_table = w->ple_table.load_from_bundle(ple_params, bundle);
-        if (!w->has_ple_table) {
+        if (w->has_ple_table) {
+            if (cfg.parallel != ParallelMode::tp) {
+                const cuda::ScopedDevice guard(stages[0].device);
+                (void)kernels_q4::enable_ple_uva(w->ple_table, true);
+            }
+            w->ple_dev_params = kernels_q4::make_ple_device_params(w->ple_table);
+            w->ple_uva_dev_ptr = w->ple_table.uva_device_ptr();
+        } else {
             std::fprintf(stderr,
                          "seppia[qwen4]: warning: PLE n-gram table not found in checkpoint; "
                          "running with PLE disabled (pass --ple-path to load external table)\n");
