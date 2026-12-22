@@ -15,6 +15,7 @@
 #include <sys/statvfs.h>
 #include <unistd.h>
 #ifdef __linux__
+#include <dirent.h>
 #include <sys/vfs.h>
 #endif
 #endif
@@ -251,14 +252,62 @@ int flock_retry(int fd, int op) noexcept {
 bool same_inode_as_path(int fd, const std::string& path) noexcept {
     struct stat fd_st {};
     struct stat path_st {};
-    return ::fstat(fd, &fd_st) == 0 && ::stat(path.c_str(), &path_st) == 0 &&
+    return ::fstat(fd, &fd_st) == 0 && ::lstat(path.c_str(), &path_st) == 0 &&
            fd_st.st_dev == path_st.st_dev && fd_st.st_ino == path_st.st_ino;
+}
+
+int open_owned_shm_reg(const std::string& path, int flags, mode_t mode,
+                       struct stat* out_st = nullptr) noexcept {
+    const int open_flags = flags | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC;
+    int fd = -1;
+    do {
+        fd = ::open(path.c_str(), open_flags, mode);
+    } while (fd < 0 && errno == EINTR);
+    if (fd < 0) return -1;
+
+    const uid_t euid = ::geteuid();
+    struct stat st {};
+    if (::fstat(fd, &st) != 0) {
+        const int err = errno;
+        (void)::close(fd);
+        errno = err;
+        return -1;
+    }
+    if (!S_ISREG(st.st_mode) || st.st_uid != euid ||
+        (st.st_mode & static_cast<mode_t>(0077)) != 0) {
+        (void)::close(fd);
+        errno = EPERM;
+        return -1;
+    }
+    struct stat lst {};
+    if (::lstat(path.c_str(), &lst) != 0) {
+        const int err = errno;
+        (void)::close(fd);
+        errno = (err == ENOENT) ? ESTALE : err;
+        return -1;
+    }
+    if (!S_ISREG(lst.st_mode) || lst.st_uid != euid ||
+        (lst.st_mode & static_cast<mode_t>(0077)) != 0) {
+        (void)::close(fd);
+        errno = EPERM;
+        return -1;
+    }
+    if (st.st_dev != lst.st_dev || st.st_ino != lst.st_ino) {
+        (void)::close(fd);
+        errno = ESTALE;
+        return -1;
+    }
+    if (out_st != nullptr) *out_st = st;
+    return fd;
 }
 
 int acquire_live_shm_lock(const std::string& lock_path) noexcept {
     for (int attempt = 0; attempt < 64; ++attempt) {
-        const int lfd = ::open(lock_path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
-        if (lfd < 0) return -1;
+        const int lfd = open_owned_shm_reg(lock_path, O_RDWR | O_CREAT, 0600);
+        if (lfd < 0) {
+            if (errno == ESTALE) continue;
+            return -1;
+        }
         if (flock_retry(lfd, LOCK_EX) != 0) {
             (void)::close(lfd);
             return -1;
@@ -275,12 +324,85 @@ void unlink_lock_if_idle(int& lfd, const std::string& data_path,
                          const std::string& lock_path) noexcept {
     if (lfd < 0) return;
     struct stat data_st {};
-    if (::stat(data_path.c_str(), &data_st) != 0 && errno == ENOENT &&
+    if (::lstat(data_path.c_str(), &data_st) != 0 && errno == ENOENT &&
         same_inode_as_path(lfd, lock_path)) {
         (void)::unlink(lock_path.c_str());
     }
     (void)::close(lfd);
     lfd = -1;
+}
+
+void sweep_orphan_ple_shm(uid_t uid, const std::string& current_shm_path,
+                          const std::string& current_lock_path) noexcept {
+    std::string prefix;
+    try {
+        prefix = "seppia_ple_" + std::to_string(static_cast<unsigned long>(uid)) + "_";
+    } catch (...) {
+        return;
+    }
+    DIR* dir = ::opendir("/dev/shm");
+    if (dir == nullptr) return;
+    constexpr std::string_view k_lock_suffix = ".lock";
+    while (const struct dirent* ent = ::readdir(dir)) {
+        const std::string_view name(ent->d_name);
+        if (!name.starts_with(prefix) || name.size() <= prefix.size()) continue;
+        try {
+            if (name.ends_with(k_lock_suffix)) {
+                if (name.size() <= prefix.size() + k_lock_suffix.size()) continue;
+                const std::string lock_path = std::string("/dev/shm/") + std::string(name);
+                const std::string data_path =
+                    lock_path.substr(0, lock_path.size() - k_lock_suffix.size());
+                if (lock_path == current_lock_path || data_path == current_shm_path) continue;
+                struct stat dst {};
+                if (::lstat(data_path.c_str(), &dst) == 0 || errno != ENOENT) continue;
+                const int lfd = open_owned_shm_reg(lock_path, O_RDWR, 0);
+                if (lfd < 0) continue;
+                if (flock_retry(lfd, LOCK_EX | LOCK_NB) == 0 &&
+                    same_inode_as_path(lfd, lock_path) &&
+                    ::lstat(data_path.c_str(), &dst) != 0 && errno == ENOENT) {
+                    (void)::unlink(lock_path.c_str());
+                }
+                (void)::close(lfd);
+                continue;
+            }
+
+            const std::string data_path = std::string("/dev/shm/") + std::string(name);
+            const std::string lock_path = data_path + ".lock";
+            if (data_path == current_shm_path || lock_path == current_lock_path) continue;
+
+            struct stat pre_st {};
+            if (::lstat(data_path.c_str(), &pre_st) != 0 || !S_ISREG(pre_st.st_mode) ||
+                pre_st.st_uid != uid || (pre_st.st_mode & static_cast<mode_t>(0077)) != 0) {
+                continue;
+            }
+
+            int lfd = open_owned_shm_reg(lock_path, O_RDWR | O_CREAT, 0600);
+            if (lfd < 0) continue;
+            if (flock_retry(lfd, LOCK_EX | LOCK_NB) != 0 ||
+                !same_inode_as_path(lfd, lock_path)) {
+                (void)::close(lfd);
+                continue;
+            }
+
+            const int dfd = open_owned_shm_reg(data_path, O_RDWR, 0);
+            if (dfd >= 0) {
+                bool unlinked_data = false;
+                if (flock_retry(dfd, LOCK_EX | LOCK_NB) == 0 &&
+                    same_inode_as_path(dfd, data_path)) {
+                    unlinked_data = (::unlink(data_path.c_str()) == 0);
+                }
+                (void)::close(dfd);
+                if (unlinked_data && same_inode_as_path(lfd, lock_path)) {
+                    (void)::unlink(lock_path.c_str());
+                }
+                (void)::close(lfd);
+            } else {
+                unlink_lock_if_idle(lfd, data_path, lock_path);
+            }
+        } catch (...) {
+        }
+    }
+    (void)::closedir(dir);
 }
 #endif
 
@@ -491,7 +613,7 @@ void SharedPleShm::reset() noexcept {
     if (fd_ >= 0) {
         bool unlinked_data = false;
         // Non-blocking LOCK_EX upgrade succeeds iff this process is the sole remaining holder.
-        if (!path_.empty() && flock_retry(fd_, LOCK_EX | LOCK_NB) == 0 &&
+        if (lfd >= 0 && !path_.empty() && flock_retry(fd_, LOCK_EX | LOCK_NB) == 0 &&
             same_inode_as_path(fd_, path_)) {
             unlinked_data = (::unlink(path_.c_str()) == 0);
         }
@@ -557,10 +679,11 @@ bool SharedPleShm::open_or_create(uint64_t content_key, const std::byte* src_dat
         return false;
     }
 
+    const uid_t uid = ::geteuid();
     std::string shm_path;
     std::string lock_path;
     try {
-        shm_path = "/dev/shm/seppia_ple_" + std::to_string(static_cast<unsigned long>(::geteuid())) +
+        shm_path = "/dev/shm/seppia_ple_" + std::to_string(static_cast<unsigned long>(uid)) +
                    "_" + os::hex_u64(content_key);
         lock_path = shm_path + ".lock";
     } catch (...) {
@@ -575,24 +698,17 @@ bool SharedPleShm::open_or_create(uint64_t content_key, const std::byte* src_dat
         return false;
     }
 
-    const int fd = ::open(shm_path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    struct stat fd_st {};
+    const int fd = open_owned_shm_reg(shm_path, O_RDWR | O_CREAT, 0600, &fd_st);
     if (fd < 0) {
         unlink_lock_if_idle(lfd, shm_path, lock_path);
         set_reason(out_reason, "cannot open /dev/shm PLE segment");
         return false;
     }
 
-    struct stat fd_st {};
-    if (::fstat(fd, &fd_st) != 0 || !same_inode_as_path(fd, shm_path)) {
-        (void)::close(fd);
-        unlink_lock_if_idle(lfd, shm_path, lock_path);
-        set_reason(out_reason, "stale /dev/shm PLE segment inode");
-        return false;
-    }
-
     bool ready = false;
     void* view = nullptr;
-    if (static_cast<std::size_t>(fd_st.st_size) == total_bytes) {
+    if (fd_st.st_size >= 0 && static_cast<std::size_t>(fd_st.st_size) == total_bytes) {
         view = ::mmap(nullptr, total_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
         if (view != MAP_FAILED) {
             const auto* hdr = static_cast<const SharedPleHeader*>(view);
@@ -624,6 +740,8 @@ bool SharedPleShm::open_or_create(uint64_t content_key, const std::byte* src_dat
             set_reason(out_reason, "ftruncate(/dev/shm) failed");
             return false;
         }
+
+        sweep_orphan_ple_shm(uid, shm_path, lock_path);
 
         struct statvfs vfs {};
         if (::statvfs("/dev/shm", &vfs) != 0) {

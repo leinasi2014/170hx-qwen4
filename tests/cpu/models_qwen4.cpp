@@ -24,6 +24,13 @@
 #include <utility>
 #include <vector>
 
+#ifdef __linux__
+#include <fcntl.h>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
 namespace {
 
 using namespace seppia;
@@ -1061,6 +1068,150 @@ void test_ple_shared_mmap_uva_registration() {
         SEPPIA_TEST_CHECK(!std::filesystem::exists(shm_path));
         SEPPIA_TEST_CHECK(!std::filesystem::exists(shm_path + ".lock"));
         g_concurrent_shm = nullptr;
+
+        struct ShmCleanup {
+            std::vector<std::string> paths;
+            int open_fd = -1;
+            ~ShmCleanup() noexcept {
+                if (open_fd >= 0) (void)::close(open_fd);
+                for (const std::string& p : paths) {
+                    (void)::unlink(p.c_str());
+                }
+            }
+        } cleanup{};
+
+        const std::string lock_path = shm_path + ".lock";
+        cleanup.paths.push_back(shm_path);
+        cleanup.paths.push_back(lock_path);
+
+        const std::filesystem::path decoy_path = tmp.child("shm_symlink_target");
+        {
+            std::ofstream decoy(decoy_path, std::ios::binary);
+            decoy.write("DECOY", 5);
+        }
+        SEPPIA_TEST_EQ(::chmod(decoy_path.c_str(), 0600), 0);
+
+        auto create_file_with_mode = [](const std::string& path, mode_t mode) {
+            (void)::unlink(path.c_str());
+            const int fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+            SEPPIA_TEST_CHECK(fd >= 0);
+            SEPPIA_TEST_EQ(::chmod(path.c_str(), mode), 0);
+            const char byte = 0x5A;
+            SEPPIA_TEST_EQ(static_cast<long>(::write(fd, &byte, 1)), 1L);
+            (void)::close(fd);
+        };
+
+        SEPPIA_TEST_EQ(::symlink(decoy_path.c_str(), shm_path.c_str()), 0);
+        {
+            q4::PleHostTable t_sym;
+            SEPPIA_TEST_CHECK(t_sym.load_from_bundle(pp, bundle));
+            const int rw_before = tracker.shared_rw_calls;
+            SEPPIA_TEST_CHECK(!t_sym.enable_uva(true, 1, &shm_fallback_backend));
+            SEPPIA_TEST_CHECK(!t_sym.uva_enabled());
+            SEPPIA_TEST_CHECK(!t_sym.uva_uses_shared_shm());
+            SEPPIA_TEST_EQ(tracker.shared_rw_calls, rw_before);
+            SEPPIA_TEST_EQ(std::filesystem::file_size(decoy_path), std::uintmax_t{5});
+        }
+        (void)::unlink(shm_path.c_str());
+        (void)::unlink(lock_path.c_str());
+
+        SEPPIA_TEST_EQ(::symlink(decoy_path.c_str(), lock_path.c_str()), 0);
+        {
+            q4::PleHostTable t_lsym;
+            SEPPIA_TEST_CHECK(t_lsym.load_from_bundle(pp, bundle));
+            const int rw_before = tracker.shared_rw_calls;
+            SEPPIA_TEST_CHECK(!t_lsym.enable_uva(true, 1, &shm_fallback_backend));
+            SEPPIA_TEST_CHECK(!t_lsym.uva_enabled());
+            SEPPIA_TEST_CHECK(!t_lsym.uva_uses_shared_shm());
+            SEPPIA_TEST_EQ(tracker.shared_rw_calls, rw_before);
+            SEPPIA_TEST_EQ(std::filesystem::file_size(decoy_path), std::uintmax_t{5});
+        }
+        (void)::unlink(lock_path.c_str());
+
+        create_file_with_mode(shm_path, 0644);
+        {
+            q4::PleHostTable t_mode;
+            SEPPIA_TEST_CHECK(t_mode.load_from_bundle(pp, bundle));
+            const int rw_before = tracker.shared_rw_calls;
+            SEPPIA_TEST_CHECK(!t_mode.enable_uva(true, 1, &shm_fallback_backend));
+            SEPPIA_TEST_CHECK(!t_mode.uva_enabled());
+            SEPPIA_TEST_CHECK(!t_mode.uva_uses_shared_shm());
+            SEPPIA_TEST_EQ(tracker.shared_rw_calls, rw_before);
+        }
+        (void)::unlink(shm_path.c_str());
+        (void)::unlink(lock_path.c_str());
+
+        create_file_with_mode(lock_path, 0640);
+        {
+            q4::PleHostTable t_lmode;
+            SEPPIA_TEST_CHECK(t_lmode.load_from_bundle(pp, bundle));
+            const int rw_before = tracker.shared_rw_calls;
+            SEPPIA_TEST_CHECK(!t_lmode.enable_uva(true, 1, &shm_fallback_backend));
+            SEPPIA_TEST_CHECK(!t_lmode.uva_enabled());
+            SEPPIA_TEST_CHECK(!t_lmode.uva_uses_shared_shm());
+            SEPPIA_TEST_EQ(tracker.shared_rw_calls, rw_before);
+        }
+        (void)::unlink(lock_path.c_str());
+
+        {
+            q4::PleHostTable t_reset_guard;
+            SEPPIA_TEST_CHECK(t_reset_guard.load_from_bundle(pp, bundle));
+            SEPPIA_TEST_CHECK(t_reset_guard.enable_uva(true, 1, &shm_fallback_backend));
+            SEPPIA_TEST_EQ(::chmod(lock_path.c_str(), 0644), 0);
+            t_reset_guard.disable_uva();
+            SEPPIA_TEST_CHECK(std::filesystem::exists(shm_path));
+        }
+        (void)::unlink(shm_path.c_str());
+        (void)::unlink(lock_path.c_str());
+
+        const std::string uid_prefix =
+            "/dev/shm/seppia_ple_" + std::to_string(static_cast<unsigned long>(::geteuid())) + "_";
+        const std::string pid_tag = std::to_string(os::process_id());
+        const std::string orphan_data = uid_prefix + "orphanpair" + pid_tag;
+        const std::string orphan_lock = orphan_data + ".lock";
+        const std::string orphan_nolock = uid_prefix + "orphannolock" + pid_tag;
+        const std::string orphan_only_lock = uid_prefix + "orphanonlylock" + pid_tag + ".lock";
+        const std::string live_data = uid_prefix + "liveheld" + pid_tag;
+        const std::string live_lock = live_data + ".lock";
+        const std::string bad_mode_entry = uid_prefix + "badmode" + pid_tag;
+        cleanup.paths.push_back(orphan_data);
+        cleanup.paths.push_back(orphan_lock);
+        cleanup.paths.push_back(orphan_nolock);
+        cleanup.paths.push_back(orphan_nolock + ".lock");
+        cleanup.paths.push_back(orphan_only_lock);
+        cleanup.paths.push_back(live_data);
+        cleanup.paths.push_back(live_lock);
+        cleanup.paths.push_back(bad_mode_entry);
+
+        create_file_with_mode(orphan_data, 0600);
+        create_file_with_mode(orphan_lock, 0600);
+        create_file_with_mode(orphan_nolock, 0600);
+        create_file_with_mode(orphan_only_lock, 0600);
+        create_file_with_mode(bad_mode_entry, 0644);
+        create_file_with_mode(live_lock, 0600);
+        (void)::unlink(live_data.c_str());
+        cleanup.open_fd = ::open(live_data.c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+        SEPPIA_TEST_CHECK(cleanup.open_fd >= 0);
+        SEPPIA_TEST_EQ(::flock(cleanup.open_fd, LOCK_SH), 0);
+
+        {
+            q4::PleHostTable t_sweep;
+            SEPPIA_TEST_CHECK(t_sweep.load_from_bundle(pp, bundle));
+            SEPPIA_TEST_CHECK(t_sweep.enable_uva(true, 1, &shm_fallback_backend));
+            SEPPIA_TEST_CHECK(t_sweep.uva_enabled());
+            SEPPIA_TEST_CHECK(t_sweep.uva_uses_shared_shm());
+            SEPPIA_TEST_CHECK(!std::filesystem::exists(orphan_data));
+            SEPPIA_TEST_CHECK(!std::filesystem::exists(orphan_lock));
+            SEPPIA_TEST_CHECK(!std::filesystem::exists(orphan_nolock));
+            SEPPIA_TEST_CHECK(!std::filesystem::exists(orphan_nolock + ".lock"));
+            SEPPIA_TEST_CHECK(!std::filesystem::exists(orphan_only_lock));
+            SEPPIA_TEST_CHECK(std::filesystem::exists(live_data));
+            SEPPIA_TEST_CHECK(std::filesystem::exists(live_lock));
+            SEPPIA_TEST_CHECK(std::filesystem::exists(bad_mode_entry));
+            t_sweep.disable_uva();
+        }
+        SEPPIA_TEST_CHECK(!std::filesystem::exists(shm_path));
+        SEPPIA_TEST_CHECK(!std::filesystem::exists(lock_path));
     }
 #endif
 

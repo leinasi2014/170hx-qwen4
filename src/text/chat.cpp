@@ -867,7 +867,7 @@ XmlCloseVerdict validate_xml_next_param(const XmlToolState& st, std::string_view
   const bool has_schema = props != nullptr;
   const bool declared = has_schema && props->contains(std::string(param_name));
   if (has_schema && !declared) return XmlCloseVerdict::reject_literal;
-  if (has_explicit_close && declared) {
+  if (!nested_active && has_explicit_close && declared) {
     if (after_param_open.empty()) {
       return is_eof ? XmlCloseVerdict::confirm_close : XmlCloseVerdict::need_more;
     }
@@ -880,51 +880,72 @@ XmlCloseVerdict validate_xml_next_param(const XmlToolState& st, std::string_view
     }
   }
 
-  const std::string_view probe_body = after_param_open.substr(
-      0, std::min(after_param_open.size(), k_max_value_probe_bytes + k_max_xml_tag_bytes));
-  const std::size_t p2 = find_tag_respecting_json_strings(probe_body, k_param_close);
-  const std::size_t i2 = find_tag_respecting_json_strings(probe_body, k_fn_close);
-  if (p2 < i2) {
-    const std::string_view after_p2 =
-        lstrip_unicode(after_param_open.substr(p2 + k_param_close.size()));
-    if (after_p2.empty()) {
-      return (is_eof || probe_bytes >= k_max_value_probe_bytes) ? XmlCloseVerdict::confirm_close
-                                                                : XmlCloseVerdict::need_more;
+  const auto probe_incomplete = [&]() noexcept {
+    if (is_eof) return XmlCloseVerdict::confirm_close;
+    if (probe_bytes >= k_max_value_probe_bytes) {
+      return nested_active ? XmlCloseVerdict::reject_literal : XmlCloseVerdict::confirm_close;
     }
-    if (after_p2.starts_with(k_fn_close)) {
-      return validate_xml_invoke_tail(st, after_p2.substr(k_fn_close.size()), nested_active, is_eof);
+    return XmlCloseVerdict::need_more;
+  };
+
+  constexpr std::size_t k_probe_window = k_max_value_probe_bytes + k_max_xml_tag_bytes;
+  std::string_view cur_body = after_param_open;
+  std::size_t consumed = 0;
+  while (consumed < k_probe_window) {
+    const std::string_view probe_body =
+        cur_body.substr(0, std::min(cur_body.size(), k_probe_window - consumed));
+    const std::size_t p2 = find_tag_respecting_json_strings(probe_body, k_param_close);
+    const std::size_t i2 = find_tag_respecting_json_strings(probe_body, k_fn_close);
+    if (p2 < i2) {
+      const std::string_view raw_after_p2 = cur_body.substr(p2 + k_param_close.size());
+      const std::string_view after_p2 = lstrip_unicode(raw_after_p2);
+      if (after_p2.empty()) {
+        return probe_incomplete();
+      }
+      if (after_p2.starts_with(k_fn_close)) {
+        return validate_xml_invoke_tail(st, after_p2.substr(k_fn_close.size()), nested_active,
+                                        is_eof);
+      }
+      if (is_partial_prefix(after_p2, k_fn_close)) {
+        return is_eof ? XmlCloseVerdict::confirm_close : XmlCloseVerdict::need_more;
+      }
+      if (after_p2.starts_with(k_tool_call_close)) {
+        return validate_xml_close_tail(st, after_p2.substr(k_tool_call_close.size()), nested_active,
+                                       is_eof);
+      }
+      if (is_partial_prefix(after_p2, k_tool_call_close)) {
+        return is_eof ? XmlCloseVerdict::confirm_close : XmlCloseVerdict::need_more;
+      }
+      const ParsedHeader pm2 = parse_tag_header(after_p2, k_param_open, ">");
+      if (pm2.status == HeaderStatus::matched && !strip_unicode(pm2.inner).empty()) {
+        if (!nested_active) return XmlCloseVerdict::confirm_close;
+        const std::string_view next_name = strip_unicode(pm2.inner);
+        if (has_schema && !props->contains(std::string(next_name))) {
+          return XmlCloseVerdict::reject_literal;
+        }
+        const std::size_t ws_skipped = raw_after_p2.size() - after_p2.size();
+        consumed += p2 + k_param_close.size() + ws_skipped + pm2.end;
+        cur_body = after_p2.substr(pm2.end);
+        continue;
+      }
+      if (pm2.status == HeaderStatus::incomplete) {
+        return is_eof ? XmlCloseVerdict::confirm_close : XmlCloseVerdict::need_more;
+      }
+      const ParsedHeader im2 = parse_tag_header(after_p2, k_fn_open, ">");
+      if (im2.status == HeaderStatus::matched && !strip_unicode(im2.inner).empty()) {
+        return validate_xml_invoke_tail(st, after_p2, nested_active, is_eof);
+      }
+      return im2.status == HeaderStatus::incomplete
+                 ? (is_eof ? XmlCloseVerdict::confirm_close : XmlCloseVerdict::need_more)
+                 : XmlCloseVerdict::reject_literal;
     }
-    if (is_partial_prefix(after_p2, k_fn_close)) {
-      return is_eof ? XmlCloseVerdict::confirm_close : XmlCloseVerdict::need_more;
+    if (i2 != std::string_view::npos) {
+      return validate_xml_invoke_tail(st, cur_body.substr(i2 + k_fn_close.size()), nested_active,
+                                      is_eof);
     }
-    if (after_p2.starts_with(k_tool_call_close)) {
-      return validate_xml_close_tail(st, after_p2.substr(k_tool_call_close.size()), nested_active,
-                                     is_eof);
-    }
-    if (is_partial_prefix(after_p2, k_tool_call_close)) {
-      return is_eof ? XmlCloseVerdict::confirm_close : XmlCloseVerdict::need_more;
-    }
-    const ParsedHeader pm2 = parse_tag_header(after_p2, k_param_open, ">");
-    if (pm2.status == HeaderStatus::matched && !strip_unicode(pm2.inner).empty()) {
-      return XmlCloseVerdict::confirm_close;
-    }
-    if (pm2.status == HeaderStatus::incomplete) {
-      return is_eof ? XmlCloseVerdict::confirm_close : XmlCloseVerdict::need_more;
-    }
-    const ParsedHeader im2 = parse_tag_header(after_p2, k_fn_open, ">");
-    if (im2.status == HeaderStatus::matched && !strip_unicode(im2.inner).empty()) {
-      return validate_xml_invoke_tail(st, after_p2, nested_active, is_eof);
-    }
-    return im2.status == HeaderStatus::incomplete
-               ? (is_eof ? XmlCloseVerdict::confirm_close : XmlCloseVerdict::need_more)
-               : XmlCloseVerdict::reject_literal;
+    return probe_incomplete();
   }
-  if (i2 != std::string_view::npos) {
-    return validate_xml_invoke_tail(st, after_param_open.substr(i2 + k_fn_close.size()),
-                                    nested_active, is_eof);
-  }
-  return (is_eof || probe_bytes >= k_max_value_probe_bytes) ? XmlCloseVerdict::confirm_close
-                                                            : XmlCloseVerdict::need_more;
+  return probe_incomplete();
 }
 
 XmlCloseVerdict classify_xml_value_close(const XmlToolState& st, std::size_t pos,

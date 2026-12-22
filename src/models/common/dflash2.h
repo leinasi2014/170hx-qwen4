@@ -748,10 +748,10 @@ class DFlash2 final : public draft::Drafter {
     void observe_tokens(std::span<const int32_t> tokens) noexcept;
     void sync_shortlist(Stream stream) { sync_active_shortlist(stream); }
 
-    bool supports_tree_mode() const noexcept { return !shared_.sharded_unembed; }
+    bool supports_tree_mode() const noexcept override { return !shared_.sharded_unembed; }
     void configure_tree(const TreeConfig& cfg) noexcept;
     const TreeConfig& tree_config() const noexcept { return tree_cfg_; }
-    void set_suffix_hint(int match_len, std::span<const int32_t> tokens) noexcept;
+    void set_suffix_hint(int match_len, std::span<const int32_t> tokens) noexcept override;
     TreeProposal tree_proposal_buffers() const noexcept;
     TreeProposal tree_proposal_buffers_slot(int slot) const;
 
@@ -766,7 +766,7 @@ class DFlash2 final : public draft::Drafter {
 
     int cascade_draft_tokens(int32_t anchor_token, int base_pos, int rope_offset, float temperature,
                              uint64_t seed, std::span<int32_t> out_tokens,
-                             std::span<float> out_confs, Stream stream);
+                             std::span<float> out_confs, Stream stream) override;
     int cascade_draft_tokens_slot(int slot, int32_t anchor_token, int base_pos, int rope_offset,
                                   float temperature, uint64_t seed, std::span<int32_t> out_tokens,
                                   std::span<float> out_confs, Stream stream);
