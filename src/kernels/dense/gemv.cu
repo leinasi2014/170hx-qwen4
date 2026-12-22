@@ -129,14 +129,22 @@ struct GemvEpi {
     int rows;
     float* out_f32;
     uint16_t* out_bf16;
+    DenseEpilogue epi{};
 
     __device__ __forceinline__ int input_of(int) const { return 0; }
     __device__ __forceinline__ const __nv_bfloat16* x_of(int) const { return x; }
 
     __device__ __forceinline__ void store1(int row, int m, float v) const {
         const std::size_t off = static_cast<std::size_t>(m) * rows + row;
-        if (out_bf16 != nullptr) out_bf16[off] = f32_to_bf16_bits(v);
-        else out_f32[off] = round_bf16(v);
+        if (out_bf16 != nullptr) {
+            if (epi.kind == DenseEpilogueKind::add_residual) {
+                out_bf16[off] = f32_to_bf16_bits(bf16_bits_to_f32(out_bf16[off]) + v);
+            } else {
+                out_bf16[off] = f32_to_bf16_bits(v);
+            }
+        } else {
+            out_f32[off] = round_bf16(v);
+        }
     }
 };
 
@@ -4885,26 +4893,26 @@ namespace {
 
 template <int M>
 void launch_gemv_tile(const weights::Dense& w, const void* x_bf16, float* out_f32,
-                      uint16_t* out_bf16, int sms, bool use_pdl, bool use_l2, cudaStream_t stream) {
-    GemvEpi<M> epi{static_cast<const __nv_bfloat16*>(x_bf16), w.rows, out_f32, out_bf16};
+                      uint16_t* out_bf16, int sms, bool use_pdl, bool use_l2, cudaStream_t stream,
+                      DenseEpilogue epi) {
+    GemvEpi<M> ge{static_cast<const __nv_bfloat16*>(x_bf16), w.rows, out_f32, out_bf16, epi};
     if (w.row_map != nullptr) {
-        launch_tile_format<M, GemvEpi<M>, true>(w, sms, use_pdl, use_l2, stream, epi);
+        launch_tile_format<M, GemvEpi<M>, true>(w, sms, use_pdl, use_l2, stream, ge);
     } else {
-        launch_tile_format<M, GemvEpi<M>, false>(w, sms, use_pdl, use_l2, stream, epi);
+        launch_tile_format<M, GemvEpi<M>, false>(w, sms, use_pdl, use_l2, stream, ge);
     }
 }
 
 void launch_gemv_tile_batched(const weights::Dense& w, int m_total, const void* x_bf16,
                               float* out_f32, uint16_t* out_bf16, int sms, bool use_pdl,
-                              bool use_l2, cudaStream_t stream) {
+                              bool use_l2, cudaStream_t stream, DenseEpilogue epi) {
     SEPPIA_CHECK(m_total > k_max_decode_m && m_total <= k_max_batched_decode_m,
                  "dense::gemv: m must be in 1..64");
-    GemvEpi<1> epi{static_cast<const __nv_bfloat16*>(x_bf16), w.rows, out_f32, out_bf16};
+    GemvEpi<1> ge{static_cast<const __nv_bfloat16*>(x_bf16), w.rows, out_f32, out_bf16, epi};
     if (w.row_map != nullptr) {
-        launch_tile_format_batched<GemvEpi<1>, true>(w, m_total, sms, use_pdl, use_l2, stream, epi);
+        launch_tile_format_batched<GemvEpi<1>, true>(w, m_total, sms, use_pdl, use_l2, stream, ge);
     } else {
-        launch_tile_format_batched<GemvEpi<1>, false>(w, m_total, sms, use_pdl, use_l2, stream,
-                                                      epi);
+        launch_tile_format_batched<GemvEpi<1>, false>(w, m_total, sms, use_pdl, use_l2, stream, ge);
     }
 }
 
@@ -4912,11 +4920,12 @@ template <int M>
 void launch_dp4a_gemv_prepared(const weights::Dense& w, const Q8ScratchDev& q8, const void* x_bf16,
                                uint16_t* out_bf16, int sms, bool use_pdl, bool use_l2,
                                cudaStream_t stream) {
-    GemvEpi<M> epi{static_cast<const __nv_bfloat16*>(x_bf16), w.rows, nullptr, out_bf16};
+    GemvEpi<M> ge{static_cast<const __nv_bfloat16*>(x_bf16), w.rows, nullptr, out_bf16,
+                  DenseEpilogue{}};
     if (w.row_map != nullptr) {
-        launch_dp4a_gemv<M, GemvEpi<M>, true>(w, q8, sms, use_pdl, use_l2, stream, epi);
+        launch_dp4a_gemv<M, GemvEpi<M>, true>(w, q8, sms, use_pdl, use_l2, stream, ge);
     } else {
-        launch_dp4a_gemv<M, GemvEpi<M>, false>(w, q8, sms, use_pdl, use_l2, stream, epi);
+        launch_dp4a_gemv<M, GemvEpi<M>, false>(w, q8, sms, use_pdl, use_l2, stream, ge);
     }
 }
 
@@ -4924,23 +4933,28 @@ void launch_dp4a_gemv_prepared_batched(const weights::Dense& w, int m_total,
                                        const Q8ScratchDev& q8, const void* x_bf16,
                                        uint16_t* out_bf16, int sms, bool use_pdl, bool use_l2,
                                        cudaStream_t stream) {
-    GemvEpi<1> epi{static_cast<const __nv_bfloat16*>(x_bf16), w.rows, nullptr, out_bf16};
+    GemvEpi<1> ge{static_cast<const __nv_bfloat16*>(x_bf16), w.rows, nullptr, out_bf16,
+                  DenseEpilogue{}};
     if (w.row_map != nullptr) {
         launch_dp4a_gemv_batched<GemvEpi<1>, true>(w, m_total, q8, sms, use_pdl, use_l2, stream,
-                                                   epi);
+                                                   ge);
     } else {
         launch_dp4a_gemv_batched<GemvEpi<1>, false>(w, m_total, q8, sms, use_pdl, use_l2, stream,
-                                                    epi);
+                                                    ge);
     }
 }
 
 void run_gemv(const void* x_bf16, int m, int k, const weights::Dense& w, float* out_f32,
-              uint16_t* out_bf16, const gpu::Facts& facts, const gpu::Paths& paths, Stream stream) {
+              uint16_t* out_bf16, const gpu::Facts& facts, const gpu::Paths& paths, Stream stream,
+              DenseEpilogue epi = {}) {
     SEPPIA_CHECK(x_bf16 && (out_f32 || out_bf16), "dense::gemv: null argument");
+    SEPPIA_CHECK(epi.kind == DenseEpilogueKind::none || out_bf16 != nullptr,
+                 "dense::gemv: epilogue requires bf16 output");
     validate_dense(w, k, true);
     auto make = [&](auto mc) {
         constexpr int MM = std::decay_t<decltype(mc)>::value;
-        return GemvEpi<MM>{static_cast<const __nv_bfloat16*>(x_bf16), w.rows, out_f32, out_bf16};
+        return GemvEpi<MM>{static_cast<const __nv_bfloat16*>(x_bf16), w.rows, out_f32, out_bf16,
+                           epi};
     };
     if (k == 128) {
         dispatch_gemv<128, 0, 2, 1, GemvEpi, false>(w, m, facts, paths, stream, make);
@@ -4979,12 +4993,13 @@ void run_gemv(const void* x_bf16, int m, int k, const weights::Dense& w, float* 
             (paths.l2_hints == gpu::L2HintMode::evict_first) && facts.has_l2_evict_first;
         if (m > k_max_decode_m) {
             launch_gemv_tile_batched(w, m, x_bf16, out_f32, out_bf16, facts.sms, use_pdl, use_l2,
-                                     stream);
+                                     stream, epi);
             return;
         }
         dispatch_m(m, "dense::gemv: m must be in 1..8", [&](auto mc) {
             launch_gemv_tile<std::decay_t<decltype(mc)>::value>(w, x_bf16, out_f32, out_bf16,
-                                                                facts.sms, use_pdl, use_l2, stream);
+                                                                facts.sms, use_pdl, use_l2, stream,
+                                                                epi);
         });
     }
 }
@@ -4997,8 +5012,9 @@ void gemv(const void* x_bf16, int m, int k, const weights::Dense& w, float* out,
 }
 
 void gemv_bf16(const void* x_bf16, int m, int k, const weights::Dense& w, void* out_bf16,
-               const gpu::Facts& facts, const gpu::Paths& paths, Stream stream) {
-    run_gemv(x_bf16, m, k, w, nullptr, static_cast<uint16_t*>(out_bf16), facts, paths, stream);
+               const gpu::Facts& facts, const gpu::Paths& paths, Stream stream,
+               DenseEpilogue epi) {
+    run_gemv(x_bf16, m, k, w, nullptr, static_cast<uint16_t*>(out_bf16), facts, paths, stream, epi);
 }
 
 void ensure_q8_scratch(Stream stream) {

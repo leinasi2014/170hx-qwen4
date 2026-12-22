@@ -7,6 +7,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
 namespace seppia::kernels::dense {
 
@@ -51,11 +52,21 @@ void head(const void* x_bf16, int m, const weights::Dense& w, float* out, const 
 
 bool supports_gemv(const weights::Dense& w, int rows) noexcept;
 
+enum class DenseEpilogueKind : uint8_t { none = 0, add_residual = 1 };
+
+struct DenseEpilogue {
+    DenseEpilogueKind kind = DenseEpilogueKind::none;
+    float act_clamp = 0.0f;
+};
+static_assert(std::is_trivially_copyable_v<DenseEpilogue>);
+static_assert(!std::is_polymorphic_v<DenseEpilogue>);
+
 void gemv(const void* x_bf16, int m, int k, const weights::Dense& w, float* out,
           const gpu::Facts& facts, const gpu::Paths& paths, Stream stream);
 
 void gemv_bf16(const void* x_bf16, int m, int k, const weights::Dense& w, void* out_bf16,
-               const gpu::Facts& facts, const gpu::Paths& paths, Stream stream);
+               const gpu::Facts& facts, const gpu::Paths& paths, Stream stream,
+               DenseEpilogue epi = {});
 
 struct Q8Scratch {
     int32_t* qs = nullptr;
@@ -116,6 +127,28 @@ void dequant_fp8_rows(const weights::Dense& w, void* out_fp8, float* out_scales,
 
 void dequant_int8_rows(const weights::Dense& w, int8_t* out_i8, float* out_scales, int pad_rows,
                        Stream stream);
+
+struct W8A8Gemm {
+    const void* x_i8 = nullptr;
+    int ldx = 0;
+    const void* w_i8 = nullptr;
+    int ldw = 0;
+    const float* x_scales = nullptr;
+    const float* w_scales = nullptr;
+    void* y_bf16 = nullptr;
+    int ldy = 0;
+    int m = 0;
+    int n = 0;
+    int k = 0;
+    bool w_sign_mag = false;
+};
+static_assert(std::is_trivially_copyable_v<W8A8Gemm>);
+static_assert(!std::is_polymorphic_v<W8A8Gemm>);
+
+bool supports_w8a8_gemm(int m, int n, int k, int ldx, int ldw, int ldy,
+                        const gpu::Facts& facts) noexcept;
+
+void w8a8_gemm(const W8A8Gemm& args, const gpu::Facts& facts, Stream stream);
 
 void quantize_fp8_rows(const void* w_bf16, int rows, int cols, void* out_fp8, float* out_scales,
                        Stream stream);
