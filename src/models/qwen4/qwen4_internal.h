@@ -3,6 +3,7 @@
 #include "core/cuda/allreduce.h"
 #include "core/cuda/arena.h"
 #include "core/cuda/heap.h"
+#include "core/cuda/l2_window.h"
 #include "core/cuda/memory.h"
 #include "core/cuda/peer.h"
 #include "core/cuda/stream.h"
@@ -427,6 +428,8 @@ struct StageState {
 
     cuda::Arena decode_scratch;
     cuda::Arena prefill_scratch;
+
+    cuda::L2PersistPartition l2_persist_partition;
 
     int num_full() const noexcept { return static_cast<int>(full_layers.size()); }
     int num_gdn() const noexcept { return static_cast<int>(gdn_layers.size()); }

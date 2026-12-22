@@ -213,13 +213,13 @@ void quantize_int4_g128(const __nv_bfloat16* w_bf16, int rows, int cols, uint32_
                         uint16_t* out_scales_f16, Stream stream);
 
 void int4_gemv_bf16(const __nv_bfloat16* x, int m, const weights::Dense& w, __nv_bfloat16* out,
-                    bool add_to_out, Stream stream);
+                    bool add_to_out, Stream stream, bool use_l2 = false);
 
 bool supports_q6k_lm_head_topk(const weights::Dense& w, int m, int top_k) noexcept;
 
 void q6k_lm_head_topk(const __nv_bfloat16* x, int m, int k, const weights::Dense& w,
                       int valid_vocab, int top_k, int32_t* q8_qs_ws, float* q8_d_ws,
-                      float* stage_vals, int32_t* stage_ids, Stream stream);
+                      float* stage_vals, int32_t* stage_ids, Stream stream, bool use_l2 = false);
 
 void grouped_conv_add_norm(const __nv_bfloat16* x, const __nv_bfloat16* delta,
                            const __nv_bfloat16* base, const __nv_bfloat16* norm_w,

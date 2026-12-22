@@ -57,6 +57,14 @@ Facts read(int device_index) {
     }
 
     f.l2_bytes = prop.l2CacheSize > 0 ? static_cast<std::size_t>(prop.l2CacheSize) : 0;
+    f.persisting_l2_max_bytes =
+        prop.persistingL2CacheMaxSize > 0
+            ? static_cast<std::size_t>(prop.persistingL2CacheMaxSize)
+            : 0;
+    f.access_policy_max_window_bytes =
+        prop.accessPolicyMaxWindowSize > 0
+            ? static_cast<std::size_t>(prop.accessPolicyMaxWindowSize)
+            : 0;
     f.vram_bytes = prop.totalGlobalMem;
 
     CUDA_CHECK(cudaRuntimeGetVersion(&f.cuda_runtime_version));
@@ -64,19 +72,6 @@ Facts read(int device_index) {
 
     int coop = 0;
     CUDA_CHECK(cudaDeviceGetAttribute(&coop, cudaDevAttrCooperativeLaunch, device_index));
-    f.has_coop_launch = (coop != 0);
-
-    const int cc = f.cc();
-    f.has_fp8 = (cc >= 89);
-    f.has_pdl = (cc >= 90);
-
-#if CUDART_VERSION == 12040 || CUDART_VERSION >= 13040
-    f.has_l2_evict_first =
-        (cc >= 80 && (f.cuda_runtime_version == 12040 || f.cuda_runtime_version >= 13040) &&
-         f.cuda_driver_version >= 12040);
-#else
-    f.has_l2_evict_first = false;
-#endif
 
     int cluster_attr = 0;
 #if CUDART_VERSION >= 11080
@@ -85,20 +80,28 @@ Facts read(int device_index) {
         cluster_attr = 0;
     }
 #endif
-    f.has_clusters = (cc >= 90 && cluster_attr != 0);
 
+    compute_facts_flags(
+        f, FactsFlagInput{
+               .cc_major = f.cc_major,
+               .cc_minor = f.cc_minor,
+               .cuda_runtime_version = f.cuda_runtime_version,
+               .cuda_driver_version = f.cuda_driver_version,
+               .has_coop_launch = (coop != 0),
+               .has_cluster_attr = (cluster_attr != 0),
+               .has_graph_conditionals_compiled =
 #if CUDART_VERSION >= 12080
-    f.has_graph_conditionals =
-        (f.cuda_runtime_version >= 12080 && f.cuda_driver_version >= 12080);
+                   true,
 #else
-    f.has_graph_conditionals = false;
+                   false,
 #endif
-
+               .has_sm120a_image =
 #ifdef SEPPIA_HAS_SM120A
-    f.has_block_scaled_mma = (cc == 120);
+                   (f.cc() == 120),
 #else
-    f.has_block_scaled_mma = false;
+                   false,
 #endif
+           });
 
     return f;
 }

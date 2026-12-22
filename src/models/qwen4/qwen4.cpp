@@ -303,7 +303,7 @@ Qwen4Runtime::Qwen4Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
     ps.decode_graph.hit(graphs_enabled_, "disabled by config", false);
     ps.l2_hints.hit(paths.l2_hints == gpu::L2HintMode::evict_first,
                     cfg_.facts.has_l2_evict_first ? "disabled by profile"
-                                                  : "requires sm_80+ & CUDA 12.4/13.4+",
+                                                  : "requires sm_80+ & CUDA 12.4+",
                     false);
     const LayerWeights& first_lw =
         weights_->stages[0].layers[static_cast<std::size_t>(state_->stages[0].spec.layer_begin)];
@@ -607,6 +607,12 @@ Qwen4Runtime::~Qwen4Runtime() noexcept {
     int prev = -1;
     (void)cudaGetDevice(&prev);
     if (state_) {
+        for (StageState& st : state_->stages) {
+            (void)cudaSetDevice(st.spec.device);
+            if (st.stream) cuda::clear_l2_access_window(st.stream.get());
+            if (st.aux_stream) cuda::clear_l2_access_window(st.aux_stream.get());
+            st.l2_persist_partition.reset();
+        }
         const std::size_t n = std::min(state_->stages.size(), sharded_unembed_.buf.size());
         for (std::size_t r = 0; r < n; ++r) {
             (void)cudaSetDevice(state_->stages[r].spec.device);
@@ -1178,6 +1184,10 @@ void Qwen4Runtime::allocate_stage_state(StageState& st, int ctx_tokens) {
         st.qsa_arena = cuda::Arena{};
     }
 
+    if (st.stream) cuda::clear_l2_access_window(st.stream.get());
+    if (st.aux_stream) cuda::clear_l2_access_window(st.aux_stream.get());
+    st.l2_persist_partition.reset();
+
     std::size_t gdn_slot_bytes = 0;
     if (ng > 0) {
         const std::size_t conv_b = gdn_conv_layer_elems(local_model_) * sizeof(float);
@@ -1202,6 +1212,49 @@ void Qwen4Runtime::allocate_stage_state(StageState& st, int ctx_tokens) {
                 ss.gdn_conv[g] = reinterpret_cast<float*>(ss.gdn_base + c_off[i]);
                 ss.gdn_rec[g] = reinterpret_cast<float*>(ss.gdn_base + r_off[i]);
             }
+        }
+        const std::size_t active_gdn_bytes = n_live * gdn_slot_bytes;
+        const gpu::L2PersistPlan l2_plan =
+            gpu::plan_l2_persist(cfg_.facts, cfg_.profile.precision.paths, active_gdn_bytes);
+        if (l2_plan.enabled()) {
+            st.l2_persist_partition =
+                cuda::L2PersistPartition(l2_plan.partition_bytes, st.spec.device);
+            if (st.l2_persist_partition.active()) {
+                if (st.l2_persist_partition.bytes() < l2_plan.window_bytes) {
+                    st.l2_persist_partition.reset();
+                    perf::state().l2_persist.hit(false, "working set exceeds persist limit", false);
+                } else {
+                    const cuda::L2WindowSpec spec{
+                        .base_ptr = st.gdn_arena.data(),
+                        .num_bytes = l2_plan.window_bytes,
+                        .hit_ratio = l2_plan.hit_ratio,
+                        .hit_prop = cudaAccessPropertyPersisting,
+                        .miss_prop = cudaAccessPropertyNormal,
+                    };
+                    if (cuda::apply_l2_access_window(s, spec)) {
+                        if (st.aux_stream) {
+                            (void)cuda::apply_l2_access_window(st.aux_stream.get(), spec);
+                        }
+                        perf::state().l2_persist.hit(true);
+                    } else {
+                        st.l2_persist_partition.reset();
+                        perf::state().l2_persist.hit(false, "apply_failed", true);
+                    }
+                }
+            } else {
+                perf::state().l2_persist.hit(false, "limit_failed", true);
+            }
+        } else if (cfg_.profile.precision.paths.l2_persist != gpu::L2PersistMode::active_state) {
+            perf::state().l2_persist.hit(
+                false,
+                gpu::supports_l2_persist(cfg_.facts) ? "disabled by profile"
+                                                     : "requires >=32MiB L2 & >=16MiB persist",
+                false);
+        } else if (gpu::supports_l2_persist(cfg_.facts) &&
+                   active_gdn_bytes > gpu::max_l2_persist_budget(cfg_.facts)) {
+            perf::state().l2_persist.hit(false, "working set exceeds persist limit", false);
+        } else {
+            perf::state().l2_persist.hit(false, "unavailable", false);
         }
     } else {
         st.gdn_arena = cuda::Arena{};

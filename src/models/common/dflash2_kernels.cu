@@ -315,7 +315,7 @@ quantize_int4_g128_kernel(const __nv_bfloat16* __restrict__ w_bf16, int rows, in
     }
 }
 
-template <int SplitK, bool AddToOut>
+template <int SplitK, bool AddToOut, seppia::kernels::l2::Evict Evict>
 __global__ void __launch_bounds__(SplitK * 32)
 int4_gemv_bf16_kernel(const __nv_bfloat16* __restrict__ x, int m,
                       const uint32_t* __restrict__ qwords,
@@ -339,14 +339,14 @@ int4_gemv_bf16_kernel(const __nv_bfloat16* __restrict__ x, int m,
     const uint16_t* sa_base = scales_f16 + static_cast<std::size_t>(valid_a ? ra : 0) * num_groups;
     const uint16_t* sb_base = scales_f16 + static_cast<std::size_t>(valid_b ? rb : 0) * num_groups;
     const __nv_bfloat16* x_row = x + static_cast<std::size_t>(lx ? g : 0) * static_cast<std::size_t>(cols);
-    const uint64_t wpol = seppia::kernels::l2::policy<seppia::kernels::l2::Evict::first>();
+    const uint64_t wpol = seppia::kernels::l2::policy<Evict>();
 
     float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     for (int grp = warp; grp < num_groups; grp += SplitK) {
         const std::size_t w_off = static_cast<std::size_t>(grp) * 16u + static_cast<std::size_t>(t) * 4u;
-        const uint4 av = valid_a ? seppia::kernels::l2::ld_stream<seppia::kernels::l2::Evict::first>(qa_base + w_off, wpol)
+        const uint4 av = valid_a ? seppia::kernels::l2::ld_stream<Evict>(qa_base + w_off, wpol)
                                  : make_uint4(0x88888888u, 0x88888888u, 0x88888888u, 0x88888888u);
-        const uint4 bv = valid_b ? seppia::kernels::l2::ld_stream<seppia::kernels::l2::Evict::first>(qb_base + w_off, wpol)
+        const uint4 bv = valid_b ? seppia::kernels::l2::ld_stream<Evict>(qb_base + w_off, wpol)
                                  : make_uint4(0x88888888u, 0x88888888u, 0x88888888u, 0x88888888u);
         const float sa = valid_a ? __half2float(__ushort_as_half(__ldg(sa_base + grp))) : 0.0f;
         const float sb = valid_b ? __half2float(__ushort_as_half(__ldg(sb_base + grp))) : 0.0f;
@@ -408,7 +408,7 @@ int4_gemv_bf16_kernel(const __nv_bfloat16* __restrict__ x, int m,
     }
 }
 
-template <int SplitK, int MaxTiles, bool AddToOut>
+template <int SplitK, int MaxTiles, bool AddToOut, seppia::kernels::l2::Evict Evict>
 __global__ void __launch_bounds__(SplitK * 32)
 int4_gemv_bf16_batched_kernel(const __nv_bfloat16* __restrict__ x, int m,
                               const uint32_t* __restrict__ qwords,
@@ -430,7 +430,7 @@ int4_gemv_bf16_batched_kernel(const __nv_bfloat16* __restrict__ x, int m,
     const uint32_t* qb_base = qwords + static_cast<std::size_t>(valid_b ? rb : 0) * row_words;
     const uint16_t* sa_base = scales_f16 + static_cast<std::size_t>(valid_a ? ra : 0) * num_groups;
     const uint16_t* sb_base = scales_f16 + static_cast<std::size_t>(valid_b ? rb : 0) * num_groups;
-    const uint64_t wpol = seppia::kernels::l2::policy<seppia::kernels::l2::Evict::first>();
+    const uint64_t wpol = seppia::kernels::l2::policy<Evict>();
 
     float acc[MaxTiles][4];
 #pragma unroll
@@ -445,12 +445,10 @@ int4_gemv_bf16_batched_kernel(const __nv_bfloat16* __restrict__ x, int m,
         const std::size_t w_off =
             static_cast<std::size_t>(grp) * 16u + static_cast<std::size_t>(t) * 4u;
         const uint4 av =
-            valid_a ? seppia::kernels::l2::ld_stream<seppia::kernels::l2::Evict::first>(
-                          qa_base + w_off, wpol)
+            valid_a ? seppia::kernels::l2::ld_stream<Evict>(qa_base + w_off, wpol)
                     : make_uint4(0x88888888u, 0x88888888u, 0x88888888u, 0x88888888u);
         const uint4 bv =
-            valid_b ? seppia::kernels::l2::ld_stream<seppia::kernels::l2::Evict::first>(
-                          qb_base + w_off, wpol)
+            valid_b ? seppia::kernels::l2::ld_stream<Evict>(qb_base + w_off, wpol)
                     : make_uint4(0x88888888u, 0x88888888u, 0x88888888u, 0x88888888u);
         const float sa = valid_a ? __half2float(__ushort_as_half(__ldg(sa_base + grp))) : 0.0f;
         const float sb = valid_b ? __half2float(__ushort_as_half(__ldg(sb_base + grp))) : 0.0f;
@@ -522,16 +520,50 @@ int4_gemv_bf16_batched_kernel(const __nv_bfloat16* __restrict__ x, int m,
     }
 }
 
-template <int MaxTiles>
+template <int MaxTiles, seppia::kernels::l2::Evict Evict>
 void launch_int4_batched(const dim3& grid, const __nv_bfloat16* x, int m, const uint32_t* qw,
                          const uint16_t* sc, int rows, int cols, __nv_bfloat16* out,
                          bool add_to_out, Stream stream) {
     if (add_to_out) {
-        int4_gemv_bf16_batched_kernel<4, MaxTiles, true>
+        int4_gemv_bf16_batched_kernel<4, MaxTiles, true, Evict>
             <<<grid, 128, 0, stream>>>(x, m, qw, sc, rows, cols, out);
     } else {
-        int4_gemv_bf16_batched_kernel<4, MaxTiles, false>
+        int4_gemv_bf16_batched_kernel<4, MaxTiles, false, Evict>
             <<<grid, 128, 0, stream>>>(x, m, qw, sc, rows, cols, out);
+    }
+}
+
+template <seppia::kernels::l2::Evict Evict>
+void dispatch_int4_gemv(const dim3& grid, const __nv_bfloat16* x, int m, const uint32_t* qw,
+                        const uint16_t* sc, int rows, int cols, __nv_bfloat16* out,
+                        bool add_to_out, Stream stream) {
+    if (m > 8) {
+        if (m <= 16) {
+            launch_int4_batched<2, Evict>(grid, x, m, qw, sc, rows, cols, out, add_to_out, stream);
+        } else if (m <= 32) {
+            launch_int4_batched<4, Evict>(grid, x, m, qw, sc, rows, cols, out, add_to_out, stream);
+        } else {
+            launch_int4_batched<8, Evict>(grid, x, m, qw, sc, rows, cols, out, add_to_out, stream);
+        }
+        return;
+    }
+    const bool use_sk8 = (rows <= 512) && ((cols >> 7) >= 8);
+    if (use_sk8) {
+        if (add_to_out) {
+            int4_gemv_bf16_kernel<8, true, Evict>
+                <<<grid, 256, 0, stream>>>(x, m, qw, sc, rows, cols, out);
+        } else {
+            int4_gemv_bf16_kernel<8, false, Evict>
+                <<<grid, 256, 0, stream>>>(x, m, qw, sc, rows, cols, out);
+        }
+    } else {
+        if (add_to_out) {
+            int4_gemv_bf16_kernel<4, true, Evict>
+                <<<grid, 128, 0, stream>>>(x, m, qw, sc, rows, cols, out);
+        } else {
+            int4_gemv_bf16_kernel<4, false, Evict>
+                <<<grid, 128, 0, stream>>>(x, m, qw, sc, rows, cols, out);
+        }
     }
 }
 
@@ -871,6 +903,62 @@ q6k_topk_mma_kernel(const uint8_t* __restrict__ w_data, const int32_t* __restric
     }
 }
 
+template <int MM, seppia::kernels::l2::Evict Evict>
+void launch_q6k_topk(const dim3& grid, const uint8_t* w_bytes, const int32_t* row_map, int k,
+                     int valid_vocab, int top_k, const int32_t* q8_qs_ws, const float* q8_d_ws,
+                     float* stage_vals, int32_t* stage_ids, Stream stream) {
+    if constexpr (MM >= 4) {
+        q6k_topk_mma_kernel<MM, Evict><<<grid, 128, 0, stream>>>(
+            w_bytes, row_map, k, valid_vocab, top_k, q8_qs_ws, q8_d_ws, stage_vals, stage_ids);
+    } else {
+        q6k_topk_kernel<MM, Evict><<<grid, 256, 0, stream>>>(
+            w_bytes, row_map, k, valid_vocab, top_k, q8_qs_ws, q8_d_ws, stage_vals, stage_ids);
+    }
+}
+
+template <seppia::kernels::l2::Evict Evict>
+void dispatch_q6k_topk(const dim3& grid, const uint8_t* w_bytes, const int32_t* row_map, int m,
+                       int k, int valid_vocab, int top_k, const int32_t* q8_qs_ws,
+                       const float* q8_d_ws, float* stage_vals, int32_t* stage_ids,
+                       Stream stream) {
+    switch (m) {
+        case 1:
+            launch_q6k_topk<1, Evict>(grid, w_bytes, row_map, k, valid_vocab, top_k, q8_qs_ws,
+                                      q8_d_ws, stage_vals, stage_ids, stream);
+            break;
+        case 2:
+            launch_q6k_topk<2, Evict>(grid, w_bytes, row_map, k, valid_vocab, top_k, q8_qs_ws,
+                                      q8_d_ws, stage_vals, stage_ids, stream);
+            break;
+        case 3:
+            launch_q6k_topk<3, Evict>(grid, w_bytes, row_map, k, valid_vocab, top_k, q8_qs_ws,
+                                      q8_d_ws, stage_vals, stage_ids, stream);
+            break;
+        case 4:
+            launch_q6k_topk<4, Evict>(grid, w_bytes, row_map, k, valid_vocab, top_k, q8_qs_ws,
+                                      q8_d_ws, stage_vals, stage_ids, stream);
+            break;
+        case 5:
+            launch_q6k_topk<5, Evict>(grid, w_bytes, row_map, k, valid_vocab, top_k, q8_qs_ws,
+                                      q8_d_ws, stage_vals, stage_ids, stream);
+            break;
+        case 6:
+            launch_q6k_topk<6, Evict>(grid, w_bytes, row_map, k, valid_vocab, top_k, q8_qs_ws,
+                                      q8_d_ws, stage_vals, stage_ids, stream);
+            break;
+        case 7:
+            launch_q6k_topk<7, Evict>(grid, w_bytes, row_map, k, valid_vocab, top_k, q8_qs_ws,
+                                      q8_d_ws, stage_vals, stage_ids, stream);
+            break;
+        case 8:
+            launch_q6k_topk<8, Evict>(grid, w_bytes, row_map, k, valid_vocab, top_k, q8_qs_ws,
+                                      q8_d_ws, stage_vals, stage_ids, stream);
+            break;
+        default:
+            SEPPIA_CHECK(false, "dflash2::q6k_lm_head_topk: m must be in 1..8");
+    }
+}
+
 __device__ __forceinline__ float fast_tanh_f32(float x) {
     const float ax = fabsf(x);
     const float e = expf(-2.0f * ax);
@@ -1040,9 +1128,12 @@ fused_qkv_norm_rope_impl(const __nv_bfloat16* __restrict__ qkv,
 
     if (h_idx >= q_heads + kv_heads) {
         const int vh = h_idx - q_heads - kv_heads;
-        const __nv_bfloat16* v_src = src_row + q_dim + kv_dim + vh * HeadDim;
+        const __nv_bfloat16* v_src = src_row + static_cast<std::size_t>(q_dim) +
+                                     static_cast<std::size_t>(kv_dim) +
+                                     static_cast<std::size_t>(vh) * HeadDim;
         __nv_bfloat16* v_dst =
-            v + static_cast<std::size_t>(token) * static_cast<std::size_t>(kv_dim) + vh * HeadDim;
+            v + static_cast<std::size_t>(token) * static_cast<std::size_t>(kv_dim) +
+            static_cast<std::size_t>(vh) * HeadDim;
         if constexpr (HeadDim == 128) {
             reinterpret_cast<uint2*>(v_dst)[lane] = reinterpret_cast<const uint2*>(v_src)[lane];
         } else {
@@ -1054,11 +1145,15 @@ fused_qkv_norm_rope_impl(const __nv_bfloat16* __restrict__ qkv,
 
     const bool is_q = h_idx < q_heads;
     const int head = is_q ? h_idx : (h_idx - q_heads);
-    const __nv_bfloat16* src = src_row + (is_q ? 0 : q_dim) + head * HeadDim;
+    const __nv_bfloat16* src =
+        src_row + static_cast<std::size_t>(is_q ? 0 : q_dim) +
+        static_cast<std::size_t>(head) * HeadDim;
     const __nv_bfloat16* nw = is_q ? q_norm_w : k_norm_w;
     __nv_bfloat16* dst = is_q
-        ? (q + static_cast<std::size_t>(token) * static_cast<std::size_t>(q_dim) + head * HeadDim)
-        : (k + static_cast<std::size_t>(token) * static_cast<std::size_t>(kv_dim) + head * HeadDim);
+        ? (q + static_cast<std::size_t>(token) * static_cast<std::size_t>(q_dim) +
+           static_cast<std::size_t>(head) * HeadDim)
+        : (k + static_cast<std::size_t>(token) * static_cast<std::size_t>(kv_dim) +
+           static_cast<std::size_t>(head) * HeadDim);
 
     if constexpr (HeadDim == 128) {
         const float a0 = __bfloat162float(src[lane]);
@@ -1139,9 +1234,11 @@ fused_kv_norm_rope_store_impl(const __nv_bfloat16* __restrict__ kv,
 
     if (h_idx >= kv_heads) {
         const int vh = h_idx - kv_heads;
-        const __nv_bfloat16* v_src = src_row + kv_dim + vh * HeadDim;
+        const __nv_bfloat16* v_src =
+            src_row + static_cast<std::size_t>(kv_dim) + static_cast<std::size_t>(vh) * HeadDim;
         __nv_bfloat16* v_dst =
-            v_ring + static_cast<std::size_t>(slot) * static_cast<std::size_t>(kv_dim) + vh * HeadDim;
+            v_ring + static_cast<std::size_t>(slot) * static_cast<std::size_t>(kv_dim) +
+            static_cast<std::size_t>(vh) * HeadDim;
         if constexpr (HeadDim == 128) {
             reinterpret_cast<uint2*>(v_dst)[lane] = reinterpret_cast<const uint2*>(v_src)[lane];
         } else {
@@ -1151,9 +1248,10 @@ fused_kv_norm_rope_store_impl(const __nv_bfloat16* __restrict__ kv,
         return;
     }
 
-    const __nv_bfloat16* src = src_row + h_idx * HeadDim;
+    const __nv_bfloat16* src = src_row + static_cast<std::size_t>(h_idx) * HeadDim;
     __nv_bfloat16* dst =
-        k_ring + static_cast<std::size_t>(slot) * static_cast<std::size_t>(kv_dim) + h_idx * HeadDim;
+        k_ring + static_cast<std::size_t>(slot) * static_cast<std::size_t>(kv_dim) +
+        static_cast<std::size_t>(h_idx) * HeadDim;
     if constexpr (HeadDim == 128) {
         const float a0 = __bfloat162float(src[lane]);
         const float a1 = __bfloat162float(src[lane + 64]);
@@ -2494,7 +2592,7 @@ void quantize_int4_g128(const __nv_bfloat16* w_bf16, int rows, int cols, uint32_
 }
 
 void int4_gemv_bf16(const __nv_bfloat16* x, int m, const weights::Dense& w, __nv_bfloat16* out,
-                    bool add_to_out, Stream stream) {
+                    bool add_to_out, Stream stream, bool use_l2) {
     if (m <= 0) return;
     SEPPIA_CHECK(x != nullptr && w.data != nullptr && w.scales != nullptr && out != nullptr,
                  "dflash2::int4_gemv_bf16: null pointer");
@@ -2502,31 +2600,11 @@ void int4_gemv_bf16(const __nv_bfloat16* x, int m, const weights::Dense& w, __nv
     const dim3 grid(static_cast<unsigned>((w.rows + 15) / 16));
     const auto* qw = static_cast<const uint32_t*>(w.data);
     const auto* sc = static_cast<const uint16_t*>(w.scales);
-    if (m > 8) {
-        if (m <= 16) {
-            launch_int4_batched<2>(grid, x, m, qw, sc, w.rows, w.cols, out, add_to_out, stream);
-        } else if (m <= 32) {
-            launch_int4_batched<4>(grid, x, m, qw, sc, w.rows, w.cols, out, add_to_out, stream);
-        } else {
-            launch_int4_batched<8>(grid, x, m, qw, sc, w.rows, w.cols, out, add_to_out, stream);
-        }
-        CUDA_CHECK(cudaGetLastError());
-        return;
-    }
-    const bool use_sk8 = (w.rows <= 512) && ((w.cols >> 7) >= 8);
-    if (use_sk8) {
-        if (add_to_out) {
-            int4_gemv_bf16_kernel<8, true><<<grid, 256, 0, stream>>>(x, m, qw, sc, w.rows, w.cols, out);
-        } else {
-            int4_gemv_bf16_kernel<8, false><<<grid, 256, 0, stream>>>(x, m, qw, sc, w.rows, w.cols, out);
-        }
-    } else {
-        if (add_to_out) {
-            int4_gemv_bf16_kernel<4, true><<<grid, 128, 0, stream>>>(x, m, qw, sc, w.rows, w.cols, out);
-        } else {
-            int4_gemv_bf16_kernel<4, false><<<grid, 128, 0, stream>>>(x, m, qw, sc, w.rows, w.cols, out);
-        }
-    }
+    seppia::kernels::l2::dispatch_evict(use_l2, [&](auto ev_tag) {
+        (void)ev_tag;
+        dispatch_int4_gemv<std::decay_t<decltype(ev_tag)>::value>(
+            grid, x, m, qw, sc, w.rows, w.cols, out, add_to_out, stream);
+    });
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -2539,7 +2617,7 @@ bool supports_q6k_lm_head_topk(const weights::Dense& w, int m, int top_k) noexce
 
 void q6k_lm_head_topk(const __nv_bfloat16* x, int m, int k, const weights::Dense& w,
                       int valid_vocab, int top_k, int32_t* q8_qs_ws, float* q8_d_ws,
-                      float* stage_vals, int32_t* stage_ids, Stream stream) {
+                      float* stage_vals, int32_t* stage_ids, Stream stream, bool use_l2) {
     if (m <= 0) return;
     SEPPIA_CHECK(x != nullptr && w.data != nullptr && q8_qs_ws != nullptr && q8_d_ws != nullptr &&
                      stage_vals != nullptr && stage_ids != nullptr,
@@ -2555,29 +2633,12 @@ void q6k_lm_head_topk(const __nv_bfloat16* x, int m, int k, const weights::Dense
     const int n_blocks = q6k_topk_blocks(valid_vocab);
     const dim3 grid(static_cast<unsigned>(n_blocks));
     const auto* w_bytes = static_cast<const uint8_t*>(w.data);
-    auto launch = [&](auto mc) {
-        constexpr int MM = std::decay_t<decltype(mc)>::value;
-        if constexpr (MM >= 4) {
-            q6k_topk_mma_kernel<MM, seppia::kernels::l2::Evict::first><<<grid, 128, 0, stream>>>(
-                w_bytes, w.row_map, k, valid_vocab, top_k, q8_qs_ws, q8_d_ws, stage_vals,
-                stage_ids);
-        } else {
-            q6k_topk_kernel<MM, seppia::kernels::l2::Evict::first><<<grid, 256, 0, stream>>>(
-                w_bytes, w.row_map, k, valid_vocab, top_k, q8_qs_ws, q8_d_ws, stage_vals,
-                stage_ids);
-        }
-    };
-    switch (m) {
-        case 1: launch(std::integral_constant<int, 1>{}); break;
-        case 2: launch(std::integral_constant<int, 2>{}); break;
-        case 3: launch(std::integral_constant<int, 3>{}); break;
-        case 4: launch(std::integral_constant<int, 4>{}); break;
-        case 5: launch(std::integral_constant<int, 5>{}); break;
-        case 6: launch(std::integral_constant<int, 6>{}); break;
-        case 7: launch(std::integral_constant<int, 7>{}); break;
-        case 8: launch(std::integral_constant<int, 8>{}); break;
-        default: SEPPIA_CHECK(false, "dflash2::q6k_lm_head_topk: m must be in 1..8");
-    }
+    seppia::kernels::l2::dispatch_evict(use_l2, [&](auto ev_tag) {
+        (void)ev_tag;
+        dispatch_q6k_topk<std::decay_t<decltype(ev_tag)>::value>(
+            grid, w_bytes, w.row_map, m, k, valid_vocab, top_k, q8_qs_ws, q8_d_ws, stage_vals,
+            stage_ids, stream);
+    });
     CUDA_CHECK(cudaGetLastError());
 }
 

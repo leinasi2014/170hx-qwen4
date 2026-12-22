@@ -28,7 +28,8 @@ State& state() {
 }
 
 void State::reset() {
-    decode_graph = spec_graph = l2_hints = prefill_gemm_pin = sliding_l2_split = moe_mma = {};
+    decode_graph = spec_graph = l2_hints = l2_persist = prefill_gemm_pin = sliding_l2_split =
+        moe_mma = {};
     std::lock_guard<std::mutex> lk(notes_mu);
     notes.clear();
     emitted_notes.clear();
@@ -48,13 +49,15 @@ EmitLines State::take_emit(const Summary& s) const {
     const double total_s = s.prefill_s + s.decode_s;
     const char* kv_ptr = s.kv_format.empty() ? "" : s.kv_format.data();
     const char* reuse_ptr = s.reuse_mode.empty() ? "" : s.reuse_mode.data();
-    char buf[512];
+    char buf[768];
     std::snprintf(
         buf, sizeof(buf),
-        "[seppia:perf] decode_graph=%s spec_graph=%s l2_hints=%s prefill_gemm_pin=%s sliding_l2_split=%s "
-        "moe_mma=%s kv_format=%.*s reuse=%.*s reused=%d prefilled=%d generated=%d accept=%.2f/rnd "
-        "prefill=%.3fs decode=%.3fs ttft=%.3fs total=%.3fs",
-        format_gate(decode_graph).c_str(), format_gate(spec_graph).c_str(), format_gate(l2_hints).c_str(),
+        "[seppia:perf] decode_graph=%s spec_graph=%s l2_hints=%s l2_persist=%s "
+        "prefill_gemm_pin=%s sliding_l2_split=%s moe_mma=%s kv_format=%.*s reuse=%.*s "
+        "reused=%d prefilled=%d generated=%d accept=%.2f/rnd prefill=%.3fs decode=%.3fs "
+        "ttft=%.3fs total=%.3fs",
+        format_gate(decode_graph).c_str(), format_gate(spec_graph).c_str(),
+        format_gate(l2_hints).c_str(), format_gate(l2_persist).c_str(),
         format_gate(prefill_gemm_pin).c_str(), format_gate(sliding_l2_split).c_str(),
         format_gate(moe_mma).c_str(),
         static_cast<int>(s.kv_format.size()), kv_ptr,
@@ -74,6 +77,7 @@ EmitLines State::take_emit(const Summary& s) const {
         {"decode_graph", &decode_graph},
         {"spec_graph", &spec_graph},
         {"l2_hints", &l2_hints},
+        {"l2_persist", &l2_persist},
         {"prefill_gemm_pin", &prefill_gemm_pin},
         {"sliding_l2_split", &sliding_l2_split},
         {"moe_mma", &moe_mma},

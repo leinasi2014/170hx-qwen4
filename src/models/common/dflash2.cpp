@@ -130,11 +130,17 @@ nn::Linear make_linear_desc(int rows, int cols, weights::DenseFormat fmt, const 
     return lin;
 }
 
+bool use_l2_hints(const gpu::Facts* facts, const gpu::Paths* paths) noexcept {
+    return facts != nullptr && paths != nullptr &&
+           paths->l2_hints == gpu::L2HintMode::evict_first && facts->has_l2_evict_first;
+}
+
 void linear_forward(const nn::Linear& lin, nn::Ctx& c, nn::Tensor<const __nv_bfloat16> x,
                     nn::Tensor<__nv_bfloat16> y) {
     if (kernels::supports_int4_gemv(lin.w, x.rows) && !lin.has_bias()) {
         if (!c.is_measuring()) {
-            kernels::int4_gemv_bf16(x.data, x.rows, lin.w, y.data, false, c.stream);
+            kernels::int4_gemv_bf16(x.data, x.rows, lin.w, y.data, false, c.stream,
+                                    use_l2_hints(lin.facts, lin.paths));
         }
         return;
     }
@@ -152,7 +158,8 @@ void linear_add_to(const nn::Linear& lin, nn::Ctx& c, nn::Tensor<const __nv_bflo
                    nn::Tensor<__nv_bfloat16> h) {
     if (kernels::supports_int4_gemv(lin.w, x.rows) && !lin.has_bias()) {
         if (!c.is_measuring()) {
-            kernels::int4_gemv_bf16(x.data, x.rows, lin.w, h.data, true, c.stream);
+            kernels::int4_gemv_bf16(x.data, x.rows, lin.w, h.data, true, c.stream,
+                                    use_l2_hints(lin.facts, lin.paths));
         }
         return;
     }
@@ -250,7 +257,7 @@ void run_lm_head_topk(const Config& cfg, const nn::LmHead& lm_head, int valid_vo
         if (!c.is_measuring()) {
             kernels::q6k_lm_head_topk(pred_hidden.data, num_rows, hidden, hw, valid_vocab, top_k,
                                       q8_qs.data, q8_d.data, stage_vals.data, stage_ids.data,
-                                      c.stream);
+                                      c.stream, use_l2_hints(lm_head.facts, lm_head.paths));
             kernels::topk_merge(stage_vals.data, stage_ids.data, num_rows, n_blocks, top_k,
                                 cfg.output_multiplier, pre_cap, cand_ids.data, unary_logits.data,
                                 c.stream);
@@ -1338,6 +1345,9 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
       min_confidence_(resolve_min_confidence(settings)),
       max_ctx_tokens_(max_ctx_tokens),
       last_stream_(stream) {
+    paths_.l2_hints =
+        facts_.has_l2_evict_first ? gpu::L2HintMode::evict_first : gpu::L2HintMode::off;
+    paths_.pdl = facts_.has_pdl ? gpu::PdlMode::on : gpu::PdlMode::off;
     const std::filesystem::path dir = resolve_dflash2_path(settings, model_path);
     cfg_ = load_config(dir);
     max_tokens_ = std::clamp(settings.max_tokens, 1, cfg_.num_draft_tokens());

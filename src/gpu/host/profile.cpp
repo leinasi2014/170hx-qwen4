@@ -76,6 +76,8 @@ Paths default_paths(const Facts& facts, const ModelConfig& model) noexcept {
     paths.gates_router =
         facts.has_clusters ? GatesRouterPath::cluster_reduce : GatesRouterPath::non_coop;
     paths.l2_hints = facts.has_l2_evict_first ? L2HintMode::evict_first : L2HintMode::off;
+    paths.l2_persist =
+        supports_l2_persist(facts) ? L2PersistMode::active_state : L2PersistMode::off;
     paths.pdl = facts.has_pdl ? PdlMode::on : PdlMode::off;
     return paths;
 }
@@ -203,6 +205,9 @@ const char* unsupported_path_reason(const Paths& paths, const Facts& facts) noex
     if (paths.l2_hints == L2HintMode::evict_first && !facts.has_l2_evict_first) {
         return "gpu::pick: l2_hints=evict_first is unsupported on this GPU/driver";
     }
+    if (paths.l2_persist == L2PersistMode::active_state && !supports_l2_persist(facts)) {
+        return "gpu::pick: l2_persist=active_state requires >= 32 MiB L2 and >= 16 MiB persisting L2";
+    }
     if (paths.pdl == PdlMode::on && !facts.has_pdl) {
         return "gpu::pick: pdl=on requires sm_90+";
     }
@@ -307,6 +312,26 @@ Profile pick(const Facts& facts, Preset preset, const Overrides& overrides, cons
         throw std::invalid_argument(err);
     }
     return p;
+}
+
+void compute_facts_flags(Facts& facts, const FactsFlagInput& in) noexcept {
+    constexpr int k_graph_cond_min_cuda = 12080;
+    facts.cc_major = in.cc_major;
+    facts.cc_minor = in.cc_minor;
+    const int cc = facts.cc();
+    facts.cuda_runtime_version = in.cuda_runtime_version;
+    facts.cuda_driver_version = in.cuda_driver_version;
+    facts.has_coop_launch = in.has_coop_launch;
+    facts.has_fp8 = (cc >= 89);
+    facts.has_pdl = (cc >= 90);
+    facts.has_l2_evict_first = (cc >= 80) &&
+                               (in.cuda_runtime_version >= k_l2_hints_min_runtime) &&
+                               (in.cuda_driver_version >= k_l2_hints_min_runtime);
+    facts.has_clusters = (cc >= 90 && in.has_cluster_attr);
+    facts.has_graph_conditionals = in.has_graph_conditionals_compiled &&
+                                   (in.cuda_runtime_version >= k_graph_cond_min_cuda) &&
+                                   (in.cuda_driver_version >= k_graph_cond_min_cuda);
+    facts.has_block_scaled_mma = in.has_sm120a_image;
 }
 
 std::string describe(const Precision& p) {

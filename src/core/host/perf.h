@@ -54,6 +54,7 @@ struct State {
     Gate decode_graph;
     Gate spec_graph;
     Gate l2_hints;
+    Gate l2_persist;
     Gate prefill_gemm_pin;
     Gate sliding_l2_split;
     Gate moe_mma;
