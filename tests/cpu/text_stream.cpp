@@ -5,10 +5,13 @@
 
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
+#include <random>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 namespace {
@@ -1291,6 +1294,550 @@ void test_close_thinking_ids_derivation(const ChatFormat& ink_fmt) {
   }
 }
 
+struct ChunkPiece {
+  bool is_special = false;
+  std::string bytes;
+};
+
+struct ChunkedStream {
+  ChatFormat fmt;
+  std::vector<int32_t> ids;
+};
+
+std::string byte_level_encode_piece(std::string_view raw) {
+  static const std::array<std::string, 256> k_table = [] {
+    std::array<std::string, 256> t{};
+    std::int32_t next_cp = 256;
+    for (int b = 0; b < 256; ++b) {
+      const bool visible =
+          (b >= 33 && b <= 126) || (b >= 161 && b <= 172) || (b >= 174 && b <= 255);
+      t[static_cast<std::size_t>(b)] = unicode::codepoint_to_utf8(visible ? b : next_cp++);
+    }
+    return t;
+  }();
+  std::string out;
+  out.reserve(raw.size() * 2u);
+  for (const char c : raw) out += k_table[static_cast<unsigned char>(c)];
+  return out;
+}
+
+ChunkedStream make_chunked_qwen4_stream(const std::vector<ChunkPiece>& pieces) {
+  Json vocab = Json::object();
+  std::unordered_map<std::string, int32_t> piece_to_id;
+  std::int32_t next_cp = 256;
+  for (int b = 0; b < 256; ++b) {
+    const bool visible = (b >= 33 && b <= 126) || (b >= 161 && b <= 172) || (b >= 174 && b <= 255);
+    const std::string sym = unicode::codepoint_to_utf8(visible ? b : next_cp++);
+    vocab[sym] = b;
+    piece_to_id[sym] = b;
+  }
+  Json added = Json::array();
+  std::unordered_map<std::string, int32_t> special_to_id;
+  int32_t next_id = 256;
+  const auto add = [&](std::string_view content) {
+    special_to_id[std::string(content)] = next_id;
+    added.push_back({{"id", next_id++},
+                     {"content", std::string(content)},
+                     {"single_word", false},
+                     {"lstrip", false},
+                     {"rstrip", false},
+                     {"normalized", false},
+                     {"special", true}});
+  };
+  add("<|endoftext|>");
+  add("<|im_start|>");
+  add("<|im_end|>");
+  add("<|vision_start|>");
+  add("<|vision_end|>");
+  add("<|image_pad|>");
+  add("<tool_call>");
+  add("</tool_call>");
+  add("<tool_response>");
+  add("</tool_response>");
+  add("<think>");
+  add("</think>");
+
+  std::vector<int32_t> ids;
+  ids.reserve(pieces.size());
+  for (const ChunkPiece& piece : pieces) {
+    if (piece.is_special) {
+      const auto it = special_to_id.find(piece.bytes);
+      SEPPIA_TEST_CHECK(it != special_to_id.end());
+      ids.push_back(it->second);
+      continue;
+    }
+    if (piece.bytes.empty()) continue;
+    const std::string sym = byte_level_encode_piece(piece.bytes);
+    const auto it = piece_to_id.find(sym);
+    if (it == piece_to_id.end()) {
+      const int32_t id = next_id++;
+      vocab[sym] = id;
+      piece_to_id.emplace(sym, id);
+      ids.push_back(id);
+    } else {
+      ids.push_back(it->second);
+    }
+  }
+
+  Json root = {
+      {"normalizer", nullptr},
+      {"pre_tokenizer",
+       {{"type", "Sequence"},
+        {"pretokenizers",
+         Json::array({{{"type", "Split"},
+                       {"pattern", {{"Regex", std::string(k_split_pattern)}}},
+                       {"behavior", "Isolated"},
+                       {"invert", false}},
+                      {{"type", "ByteLevel"}, {"add_prefix_space", false}, {"use_regex", false}}})}}},
+      {"decoder", {{"type", "ByteLevel"}}},
+      {"added_tokens", std::move(added)},
+      {"model",
+       {{"type", "BPE"},
+        {"ignore_merges", true},
+        {"byte_fallback", false},
+        {"dropout", nullptr},
+        {"vocab", std::move(vocab)},
+        {"merges", Json::array()}}},
+  };
+  return ChunkedStream{ChatFormat::from_parts(Tokenizer::from_json(root.dump()), k_qwen4_gguf_template),
+                       std::move(ids)};
+}
+
+std::vector<ChunkPiece> split_chunk_pieces(const std::vector<ChunkPiece>& base, std::size_t step,
+                                           std::uint32_t seed) {
+  if (step == 0 && seed == 0) return base;
+  std::mt19937 rng(seed);
+  std::vector<ChunkPiece> out;
+  for (const ChunkPiece& piece : base) {
+    if (piece.is_special) {
+      out.push_back(piece);
+      continue;
+    }
+    std::size_t pos = 0;
+    while (pos < piece.bytes.size()) {
+      const std::size_t n = step > 0 ? step : static_cast<std::size_t>(1u + (rng() % 11u));
+      const std::size_t take = std::min(n, piece.bytes.size() - pos);
+      out.push_back(ChunkPiece{false, piece.bytes.substr(pos, take)});
+      pos += take;
+    }
+  }
+  return out;
+}
+
+Completion verify_stream_and_bulk_parity(const std::vector<ChunkPiece>& base_pieces,
+                                         const StreamOptions& base_opts, std::uint32_t seed) {
+  const std::array<std::pair<std::size_t, std::uint32_t>, 7> modes = {{
+      {0u, 0u},
+      {1u, 0u},
+      {2u, 0u},
+      {3u, 0u},
+      {5u, 0u},
+      {7u, 0u},
+      {0u, seed},
+  }};
+  std::optional<Completion> oracle;
+  for (const auto& [step, rng_seed] : modes) {
+    const ChunkedStream cs =
+        make_chunked_qwen4_stream(split_chunk_pieces(base_pieces, step, rng_seed));
+    const int32_t think_start = *cs.fmt.tokenizer().token_id("<think>");
+    const int32_t think_end = *cs.fmt.tokenizer().token_id("</think>");
+    const std::array<int32_t, 2> prefill = {think_start, think_end};
+
+    int stream_seq = 0;
+    StreamOptions stream_opts = base_opts;
+    stream_opts.accumulate = true;
+    stream_opts.id_factory = [&stream_seq] { return "call_" + std::to_string(stream_seq++); };
+    StreamParser sp = cs.fmt.parser(prefill, stream_opts);
+    std::string streamed_reasoning;
+    std::string streamed_content;
+    std::vector<ToolCall> streamed_tools;
+    auto absorb = [&](const std::vector<Delta>& deltas) {
+      for (const Delta& d : deltas) {
+        streamed_reasoning += d.reasoning_content;
+        streamed_content += d.content;
+        if (d.tool_call.has_value()) {
+          const ToolCallDelta& tc = *d.tool_call;
+          while (static_cast<int>(streamed_tools.size()) <= tc.index) streamed_tools.emplace_back();
+          ToolCall& dst = streamed_tools[static_cast<std::size_t>(tc.index)];
+          if (tc.id.has_value()) dst.id = *tc.id;
+          if (tc.name.has_value()) dst.name = *tc.name;
+          dst.arguments += tc.arguments;
+        }
+      }
+    };
+    for (const int32_t id : cs.ids) {
+      absorb(sp.feed(id));
+      SEPPIA_TEST_CHECK(sp.pending_tag_bytes() <= std::size_t{16});
+      if (sp.finished()) break;
+    }
+    absorb(sp.finish());
+    SEPPIA_TEST_EQ(sp.pending_tag_bytes(), std::size_t{0});
+    const Completion streamed = sp.result();
+    SEPPIA_TEST_EQ(streamed_reasoning, streamed.reasoning_content);
+    SEPPIA_TEST_EQ(streamed_content, streamed.content);
+    SEPPIA_TEST_CHECK(streamed_tools == streamed.tool_calls);
+
+    int bulk_seq = 0;
+    StreamOptions bulk_opts = base_opts;
+    bulk_opts.id_factory = [&bulk_seq] { return "call_" + std::to_string(bulk_seq++); };
+    const Completion bulk = cs.fmt.parse(cs.ids, prefill, bulk_opts);
+    SEPPIA_TEST_EQ(bulk.reasoning_content, streamed.reasoning_content);
+    SEPPIA_TEST_EQ(bulk.content, streamed.content);
+    SEPPIA_TEST_CHECK(bulk.tool_calls == streamed.tool_calls);
+    SEPPIA_TEST_CHECK(bulk.finish_reason == streamed.finish_reason);
+    SEPPIA_TEST_CHECK(bulk.stop_sequence == streamed.stop_sequence);
+
+    if (!oracle.has_value()) {
+      oracle = streamed;
+    } else {
+      SEPPIA_TEST_EQ(streamed.reasoning_content, oracle->reasoning_content);
+      SEPPIA_TEST_EQ(streamed.content, oracle->content);
+      SEPPIA_TEST_CHECK(streamed.tool_calls == oracle->tool_calls);
+      SEPPIA_TEST_CHECK(streamed.finish_reason == oracle->finish_reason);
+      SEPPIA_TEST_CHECK(streamed.stop_sequence == oracle->stop_sequence);
+    }
+  }
+  return *oracle;
+}
+
+void test_xml_tool_framing_hardening() {
+  using OJson = nlohmann::ordered_json;
+  const OJson tools = OJson::parse(R"([
+    {
+      "type": "function",
+      "function": {
+        "name": "write_file",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "path": {"type": "string"},
+            "content": {"type": "string"},
+            "line": {"type": "integer"},
+            "overwrite": {"type": "boolean"},
+            "mode": {"enum": ["fast", "safe"]},
+            "meta": {"type": "object"},
+            "items": {"type": "array"}
+          },
+          "required": ["content"]
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "read_file",
+        "parameters": {
+          "type": "object",
+          "properties": {"path": {"type": "string"}},
+          "required": ["path"]
+        }
+      }
+    }
+  ])");
+  const ToolParamTypes schema_types = extract_tool_param_types(tools);
+  SEPPIA_TEST_CHECK(schema_types.at("write_file").contains("mode"));
+  SEPPIA_TEST_EQ(schema_types.at("write_file").at("mode"), std::string("string"));
+
+  const std::vector<std::string> single_param_payloads = {
+      "A</parameter>B",
+      R"(<parameter name="location">Boston</parameter>END)",
+      "<parameter=x>v</parameter>END",
+      "A</function>B",
+      "A</parameter>\n</function>B",
+      "A</tool_call>B",
+      "before </parameter>\n</function>\n</tool_call>\nstill inside code",
+      "<tool_call><function=bash><parameter=cmd>ls</parameter></function></tool_call>\nEND",
+      "<tool_call><function=bash><parameter=cmd>ls</parameter></function></tool_call>",
+      "<tool_call>\n<function=bash>\n<parameter=cmd>\nls\n</parameter>\n</function>\n</tool_call>",
+      "<tool_call>\n<function=a>\n<parameter=x>\n1\n</parameter>\n</function>\n</tool_call>\n"
+      "<tool_call>\n<function=b>\n<parameter=y>\n2\n</parameter>\n</function>\n</tool_call>",
+      "<function=bash><parameter=cmd>ls</parameter></function>\nEND",
+      "<function=bash><parameter=cmd>ls</parameter></function>",
+      "<function=bash>\n<parameter=cmd>\nls\n</parameter>\n</function>",
+      "foo</parameter>\n<parameter=fake>bar</parameter>END",
+      "foo</parameter>\n<parameter=content>bar</parameter>",
+      "example: <parameter=limit>25</parameter>\n<parameter=path>out.txt</parameter>",
+      "line1\n<parameter=fake>bar</parameter>\nline2",
+      "unclosed <parameter=fake> here",
+      "unclosed <function=fake> here",
+      "unclosed <tool_call> here",
+      "keep <think>inner</think> verbatim </parameter> end",
+      "日本語 </parameter> café 🚀",
+      std::string(190u, 'x') + "🚀</parameter>\n</function>\n</tool_call> tail",
+  };
+
+  std::uint32_t seed = 0x461001u;
+  for (const std::string& payload : single_param_payloads) {
+    for (const bool with_schema : {true, false}) {
+      StreamOptions opts;
+      if (with_schema) opts.tool_param_types = schema_types;
+      const std::vector<ChunkPiece> seq_special = {
+          {true, "<tool_call>"},
+          {false, "\n<function=write_file>\n<parameter=content>\n" + payload +
+                      "\n</parameter>\n</function>\n"},
+          {true, "</tool_call>"},
+          {true, "<|im_end|>"},
+      };
+      const Completion c1 = verify_stream_and_bulk_parity(seq_special, opts, seed++);
+      SEPPIA_TEST_EQ(c1.content, "");
+      SEPPIA_TEST_EQ(c1.tool_calls.size(), std::size_t{1});
+      SEPPIA_TEST_EQ(c1.tool_calls[0].name, "write_file");
+      SEPPIA_TEST_EQ(*c1.finish_reason, "tool_calls");
+      SEPPIA_TEST_EQ(Json::parse(c1.tool_calls[0].arguments).at("content").get<std::string>(),
+                     payload);
+
+      const std::vector<ChunkPiece> seq_plain = {
+          {false, "<tool_call>\n<function=write_file>\n<parameter=content>\n" + payload +
+                      "\n</parameter>\n</function>\n</tool_call>"},
+          {true, "<|im_end|>"},
+      };
+      const Completion c2 = verify_stream_and_bulk_parity(seq_plain, opts, seed++);
+      SEPPIA_TEST_EQ(c2.content, "");
+      SEPPIA_TEST_EQ(c2.tool_calls.size(), std::size_t{1});
+      SEPPIA_TEST_EQ(Json::parse(c2.tool_calls[0].arguments).at("content").get<std::string>(),
+                     payload);
+    }
+  }
+
+  {
+    StreamOptions opts;
+    opts.tool_param_types = schema_types;
+    const std::vector<ChunkPiece> seq_inner_specials = {
+        {true, "<tool_call>"},
+        {false, "\n<function=write_file>\n<parameter=path>\nsrc/parser.cpp\n</parameter>\n"
+                "<parameter=content>\npre "},
+        {true, "<tool_call>"},
+        {false, " is a tag "},
+        {true, "</tool_call>"},
+        {false, " nested "},
+        {true, "<tool_call>"},
+        {false, "<function=bash><parameter=cmd>ls</parameter></function>"},
+        {true, "</tool_call>"},
+        {false, " "},
+        {true, "<think>"},
+        {false, "x"},
+        {true, "</think>"},
+        {false, " post\n</parameter>\n</function>\n"},
+        {true, "</tool_call>"},
+        {true, "<|im_end|>"},
+    };
+    const Completion c = verify_stream_and_bulk_parity(seq_inner_specials, opts, 0x461900u);
+    SEPPIA_TEST_EQ(c.content, "");
+    SEPPIA_TEST_EQ(c.tool_calls.size(), std::size_t{1});
+    const Json args = Json::parse(c.tool_calls[0].arguments);
+    SEPPIA_TEST_EQ(args.at("path").get<std::string>(), std::string("src/parser.cpp"));
+    SEPPIA_TEST_EQ(
+        args.at("content").get<std::string>(),
+        std::string("pre <tool_call> is a tag </tool_call> nested "
+                    "<tool_call><function=bash><parameter=cmd>ls</parameter></function></tool_call>"
+                    " <think>x</think> post"));
+  }
+
+  {
+    const std::vector<std::string> multi_param_485_cases = {
+        "before </parameter> after",
+        "doc <parameter=inner>val</parameter> tail",
+        "code </function> more",
+        "xml </tool_call> still inside",
+        "<tool_call><function=x><parameter=a>1</parameter></function></tool_call>",
+        "```xml\n<parameter=k>v</parameter>\n</function>\n```",
+        "a </parameter> b </parameter> c",
+        "日本語 </parameter> café 🚀",
+        "line1\n</parameter>\nline2\n",
+        "foo</parameter>\n<parameter=fake>bar</parameter>",
+    };
+    StreamOptions opts;
+    opts.tool_param_types = schema_types;
+    for (const std::string& content_val : multi_param_485_cases) {
+      const std::vector<ChunkPiece> seq = {
+          {true, "<tool_call>"},
+          {false, "\n<function=write_file>\n"
+                  "<parameter=path>\nsrc/doc.md\n</parameter>\n"
+                  "<parameter=content>\n" +
+                      content_val +
+                      "\n</parameter>\n"
+                      "<parameter=mode>\nfast\n</parameter>\n"
+                      "</function>\n"},
+          {true, "</tool_call>"},
+          {true, "<|im_end|>"},
+      };
+      const Completion c = verify_stream_and_bulk_parity(seq, opts, seed++);
+      SEPPIA_TEST_EQ(c.content, "");
+      SEPPIA_TEST_EQ(c.tool_calls.size(), std::size_t{1});
+      const Json args = Json::parse(c.tool_calls[0].arguments);
+      SEPPIA_TEST_EQ(args.at("path").get<std::string>(), std::string("src/doc.md"));
+      SEPPIA_TEST_EQ(args.at("content").get<std::string>(), content_val);
+      SEPPIA_TEST_EQ(args.at("mode").get<std::string>(), std::string("fast"));
+    }
+  }
+
+  for (const bool with_schema : {true, false}) {
+    StreamOptions opts;
+    if (with_schema) opts.tool_param_types = schema_types;
+    const std::vector<ChunkPiece> multi_typed = {
+        {true, "<tool_call>"},
+        {false, "\n<function=write_file>\n"
+                "<parameter=content>\nA</parameter>B\n</parameter>\n"
+                "<parameter=path>\nout.txt\n</parameter>\n"
+                "<parameter=line>\n42\n</parameter>\n"
+                "<parameter=overwrite>\ntrue\n</parameter>\n"
+                "<parameter=meta>\n{\"tag\":\"</parameter>\",\"ok\":true}\n</parameter>\n"
+                "<parameter=items>\n[\"a</parameter>b\", 1, false]\n</parameter>\n"
+                "</function>\n"},
+        {true, "</tool_call>"},
+        {true, "<|im_end|>"},
+    };
+    const Completion c = verify_stream_and_bulk_parity(multi_typed, opts, seed++);
+    SEPPIA_TEST_EQ(c.content, "");
+    SEPPIA_TEST_EQ(c.tool_calls.size(), std::size_t{1});
+    const Json args = Json::parse(c.tool_calls[0].arguments);
+    SEPPIA_TEST_EQ(args.at("content").get<std::string>(), std::string("A</parameter>B"));
+    SEPPIA_TEST_EQ(args.at("path").get<std::string>(), std::string("out.txt"));
+    SEPPIA_TEST_EQ(args.at("line").get<int>(), 42);
+    SEPPIA_TEST_EQ(args.at("overwrite").get<bool>(), true);
+    SEPPIA_TEST_EQ(args.at("meta").at("tag").get<std::string>(), std::string("</parameter>"));
+    SEPPIA_TEST_EQ(args.at("meta").at("ok").get<bool>(), true);
+    SEPPIA_TEST_EQ(args.at("items").at(0).get<std::string>(), std::string("a</parameter>b"));
+  }
+
+  {
+    StreamOptions opts;
+    opts.tool_param_types = schema_types;
+    const std::vector<ChunkPiece> bare_param = {
+        {true, "<tool_call>"},
+        {false, "\n<function=write_file>\n<parameter=path>\nsrc/a.cpp\n"
+                "<parameter=content>\nhello\n</parameter>\n</function>\n"},
+        {true, "</tool_call>"},
+        {true, "<|im_end|>"},
+    };
+    const Completion c = verify_stream_and_bulk_parity(bare_param, opts, seed++);
+    SEPPIA_TEST_EQ(c.tool_calls.size(), std::size_t{1});
+    const Json args = Json::parse(c.tool_calls[0].arguments);
+    SEPPIA_TEST_EQ(args.at("path").get<std::string>(), std::string("src/a.cpp"));
+    SEPPIA_TEST_EQ(args.at("content").get<std::string>(), std::string("hello"));
+  }
+
+  for (const bool with_schema : {true, false}) {
+    StreamOptions opts;
+    if (with_schema) opts.tool_param_types = schema_types;
+    const std::vector<ChunkPiece> prose_between = {
+        {true, "<tool_call>"},
+        {false, "\n<function=write_file>\n<parameter=content>\nA</parameter>B\n</parameter>\n"
+                "</function>\n"},
+        {true, "</tool_call>"},
+        {false, "\nNext:\n"},
+        {true, "<tool_call>"},
+        {false, "\n<function=read_file>\n<parameter=path>\nout.txt\n</parameter>\n</function>\n"},
+        {true, "</tool_call>"},
+        {true, "<|im_end|>"},
+    };
+    const Completion c = verify_stream_and_bulk_parity(prose_between, opts, seed++);
+    SEPPIA_TEST_EQ(c.content, "Next:\n");
+    SEPPIA_TEST_EQ(c.tool_calls.size(), std::size_t{2});
+    SEPPIA_TEST_EQ(c.tool_calls[0].name, "write_file");
+    SEPPIA_TEST_EQ(Json::parse(c.tool_calls[0].arguments).at("content").get<std::string>(),
+                   std::string("A</parameter>B"));
+    SEPPIA_TEST_EQ(c.tool_calls[1].name, "read_file");
+    SEPPIA_TEST_EQ(Json::parse(c.tool_calls[1].arguments).at("path").get<std::string>(),
+                   std::string("out.txt"));
+
+    const std::vector<ChunkPiece> two_invokes_one_block = {
+        {true, "<tool_call>"},
+        {false, "\n<function=write_file>\n<parameter=content>\nA</parameter>B\n</parameter>\n"
+                "</function>\n<function=read_file>\n<parameter=path>\nout.txt\n</parameter>\n"
+                "</function>\n"},
+        {true, "</tool_call>"},
+        {true, "<|im_end|>"},
+    };
+    const Completion c2 = verify_stream_and_bulk_parity(two_invokes_one_block, opts, seed++);
+    SEPPIA_TEST_EQ(c2.content, "");
+    SEPPIA_TEST_EQ(c2.tool_calls.size(), std::size_t{2});
+    SEPPIA_TEST_EQ(Json::parse(c2.tool_calls[0].arguments).at("content").get<std::string>(),
+                   std::string("A</parameter>B"));
+    SEPPIA_TEST_EQ(Json::parse(c2.tool_calls[1].arguments).at("path").get<std::string>(),
+                   std::string("out.txt"));
+  }
+
+  {
+    const std::string long_prose = "Finished writing. " + std::string(240u, 'z');
+    const std::vector<ChunkPiece> trailing_prose = {
+        {true, "<tool_call>"},
+        {false, "\n<function=write_file>\n<parameter=content>\nok\n</parameter>\n</function>\n"},
+        {true, "</tool_call>"},
+        {false, long_prose},
+        {true, "<|im_end|>"},
+    };
+    StreamOptions opts;
+    opts.tool_param_types = schema_types;
+    const Completion c = verify_stream_and_bulk_parity(trailing_prose, opts, seed++);
+    SEPPIA_TEST_EQ(c.tool_calls.size(), std::size_t{1});
+    SEPPIA_TEST_EQ(c.content, long_prose);
+  }
+
+  {
+    const std::vector<ChunkPiece> raw_json_literal_close = {
+        {true, "<tool_call>"},
+        {false, R"({"name":"write_file","arguments":{"content":"hello )"},
+        {true, "</tool_call>"},
+        {false, R"( world"}})"},
+        {true, "</tool_call>"},
+        {true, "<|im_end|>"},
+    };
+    const Completion c = verify_stream_and_bulk_parity(raw_json_literal_close, {}, seed++);
+    SEPPIA_TEST_EQ(c.content, "");
+    SEPPIA_TEST_EQ(c.tool_calls.size(), std::size_t{1});
+    SEPPIA_TEST_EQ(c.tool_calls[0].name, "write_file");
+    SEPPIA_TEST_EQ(Json::parse(c.tool_calls[0].arguments).at("content").get<std::string>(),
+                   std::string("hello </tool_call> world"));
+  }
+
+  {
+    StreamOptions stop_opts;
+    stop_opts.stop = {"HALT"};
+    stop_opts.tool_param_types = schema_types;
+    const std::vector<ChunkPiece> stop_after_tool = {
+        {true, "<tool_call>"},
+        {false, "\n<function=read_file>\n<parameter=path>\na.txt\n</parameter>\n</function>\n"},
+        {true, "</tool_call>"},
+        {false, "hello HALT trailing"},
+        {true, "<|im_end|>"},
+    };
+    const Completion c = verify_stream_and_bulk_parity(stop_after_tool, stop_opts, seed++);
+    SEPPIA_TEST_EQ(c.tool_calls.size(), std::size_t{1});
+    SEPPIA_TEST_EQ(c.tool_calls[0].name, "read_file");
+    SEPPIA_TEST_EQ(c.content, "hello ");
+    SEPPIA_TEST_CHECK(c.stop_sequence.has_value());
+    SEPPIA_TEST_EQ(*c.stop_sequence, "HALT");
+    SEPPIA_TEST_EQ(*c.finish_reason, "stop");
+  }
+
+  {
+    std::string storm;
+    storm.reserve(250000u);
+    for (int i = 0; i < 3400; ++i) {
+      storm += "row_" + std::to_string(i) + "_</parameter>_</function>_</tool_call>\n";
+    }
+    StreamOptions opts;
+    opts.tool_param_types = schema_types;
+    const ChatFormat fmt = make_qwen4_format();
+    const int32_t think_start = *fmt.tokenizer().token_id("<think>");
+    const int32_t think_end = *fmt.tokenizer().token_id("</think>");
+    const int32_t tc_open = *fmt.tokenizer().token_id("<tool_call>");
+    const int32_t tc_close = *fmt.tokenizer().token_id("</tool_call>");
+    const int32_t im_end = *fmt.tokenizer().token_id("<|im_end|>");
+    std::vector<int32_t> ids = {tc_open};
+    append_ids(ids, raw_bytes_to_ids("\n<function=write_file>\n<parameter=content>\n"));
+    append_ids(ids, raw_bytes_to_ids(storm));
+    append_ids(ids, raw_bytes_to_ids("\n</parameter>\n</function>\n"));
+    ids.push_back(tc_close);
+    ids.push_back(im_end);
+    const Completion c = fmt.parse(ids, std::array<int32_t, 2>{think_start, think_end}, opts);
+    SEPPIA_TEST_EQ(c.content, "");
+    SEPPIA_TEST_EQ(c.tool_calls.size(), std::size_t{1});
+    SEPPIA_TEST_EQ(Json::parse(c.tool_calls[0].arguments).at("content").get<std::string>(), storm);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1306,5 +1853,6 @@ int main() {
     test_qwen4_tool_call_parser();
     test_tito_drift_map();
     test_close_thinking_ids_derivation(fmt);
+    test_xml_tool_framing_hardening();
   });
 }

@@ -106,7 +106,53 @@ ToolParamTypes extract_tool_param_types(const nlohmann::ordered_json& tools);
 
 namespace detail {
 struct FormatData;
-}
+
+struct XmlValueScanState {
+  std::size_t scanned_bytes = 0;
+  std::size_t depth_scanned_bytes = 0;
+  int inner_tool_depth = 0;
+  int inner_invoke_depth = 0;
+  int inner_param_depth = 0;
+  int same_line_param_depth = 0;
+
+  void reset() noexcept { *this = XmlValueScanState{}; }
+  bool is_nested() const noexcept { return inner_tool_depth > 0 || inner_invoke_depth > 0; }
+};
+
+struct XmlToolState {
+  enum class Phase : std::uint8_t { open, invoke, value, raw };
+
+  Phase phase = Phase::open;
+  std::string buf;
+  std::string raw_backup;
+  std::string active_fn;
+  std::string param_key;
+  nlohmann::ordered_json active_args = nlohmann::ordered_json::object();
+  std::vector<std::string> seen_params;
+  XmlValueScanState scan{};
+  bool raw_json = false;
+  bool raw_in_string = false;
+  bool raw_escaped = false;
+  bool has_any_invoke = false;
+  bool emitted_any_call = false;
+
+  void reset() {
+    phase = Phase::open;
+    buf.clear();
+    raw_backup.clear();
+    active_fn.clear();
+    param_key.clear();
+    active_args = nlohmann::ordered_json::object();
+    seen_params.clear();
+    scan.reset();
+    raw_json = false;
+    raw_in_string = false;
+    raw_escaped = false;
+    has_any_invoke = false;
+    emitted_any_call = false;
+  }
+};
+}  // namespace detail
 
 class StreamParser {
  public:
@@ -164,6 +210,7 @@ class StreamParser {
   void push_xml_tool_text(std::string_view text, std::vector<Delta>& out);
   void flush_xml_tool_block(std::vector<Delta>& out);
   void emit_parsed_tool_call(std::string_view name, std::string_view arguments, std::vector<Delta>& out);
+  void drain_pending_route(std::vector<Delta>& out);
   void push_think_tagged(std::string_view text, std::vector<Delta>& out);
   void flush_think_tag_buf(std::vector<Delta>& out);
   void announce_tool(ToolState& t, std::vector<Delta>& out);
@@ -191,7 +238,9 @@ class StreamParser {
   std::string tag_buf_;
   std::string tool_tag_buf_;
   std::string ws_buf_;
-  std::string xml_tool_buf_;
+  detail::XmlToolState xml_tool_;
+  std::vector<std::string> pending_route_;
+  bool draining_route_ = false;
   std::optional<ToolState> tool_;
   std::string reasoning_;
   std::string content_;

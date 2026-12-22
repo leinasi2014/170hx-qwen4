@@ -98,7 +98,17 @@ constexpr std::string_view k_param_close = "</parameter>";
 constexpr std::size_t k_max_pending_utf8_bytes = 64;
 constexpr std::size_t k_max_header_tokens = 1024;
 constexpr std::size_t k_max_xml_tool_bytes = std::size_t{512} << 10;
+constexpr std::size_t k_max_xml_value_bytes = std::size_t{4} << 20;
+constexpr std::size_t k_max_value_probe_bytes = 192;
+constexpr std::size_t k_max_xml_tag_bytes = k_tool_call_close.size();
 constexpr std::size_t k_prefix_block_bytes = 4096;
+
+static_assert(k_max_xml_tag_bytes >= k_tool_call_open.size());
+static_assert(k_max_xml_tag_bytes >= k_tool_call_close.size());
+static_assert(k_max_xml_tag_bytes >= k_fn_open.size());
+static_assert(k_max_xml_tag_bytes >= k_fn_close.size());
+static_assert(k_max_xml_tag_bytes >= k_param_open.size());
+static_assert(k_max_xml_tag_bytes >= k_param_close.size());
 
 int32_t require_id(const Tokenizer& tok, std::string_view name) {
   const auto id = tok.token_id(name);
@@ -354,13 +364,6 @@ std::size_t partial_tag_suffix(std::string_view text, std::string_view tag) noex
 
 bool is_ascii_ws(char c) noexcept { return c == ' ' || c == '\t' || c == '\n' || c == '\r'; }
 
-bool is_ascii_ws_only(std::string_view s) noexcept {
-  for (const char c : s) {
-    if (!is_ascii_ws(c)) return false;
-  }
-  return true;
-}
-
 std::string_view strip_tag_newlines(std::string_view s) noexcept {
   if (s.size() >= 2 && s[0] == '\r' && s[1] == '\n') {
     s.remove_prefix(2);
@@ -403,13 +406,182 @@ std::optional<Json> try_parse_strict_json(std::string_view s) {
   }
 }
 
-std::string_view lookup_param_type(const ToolParamTypes& types, std::string_view fn_name,
-                                   std::string_view param_name) noexcept {
+std::int32_t decode_utf8_noexcept(std::string_view text, std::size_t& out_len) noexcept {
+  out_len = 0;
+  if (text.empty()) return -1;
+  const unsigned char b0 = static_cast<unsigned char>(text[0]);
+  if (b0 < 0x80u) {
+    out_len = 1u;
+    return static_cast<std::int32_t>(b0);
+  }
+  if (b0 >= 0xC2u && b0 <= 0xDFu && text.size() >= 2u) {
+    const unsigned char b1 = static_cast<unsigned char>(text[1]);
+    if ((b1 & 0xC0u) == 0x80u) {
+      out_len = 2u;
+      return ((b0 & 0x1Fu) << 6) | (b1 & 0x3Fu);
+    }
+  } else if (b0 >= 0xE0u && b0 <= 0xEFu && text.size() >= 3u) {
+    const unsigned char b1 = static_cast<unsigned char>(text[1]);
+    const unsigned char b2 = static_cast<unsigned char>(text[2]);
+    if ((b1 & 0xC0u) == 0x80u && (b2 & 0xC0u) == 0x80u) {
+      const std::int32_t cp = ((b0 & 0x0Fu) << 12) | ((b1 & 0x3Fu) << 6) | (b2 & 0x3Fu);
+      if (cp >= 0x800 && !(cp >= 0xD800 && cp <= 0xDFFF)) {
+        out_len = 3u;
+        return cp;
+      }
+    }
+  } else if (b0 >= 0xF0u && b0 <= 0xF4u && text.size() >= 4u) {
+    const unsigned char b1 = static_cast<unsigned char>(text[1]);
+    const unsigned char b2 = static_cast<unsigned char>(text[2]);
+    const unsigned char b3 = static_cast<unsigned char>(text[3]);
+    if ((b1 & 0xC0u) == 0x80u && (b2 & 0xC0u) == 0x80u && (b3 & 0xC0u) == 0x80u) {
+      const std::int32_t cp =
+          ((b0 & 0x07u) << 18) | ((b1 & 0x3Fu) << 12) | ((b2 & 0x3Fu) << 6) | (b3 & 0x3Fu);
+      if (cp >= 0x10000 && cp <= 0x10FFFF) {
+        out_len = 4u;
+        return cp;
+      }
+    }
+  }
+  return -1;
+}
+
+std::string_view lstrip_unicode(std::string_view text) noexcept {
+  std::size_t begin = 0;
+  while (begin < text.size()) {
+    std::size_t len = 0;
+    const std::int32_t cp = decode_utf8_noexcept(text.substr(begin), len);
+    if (len == 0 || !uni::is_py_space(cp)) break;
+    begin += len;
+  }
+  return text.substr(begin);
+}
+
+std::string_view rstrip_unicode(std::string_view text) noexcept {
+  std::size_t end = text.size();
+  while (end > 0) {
+    const unsigned char last = static_cast<unsigned char>(text[end - 1u]);
+    if (last < 0x80u) {
+      if (!uni::is_py_space(static_cast<std::int32_t>(last))) break;
+      --end;
+      continue;
+    }
+    std::size_t begin = end - 1u;
+    std::size_t steps = 0;
+    while (begin > 0 && steps < 3u && (static_cast<unsigned char>(text[begin]) & 0xC0u) == 0x80u) {
+      --begin;
+      ++steps;
+    }
+    std::size_t len = 0;
+    const std::int32_t cp = decode_utf8_noexcept(text.substr(begin, end - begin), len);
+    if (len != end - begin || !uni::is_py_space(cp)) break;
+    end = begin;
+  }
+  return text.substr(0, end);
+}
+
+std::string_view strip_unicode(std::string_view text) noexcept {
+  return lstrip_unicode(rstrip_unicode(text));
+}
+
+bool is_partial_prefix(std::string_view input, std::string_view tag) noexcept {
+  return !tag.empty() && input.size() < tag.size() && tag.starts_with(input);
+}
+
+void erase_leading_ws(std::string& buf) {
+  buf.erase(0, buf.size() - lstrip_unicode(buf).size());
+}
+
+void erase_to_next_tag(std::string& buf) {
+  const std::size_t lt = buf.find('<', 1);
+  buf.erase(0, lt == std::string::npos ? buf.size() : lt);
+}
+
+struct JsonStringTracker {
+  bool is_in_string = false;
+  bool is_escaped = false;
+
+  void feed(char ch) noexcept {
+    if (is_in_string) {
+      if (is_escaped) {
+        is_escaped = false;
+      } else if (ch == '\\') {
+        is_escaped = true;
+      } else if (ch == '"') {
+        is_in_string = false;
+      }
+    } else if (ch == '"') {
+      is_in_string = true;
+    }
+  }
+};
+
+std::size_t find_tag_respecting_json_strings(std::string_view body, std::string_view tag) noexcept {
+  if (tag.empty()) return std::string_view::npos;
+  const std::string_view trimmed = lstrip_unicode(body);
+  if (trimmed.empty() || (trimmed[0] != '{' && trimmed[0] != '[')) {
+    return body.find(tag);
+  }
+  JsonStringTracker str;
+  for (std::size_t i = 0; i + tag.size() <= body.size(); ++i) {
+    if (!str.is_in_string && body.compare(i, tag.size(), tag) == 0) return i;
+    str.feed(body[i]);
+  }
+  return std::string_view::npos;
+}
+
+enum class HeaderStatus : std::uint8_t { incomplete, matched, rejected };
+
+struct ParsedHeader {
+  HeaderStatus status = HeaderStatus::rejected;
+  std::string_view inner;
+  std::size_t end = 0;
+};
+
+ParsedHeader parse_tag_header(std::string_view input, std::string_view open,
+                              std::string_view close) noexcept {
+  if (open.empty() || close.empty()) return {};
+  if (input.size() < open.size()) {
+    return open.starts_with(input) ? ParsedHeader{HeaderStatus::incomplete, {}, 0} : ParsedHeader{};
+  }
+  if (!input.starts_with(open)) return {};
+  const std::string_view tail = input.substr(open.size());
+  const std::string_view bounded = tail.substr(0, std::min(tail.size(), k_max_value_probe_bytes));
+  const std::size_t close_pos = bounded.find(close);
+  const std::string_view scan =
+      close_pos == std::string_view::npos ? bounded : bounded.substr(0, close_pos);
+  for (const char ch : scan) {
+    if (ch == '\r' || ch == '\n' || ch == '<') return {};
+  }
+  if (close_pos == std::string_view::npos) {
+    return tail.size() >= k_max_value_probe_bytes ? ParsedHeader{}
+                                                  : ParsedHeader{HeaderStatus::incomplete, {}, 0};
+  }
+  return ParsedHeader{HeaderStatus::matched, scan, open.size() + close_pos + close.size()};
+}
+
+const std::unordered_map<std::string, std::string>* lookup_fn_params(
+    const ToolParamTypes& types, std::string_view fn_name) {
   const auto fn_it = types.find(std::string(fn_name));
-  if (fn_it == types.end()) return {};
-  const auto p_it = fn_it->second.find(std::string(param_name));
-  if (p_it == fn_it->second.end()) return {};
+  return (fn_it == types.end() || fn_it->second.empty()) ? nullptr : &fn_it->second;
+}
+
+std::string_view lookup_param_type(const ToolParamTypes& types, std::string_view fn_name,
+                                   std::string_view param_name) {
+  const auto* props = lookup_fn_params(types, fn_name);
+  if (props == nullptr) return {};
+  const auto p_it = props->find(std::string(param_name));
+  if (p_it == props->end()) return {};
   return p_it->second;
+}
+
+bool is_string_like_param(const ToolParamTypes& types, std::string_view fn_name,
+                          std::string_view param_name) {
+  const std::string_view ty = lookup_param_type(types, fn_name, param_name);
+  if (ty.empty()) return true;
+  const std::size_t bar = ty.find('|');
+  const std::string_view base = bar == std::string_view::npos ? ty : ty.substr(0, bar);
+  return base == "string";
 }
 
 Json coerce_param_value(std::string_view raw, std::string_view schema_type) {
@@ -497,100 +669,617 @@ void extract_json_tool_call(const Json& obj, std::vector<ParsedToolCall>& out) {
   out.push_back(ParsedToolCall{n->get<std::string>(), std::move(args_str)});
 }
 
-std::vector<ParsedToolCall> parse_qwen4_tool_block(std::string_view block,
-                                                   const ToolParamTypes& param_types) {
-  std::vector<ParsedToolCall> out;
-  std::size_t pos = 0;
-  bool found_fn_tag = false;
-  while (pos < block.size()) {
-    const std::size_t fn_open = block.find(k_fn_open, pos);
-    if (fn_open == std::string_view::npos) break;
-    found_fn_tag = true;
-    const std::size_t name_start = fn_open + k_fn_open.size();
-    const std::size_t name_end = block.find('>', name_start);
-    if (name_end == std::string_view::npos) break;
-    const std::string_view raw_name = block.substr(name_start, name_end - name_start);
-    if (raw_name.find_first_of("<>\r\n") != std::string_view::npos) {
-      pos = name_start;
-      continue;
-    }
-    const std::string_view func_name = uni::py_strip(raw_name);
+enum class XmlStepOutcome : std::uint8_t { continue_loop, need_more, closed };
+enum class XmlCloseVerdict : std::uint8_t { no_candidate, need_more, confirm_close, reject_literal };
 
-    Json args = Json::object();
-    std::size_t p = name_end + 1;
-    pos = block.size();
-    while (p < block.size()) {
-      while (p < block.size() && is_ascii_ws(block[p])) ++p;
-      if (p >= block.size()) {
-        pos = block.size();
-        break;
+struct XmlToolFeedResult {
+  bool closed = false;
+  std::string remainder;
+};
+
+using XmlToolState = detail::XmlToolState;
+
+void update_xml_nesting_depth(XmlToolState& st, std::size_t scan_limit) noexcept {
+  const std::size_t limit = std::min(scan_limit, st.buf.size());
+  std::size_t cursor = st.scan.depth_scanned_bytes;
+  if (cursor >= limit) return;
+  const std::string_view slice(st.buf.data(), std::min(st.buf.size(), limit + k_max_xml_tag_bytes));
+  const std::array<std::string_view, 7> markers = {
+      k_tool_call_open, k_tool_call_close, k_fn_open, k_fn_close,
+      k_param_open,     k_param_close,     "\n",
+  };
+  std::array<std::size_t, 7> next_at = {0, 0, 0, 0, 0, 0, 0};
+  std::array<bool, 7> has_cached = {false, false, false, false, false, false, false};
+  while (cursor < limit) {
+    std::size_t best_pos = std::string::npos;
+    int kind = -1;
+    for (int k = 0; k < 7; ++k) {
+      const auto idx = static_cast<std::size_t>(k);
+      const std::string_view tag = markers[idx];
+      if (!has_cached[idx] || (next_at[idx] != std::string::npos && next_at[idx] < cursor)) {
+        next_at[idx] = slice.find(tag, cursor);
+        has_cached[idx] = true;
       }
-      const std::string_view rem = block.substr(p);
-      if (rem.starts_with(k_fn_close)) {
-        pos = p + k_fn_close.size();
-        break;
+      if (next_at[idx] < limit && next_at[idx] < best_pos) {
+        best_pos = next_at[idx];
+        kind = k;
       }
-      if (rem.starts_with(k_fn_open)) {
-        pos = p;
-        break;
-      }
-      if (rem.starts_with(k_param_open)) {
-        const std::size_t key_start = p + k_param_open.size();
-        const std::size_t key_end = block.find('>', key_start);
-        if (key_end == std::string_view::npos) {
-          pos = block.size();
-          break;
-        }
-        const std::string_view raw_key = block.substr(key_start, key_end - key_start);
-        if (raw_key.find_first_of("<>\r\n") != std::string_view::npos) {
-          p = key_start;
-          continue;
-        }
-        const std::string_view key = uni::py_strip(raw_key);
-        const std::size_t val_start = key_end + 1;
-        const std::size_t val_end = block.find(k_param_close, val_start);
-        if (val_end == std::string_view::npos) {
-          const std::size_t fn_end = block.find(k_fn_close, val_start);
-          const std::size_t bound = fn_end == std::string_view::npos ? block.size() : fn_end;
-          if (!key.empty()) {
-            const std::string_view raw = strip_tag_newlines(block.substr(val_start, bound - val_start));
-            args[std::string(key)] = coerce_param_value(raw, lookup_param_type(param_types, func_name, key));
-          }
-          pos = fn_end == std::string_view::npos ? block.size() : (fn_end + k_fn_close.size());
-          break;
-        }
-        if (!key.empty()) {
-          const std::string_view raw = strip_tag_newlines(block.substr(val_start, val_end - val_start));
-          args[std::string(key)] = coerce_param_value(raw, lookup_param_type(param_types, func_name, key));
-        }
-        p = val_end + k_param_close.size();
-        continue;
-      }
-      const std::size_t next_p = block.find(k_param_open, p);
-      const std::size_t next_fc = block.find(k_fn_close, p);
-      const std::size_t next_fo = block.find(k_fn_open, p);
-      const std::size_t next_any = std::min({next_p, next_fc, next_fo});
-      if (next_any == std::string_view::npos) {
-        pos = block.size();
-        break;
-      }
-      p = next_any;
     }
-    if (!func_name.empty()) {
-      out.push_back(ParsedToolCall{std::string(func_name), py::json_dumps(args)});
+    if (best_pos == std::string::npos) {
+      st.scan.depth_scanned_bytes = limit;
+      return;
+    }
+    if (kind == 0) {
+      ++st.scan.inner_tool_depth;
+    } else if (kind == 1 && st.scan.inner_tool_depth > 0) {
+      --st.scan.inner_tool_depth;
+    } else if (kind == 2) {
+      ++st.scan.inner_invoke_depth;
+    } else if (kind == 3 && st.scan.inner_invoke_depth > 0) {
+      --st.scan.inner_invoke_depth;
+    } else if (kind == 4) {
+      ++st.scan.inner_param_depth;
+      ++st.scan.same_line_param_depth;
+    } else if (kind == 5) {
+      if (st.scan.inner_param_depth > 0) --st.scan.inner_param_depth;
+      if (st.scan.same_line_param_depth > 0) --st.scan.same_line_param_depth;
+    } else if (kind == 6) {
+      st.scan.same_line_param_depth = 0;
+    }
+    cursor = best_pos + markers[static_cast<std::size_t>(kind)].size();
+  }
+  st.scan.depth_scanned_bytes = cursor;
+}
+
+XmlCloseVerdict validate_xml_close_tail(const XmlToolState& st, std::string_view after_close,
+                                        bool nested_active, bool is_eof) noexcept {
+  const std::string_view ws = lstrip_unicode(after_close);
+  if (st.scan.inner_tool_depth == 0 && ws.starts_with(k_tool_call_open)) {
+    return XmlCloseVerdict::confirm_close;
+  }
+  if (ws.empty()) {
+    return (is_eof || after_close.size() >= k_max_value_probe_bytes)
+               ? XmlCloseVerdict::confirm_close
+               : XmlCloseVerdict::need_more;
+  }
+  if (nested_active) {
+    if (st.scan.inner_tool_depth == 0 && is_partial_prefix(ws, k_tool_call_open)) {
+      return is_eof ? XmlCloseVerdict::confirm_close : XmlCloseVerdict::need_more;
+    }
+    return XmlCloseVerdict::reject_literal;
+  }
+  const std::string_view probe =
+      after_close.substr(0, std::min(after_close.size(), k_max_value_probe_bytes + k_max_xml_tag_bytes));
+  std::size_t next_block = std::string_view::npos;
+  bool next_block_incomplete = false;
+  std::size_t pos = 0;
+  while ((pos = probe.find(k_tool_call_open, pos)) != std::string_view::npos) {
+    const std::string_view after_tag = lstrip_unicode(probe.substr(pos + k_tool_call_open.size()));
+    if (after_tag.empty()) {
+      next_block = pos;
+      next_block_incomplete = true;
+      break;
+    }
+    const ParsedHeader im = parse_tag_header(after_tag, k_fn_open, ">");
+    if (im.status == HeaderStatus::matched && !strip_unicode(im.inner).empty()) {
+      next_block = pos;
+      break;
+    }
+    if (im.status == HeaderStatus::incomplete) {
+      next_block = pos;
+      next_block_incomplete = true;
+      break;
+    }
+    pos += k_tool_call_open.size();
+  }
+  const std::string_view before_next =
+      next_block == std::string_view::npos ? probe : probe.substr(0, next_block);
+  if (before_next.find(k_param_close) != std::string_view::npos ||
+      before_next.find(k_fn_close) != std::string_view::npos) {
+    return XmlCloseVerdict::reject_literal;
+  }
+  if (next_block != std::string_view::npos && !next_block_incomplete) {
+    return XmlCloseVerdict::confirm_close;
+  }
+  return (is_eof || after_close.size() >= k_max_value_probe_bytes)
+             ? XmlCloseVerdict::confirm_close
+             : XmlCloseVerdict::need_more;
+}
+
+XmlCloseVerdict validate_xml_invoke_tail(const XmlToolState& st, std::string_view after_invoke,
+                                         bool nested_active, bool is_eof) noexcept {
+  const auto incomplete = [&](std::size_t n) noexcept {
+    if (is_eof) return XmlCloseVerdict::confirm_close;
+    return n >= k_max_value_probe_bytes ? XmlCloseVerdict::reject_literal
+                                        : XmlCloseVerdict::need_more;
+  };
+  const std::string_view ws = lstrip_unicode(after_invoke);
+  if (ws.empty()) return incomplete(after_invoke.size());
+  if (ws.starts_with(k_tool_call_close)) {
+    return validate_xml_close_tail(st, ws.substr(k_tool_call_close.size()), nested_active, is_eof);
+  }
+  if (is_partial_prefix(ws, k_tool_call_close)) return incomplete(after_invoke.size());
+
+  if (!nested_active) {
+    const auto check_next_invoke = [&](std::string_view invoke_start) noexcept -> XmlCloseVerdict {
+      const ParsedHeader im = parse_tag_header(invoke_start, k_fn_open, ">");
+      if (im.status == HeaderStatus::incomplete) return incomplete(after_invoke.size());
+      if (im.status != HeaderStatus::matched || strip_unicode(im.inner).empty()) {
+        return XmlCloseVerdict::reject_literal;
+      }
+      const std::string_view after_hdr = invoke_start.substr(im.end);
+      const std::string_view next = lstrip_unicode(after_hdr);
+      if (next.empty()) return incomplete(after_invoke.size());
+      if (!next.starts_with(k_fn_close)) {
+        if (is_partial_prefix(next, k_fn_close)) return incomplete(after_invoke.size());
+        const ParsedHeader pm = parse_tag_header(next, k_param_open, ">");
+        if (pm.status == HeaderStatus::incomplete) return incomplete(after_invoke.size());
+        if (pm.status != HeaderStatus::matched || strip_unicode(pm.inner).empty()) {
+          return XmlCloseVerdict::reject_literal;
+        }
+      }
+      const std::string_view probe_hdr = after_hdr.substr(
+          0, std::min(after_hdr.size(), k_max_value_probe_bytes + k_max_xml_tag_bytes));
+      const std::size_t i2 = probe_hdr.find(k_fn_close);
+      if (i2 == std::string_view::npos) {
+        return (is_eof || after_invoke.size() >= k_max_value_probe_bytes)
+                   ? XmlCloseVerdict::confirm_close
+                   : XmlCloseVerdict::need_more;
+      }
+      const std::string_view after_i2 = lstrip_unicode(after_hdr.substr(i2 + k_fn_close.size()));
+      if (after_i2.empty()) return incomplete(after_invoke.size());
+      if (after_i2.starts_with(k_tool_call_close)) {
+        return validate_xml_close_tail(st, after_i2.substr(k_tool_call_close.size()), false, is_eof);
+      }
+      if (is_partial_prefix(after_i2, k_tool_call_close)) return incomplete(after_invoke.size());
+      if (after_i2.starts_with(k_fn_open) || after_i2.starts_with(k_tool_call_open)) {
+        return XmlCloseVerdict::confirm_close;
+      }
+      if (is_partial_prefix(after_i2, k_fn_open) || is_partial_prefix(after_i2, k_tool_call_open)) {
+        return incomplete(after_invoke.size());
+      }
+      return XmlCloseVerdict::reject_literal;
+    };
+
+    if (ws.starts_with(k_fn_open) || is_partial_prefix(ws, k_fn_open)) {
+      return check_next_invoke(ws);
+    }
+    if (ws.starts_with(k_tool_call_open)) {
+      const std::string_view next = lstrip_unicode(ws.substr(k_tool_call_open.size()));
+      if (next.empty()) return incomplete(after_invoke.size());
+      return check_next_invoke(next);
+    }
+    if (is_partial_prefix(ws, k_tool_call_open)) return incomplete(after_invoke.size());
+  }
+  return XmlCloseVerdict::reject_literal;
+}
+
+XmlCloseVerdict validate_xml_next_param(const XmlToolState& st, std::string_view after_param_open,
+                                        std::string_view param_name, std::size_t probe_bytes,
+                                        bool nested_active, bool has_explicit_close, bool is_eof,
+                                        const ToolParamTypes& param_types) {
+  const bool is_seen =
+      std::find(st.seen_params.begin(), st.seen_params.end(), param_name) != st.seen_params.end();
+  if (is_seen && is_string_like_param(param_types, st.active_fn, st.param_key)) {
+    return XmlCloseVerdict::reject_literal;
+  }
+  const auto* props = lookup_fn_params(param_types, st.active_fn);
+  const bool has_schema = props != nullptr;
+  const bool declared = has_schema && props->contains(std::string(param_name));
+  if (has_schema && !declared) return XmlCloseVerdict::reject_literal;
+  if (has_explicit_close && declared) {
+    if (after_param_open.empty()) {
+      return is_eof ? XmlCloseVerdict::confirm_close : XmlCloseVerdict::need_more;
+    }
+    if (after_param_open[0] == '\n') return XmlCloseVerdict::confirm_close;
+    if (after_param_open[0] == '\r') {
+      if (after_param_open.size() < 2u) {
+        return is_eof ? XmlCloseVerdict::confirm_close : XmlCloseVerdict::need_more;
+      }
+      if (after_param_open[1] == '\n') return XmlCloseVerdict::confirm_close;
     }
   }
-  if (found_fn_tag) return out;
 
-  const std::string_view trimmed = uni::py_strip(block);
+  const std::string_view probe_body = after_param_open.substr(
+      0, std::min(after_param_open.size(), k_max_value_probe_bytes + k_max_xml_tag_bytes));
+  const std::size_t p2 = find_tag_respecting_json_strings(probe_body, k_param_close);
+  const std::size_t i2 = find_tag_respecting_json_strings(probe_body, k_fn_close);
+  if (p2 < i2) {
+    const std::string_view after_p2 =
+        lstrip_unicode(after_param_open.substr(p2 + k_param_close.size()));
+    if (after_p2.empty()) {
+      return (is_eof || probe_bytes >= k_max_value_probe_bytes) ? XmlCloseVerdict::confirm_close
+                                                                : XmlCloseVerdict::need_more;
+    }
+    if (after_p2.starts_with(k_fn_close)) {
+      return validate_xml_invoke_tail(st, after_p2.substr(k_fn_close.size()), nested_active, is_eof);
+    }
+    if (is_partial_prefix(after_p2, k_fn_close)) {
+      return is_eof ? XmlCloseVerdict::confirm_close : XmlCloseVerdict::need_more;
+    }
+    if (after_p2.starts_with(k_tool_call_close)) {
+      return validate_xml_close_tail(st, after_p2.substr(k_tool_call_close.size()), nested_active,
+                                     is_eof);
+    }
+    if (is_partial_prefix(after_p2, k_tool_call_close)) {
+      return is_eof ? XmlCloseVerdict::confirm_close : XmlCloseVerdict::need_more;
+    }
+    const ParsedHeader pm2 = parse_tag_header(after_p2, k_param_open, ">");
+    if (pm2.status == HeaderStatus::matched && !strip_unicode(pm2.inner).empty()) {
+      return XmlCloseVerdict::confirm_close;
+    }
+    if (pm2.status == HeaderStatus::incomplete) {
+      return is_eof ? XmlCloseVerdict::confirm_close : XmlCloseVerdict::need_more;
+    }
+    const ParsedHeader im2 = parse_tag_header(after_p2, k_fn_open, ">");
+    if (im2.status == HeaderStatus::matched && !strip_unicode(im2.inner).empty()) {
+      return validate_xml_invoke_tail(st, after_p2, nested_active, is_eof);
+    }
+    return im2.status == HeaderStatus::incomplete
+               ? (is_eof ? XmlCloseVerdict::confirm_close : XmlCloseVerdict::need_more)
+               : XmlCloseVerdict::reject_literal;
+  }
+  if (i2 != std::string_view::npos) {
+    return validate_xml_invoke_tail(st, after_param_open.substr(i2 + k_fn_close.size()),
+                                    nested_active, is_eof);
+  }
+  return (is_eof || probe_bytes >= k_max_value_probe_bytes) ? XmlCloseVerdict::confirm_close
+                                                            : XmlCloseVerdict::need_more;
+}
+
+XmlCloseVerdict classify_xml_value_close(const XmlToolState& st, std::size_t pos,
+                                         std::string_view matched_tag, bool is_eof,
+                                         const ToolParamTypes& param_types) {
+  const bool nested_active = st.scan.is_nested();
+  const std::string_view tail = std::string_view(st.buf).substr(pos + matched_tag.size());
+  if (matched_tag == k_fn_close) {
+    return validate_xml_invoke_tail(st, tail, nested_active, is_eof);
+  }
+  if (matched_tag == k_param_close) {
+    if (!is_eof && st.scan.same_line_param_depth > 0) return XmlCloseVerdict::reject_literal;
+    const auto incomplete = [&]() noexcept {
+      if (is_eof) return XmlCloseVerdict::confirm_close;
+      return tail.size() >= k_max_value_probe_bytes ? XmlCloseVerdict::reject_literal
+                                                    : XmlCloseVerdict::need_more;
+    };
+    const std::string_view ws = lstrip_unicode(tail);
+    if (ws.empty()) return incomplete();
+    if (ws.starts_with(k_fn_close)) {
+      return validate_xml_invoke_tail(st, ws.substr(k_fn_close.size()), nested_active, is_eof);
+    }
+    if (is_partial_prefix(ws, k_fn_close)) return incomplete();
+    const ParsedHeader pm = parse_tag_header(ws, k_param_open, ">");
+    if (pm.status == HeaderStatus::incomplete) return incomplete();
+    if (pm.status == HeaderStatus::matched) {
+      const std::string_view name = strip_unicode(pm.inner);
+      if (name.empty()) return XmlCloseVerdict::reject_literal;
+      return validate_xml_next_param(st, ws.substr(pm.end), name, tail.size(), nested_active, true,
+                                     is_eof, param_types);
+    }
+    const ParsedHeader im = parse_tag_header(ws, k_fn_open, ">");
+    if (im.status == HeaderStatus::incomplete) return incomplete();
+    if (im.status == HeaderStatus::matched && !strip_unicode(im.inner).empty()) {
+      return validate_xml_invoke_tail(st, ws, nested_active, is_eof);
+    }
+    if (ws.starts_with(k_tool_call_close)) {
+      return validate_xml_close_tail(st, ws.substr(k_tool_call_close.size()), nested_active, is_eof);
+    }
+    if (is_partial_prefix(ws, k_tool_call_close)) return incomplete();
+    return XmlCloseVerdict::reject_literal;
+  }
+
+  if (nested_active || st.scan.inner_param_depth > 0) return XmlCloseVerdict::reject_literal;
+  std::size_t value_start = 0;
+  if (st.buf.size() >= 2u && st.buf[0] == '\r' && st.buf[1] == '\n') {
+    value_start = 2u;
+  } else if (!st.buf.empty() && st.buf[0] == '\n') {
+    value_start = 1u;
+  }
+  if (pos <= value_start) return XmlCloseVerdict::reject_literal;
+  if (st.buf[pos - 1u] != '\n') return XmlCloseVerdict::reject_literal;
+  const std::string_view from_tag = std::string_view(st.buf).substr(pos);
+  const ParsedHeader pm = parse_tag_header(from_tag, k_param_open, ">");
+  if (pm.status == HeaderStatus::rejected) return XmlCloseVerdict::reject_literal;
+  if (pm.status == HeaderStatus::incomplete) {
+    return (is_eof || from_tag.size() >= k_max_value_probe_bytes) ? XmlCloseVerdict::reject_literal
+                                                                  : XmlCloseVerdict::need_more;
+  }
+  const std::string_view name = strip_unicode(pm.inner);
+  if (name.empty() ||
+      std::find(st.seen_params.begin(), st.seen_params.end(), name) != st.seen_params.end()) {
+    return XmlCloseVerdict::reject_literal;
+  }
+  const auto* props = lookup_fn_params(param_types, st.active_fn);
+  if (props != nullptr && !props->contains(std::string(name))) {
+    return XmlCloseVerdict::reject_literal;
+  }
+  const std::string_view body = from_tag.substr(pm.end);
+  const std::string_view probe_body =
+      body.substr(0, std::min(body.size(), k_max_value_probe_bytes + k_max_xml_tag_bytes));
+  const std::size_t p2 = find_tag_respecting_json_strings(probe_body, k_param_close);
+  const std::size_t i2 = find_tag_respecting_json_strings(probe_body, k_fn_close);
+  if (p2 < i2) {
+    if (lstrip_unicode(body.substr(0, p2)).empty()) return XmlCloseVerdict::reject_literal;
+    return validate_xml_next_param(st, body, name, from_tag.size(), false, false, is_eof,
+                                   param_types);
+  }
+  if (i2 != std::string_view::npos) {
+    return validate_xml_invoke_tail(st, body.substr(i2 + k_fn_close.size()), false, is_eof);
+  }
+  return (is_eof || from_tag.size() >= k_max_value_probe_bytes) ? XmlCloseVerdict::reject_literal
+                                                                : XmlCloseVerdict::need_more;
+}
+
+void finish_xml_invoke(XmlToolState& st, std::vector<ParsedToolCall>& out) {
+  if (!st.active_fn.empty()) {
+    out.push_back(ParsedToolCall{std::move(st.active_fn), py::json_dumps(st.active_args)});
+    st.emitted_any_call = true;
+  }
+  st.active_fn.clear();
+  st.active_args = Json::object();
+  st.seen_params.clear();
+}
+
+void finish_xml_raw(XmlToolState& st, std::string_view body, std::vector<ParsedToolCall>& out) {
+  const std::string_view trimmed = strip_unicode(body);
   if (const auto parsed = try_parse_strict_json(trimmed)) {
+    const std::size_t before = out.size();
     if (parsed->is_object()) {
       extract_json_tool_call(*parsed, out);
     } else if (parsed->is_array()) {
       for (const Json& item : *parsed) extract_json_tool_call(item, out);
     }
+    if (out.size() > before) st.emitted_any_call = true;
   }
-  return out;
+}
+
+XmlStepOutcome step_xml_raw(XmlToolState& st, std::vector<ParsedToolCall>& out,
+                            std::string& remainder) {
+  if (st.raw_json) {
+    std::size_t pos = st.scan.scanned_bytes;
+    while (pos < st.buf.size()) {
+      if (st.raw_in_string) {
+        if (st.raw_escaped) {
+          st.raw_escaped = false;
+        } else if (st.buf[pos] == '\\') {
+          st.raw_escaped = true;
+        } else if (st.buf[pos] == '"') {
+          st.raw_in_string = false;
+        }
+        ++pos;
+        continue;
+      }
+      if (st.buf[pos] == k_tool_call_close[0]) {
+        const std::size_t avail = st.buf.size() - pos;
+        if (avail >= k_tool_call_close.size()) {
+          if (std::string_view(st.buf).compare(pos, k_tool_call_close.size(), k_tool_call_close) ==
+              0) {
+            remainder = st.buf.substr(pos + k_tool_call_close.size());
+            finish_xml_raw(st, std::string_view(st.buf).substr(0, pos), out);
+            return XmlStepOutcome::closed;
+          }
+        } else if (k_tool_call_close.starts_with(std::string_view(st.buf).substr(pos))) {
+          st.scan.scanned_bytes = pos;
+          return XmlStepOutcome::need_more;
+        }
+      }
+      if (st.buf[pos] == '"') st.raw_in_string = true;
+      ++pos;
+    }
+    st.scan.scanned_bytes = pos;
+    return XmlStepOutcome::need_more;
+  }
+  const std::size_t end = st.buf.find(k_tool_call_close, st.scan.scanned_bytes);
+  if (end == std::string::npos) {
+    st.scan.scanned_bytes = st.buf.size() - std::min(st.buf.size(), k_tool_call_close.size());
+    return XmlStepOutcome::need_more;
+  }
+  remainder = st.buf.substr(end + k_tool_call_close.size());
+  finish_xml_raw(st, std::string_view(st.buf).substr(0, end), out);
+  return XmlStepOutcome::closed;
+}
+
+XmlStepOutcome step_xml_value(XmlToolState& st, bool is_eof, const ToolParamTypes& param_types) {
+  const std::array<std::string_view, 3> cand_tags = {k_param_close, k_fn_close, k_param_open};
+  std::array<std::size_t, 3> next_at = {0, 0, 0};
+  std::array<bool, 3> has_cached = {false, false, false};
+  while (true) {
+    std::size_t end = std::string::npos;
+    std::string_view matched_tag;
+    for (std::size_t k = 0; k < cand_tags.size(); ++k) {
+      if (!has_cached[k] || (next_at[k] != std::string::npos && next_at[k] < st.scan.scanned_bytes)) {
+        next_at[k] = st.buf.find(cand_tags[k], st.scan.scanned_bytes);
+        has_cached[k] = true;
+      }
+      if (next_at[k] < end) {
+        end = next_at[k];
+        matched_tag = cand_tags[k];
+      }
+    }
+    XmlCloseVerdict verdict = XmlCloseVerdict::no_candidate;
+    if (end != std::string::npos) {
+      update_xml_nesting_depth(st, end);
+      verdict = classify_xml_value_close(st, end, matched_tag, is_eof, param_types);
+    }
+    switch (verdict) {
+      case XmlCloseVerdict::no_candidate:
+        st.scan.scanned_bytes = std::max(
+            st.scan.scanned_bytes, st.buf.size() - std::min(st.buf.size(), k_max_xml_tag_bytes));
+        return XmlStepOutcome::need_more;
+      case XmlCloseVerdict::reject_literal:
+        st.scan.scanned_bytes = end + matched_tag.size();
+        continue;
+      case XmlCloseVerdict::need_more:
+        st.scan.scanned_bytes = end;
+        return XmlStepOutcome::need_more;
+      case XmlCloseVerdict::confirm_close:
+        if (!st.param_key.empty()) {
+          const std::string_view raw = strip_tag_newlines(std::string_view(st.buf).substr(0, end));
+          st.active_args[st.param_key] =
+              coerce_param_value(raw, lookup_param_type(param_types, st.active_fn, st.param_key));
+        }
+        st.buf.erase(0, end + (matched_tag == k_param_close ? matched_tag.size() : 0u));
+        st.param_key.clear();
+        st.phase = XmlToolState::Phase::invoke;
+        st.scan.reset();
+        return XmlStepOutcome::continue_loop;
+    }
+  }
+}
+
+XmlStepOutcome step_xml_open(XmlToolState& st, std::string& remainder) {
+  erase_leading_ws(st.buf);
+  if (st.buf.empty()) return XmlStepOutcome::need_more;
+  if (st.buf.starts_with(k_tool_call_close)) {
+    remainder = st.buf.substr(k_tool_call_close.size());
+    return XmlStepOutcome::closed;
+  }
+  if (st.buf.starts_with(k_tool_call_open)) {
+    st.buf.erase(0, k_tool_call_open.size());
+    st.scan.scanned_bytes = 0;
+    return XmlStepOutcome::continue_loop;
+  }
+  if (st.buf.starts_with(k_fn_open)) {
+    const ParsedHeader hdr = parse_tag_header(st.buf, k_fn_open, ">");
+    if (hdr.status == HeaderStatus::incomplete) return XmlStepOutcome::need_more;
+    if (hdr.status == HeaderStatus::matched) {
+      const std::string_view func_name = strip_unicode(hdr.inner);
+      if (!func_name.empty()) {
+        st.has_any_invoke = true;
+        st.raw_backup.clear();
+        st.raw_backup.shrink_to_fit();
+        st.active_fn.assign(func_name);
+        st.active_args = Json::object();
+        st.seen_params.clear();
+        st.buf.erase(0, hdr.end);
+        st.phase = XmlToolState::Phase::invoke;
+        st.scan.reset();
+        return XmlStepOutcome::continue_loop;
+      }
+    }
+    if (!st.has_any_invoke) {
+      st.phase = XmlToolState::Phase::raw;
+      st.scan.reset();
+      st.raw_json = false;
+      st.raw_in_string = false;
+      st.raw_escaped = false;
+      return XmlStepOutcome::continue_loop;
+    }
+    st.buf.erase(0, k_fn_open.size());
+    st.scan.scanned_bytes = 0;
+    return XmlStepOutcome::continue_loop;
+  }
+  if (is_partial_prefix(st.buf, k_fn_open) || is_partial_prefix(st.buf, k_tool_call_close) ||
+      is_partial_prefix(st.buf, k_tool_call_open)) {
+    return XmlStepOutcome::need_more;
+  }
+  if (!st.has_any_invoke) {
+    st.phase = XmlToolState::Phase::raw;
+    st.scan.reset();
+    st.raw_json = !st.buf.empty() && (st.buf[0] == '{' || st.buf[0] == '[');
+    st.raw_in_string = false;
+    st.raw_escaped = false;
+    return XmlStepOutcome::continue_loop;
+  }
+  erase_to_next_tag(st.buf);
+  st.scan.scanned_bytes = 0;
+  return st.buf.empty() ? XmlStepOutcome::need_more : XmlStepOutcome::continue_loop;
+}
+
+XmlStepOutcome step_xml_invoke(XmlToolState& st, std::vector<ParsedToolCall>& out,
+                               std::string& remainder) {
+  erase_leading_ws(st.buf);
+  if (st.buf.empty()) return XmlStepOutcome::need_more;
+  if (st.buf.starts_with(k_tool_call_close)) {
+    finish_xml_invoke(st, out);
+    st.phase = XmlToolState::Phase::open;
+    remainder = st.buf.substr(k_tool_call_close.size());
+    return XmlStepOutcome::closed;
+  }
+  if (st.buf.starts_with(k_param_open)) {
+    const ParsedHeader hdr = parse_tag_header(st.buf, k_param_open, ">");
+    if (hdr.status == HeaderStatus::incomplete) return XmlStepOutcome::need_more;
+    if (hdr.status == HeaderStatus::rejected) {
+      st.buf.erase(0, k_param_open.size());
+      st.scan.scanned_bytes = 0;
+      return XmlStepOutcome::continue_loop;
+    }
+    const std::string_view key = strip_unicode(hdr.inner);
+    st.param_key.assign(key);
+    if (!st.param_key.empty()) st.seen_params.push_back(st.param_key);
+    st.buf.erase(0, hdr.end);
+    st.phase = XmlToolState::Phase::value;
+    st.scan.reset();
+    return XmlStepOutcome::continue_loop;
+  }
+  if (st.buf.starts_with(k_fn_close) || st.buf.starts_with(k_fn_open) ||
+      st.buf.starts_with(k_tool_call_open)) {
+    if (st.buf.starts_with(k_fn_close)) st.buf.erase(0, k_fn_close.size());
+    finish_xml_invoke(st, out);
+    st.phase = XmlToolState::Phase::open;
+    st.scan.reset();
+    return XmlStepOutcome::continue_loop;
+  }
+  if (is_partial_prefix(st.buf, k_param_open) || is_partial_prefix(st.buf, k_fn_close) ||
+      is_partial_prefix(st.buf, k_fn_open) || is_partial_prefix(st.buf, k_tool_call_close) ||
+      is_partial_prefix(st.buf, k_tool_call_open)) {
+    return XmlStepOutcome::need_more;
+  }
+  erase_to_next_tag(st.buf);
+  st.scan.scanned_bytes = 0;
+  return st.buf.empty() ? XmlStepOutcome::need_more : XmlStepOutcome::continue_loop;
+}
+
+XmlToolFeedResult drive_xml_tool(XmlToolState& st, bool is_eof, const ToolParamTypes& param_types,
+                                 std::vector<ParsedToolCall>& out) {
+  std::string remainder;
+  while (true) {
+    XmlStepOutcome outcome = XmlStepOutcome::need_more;
+    switch (st.phase) {
+      case XmlToolState::Phase::raw:
+        outcome = is_eof ? XmlStepOutcome::need_more : step_xml_raw(st, out, remainder);
+        break;
+      case XmlToolState::Phase::value:
+        outcome = step_xml_value(st, is_eof, param_types);
+        break;
+      case XmlToolState::Phase::open:
+        outcome = step_xml_open(st, remainder);
+        break;
+      case XmlToolState::Phase::invoke:
+        outcome = step_xml_invoke(st, out, remainder);
+        break;
+    }
+    if (outcome == XmlStepOutcome::continue_loop) continue;
+    if (outcome == XmlStepOutcome::closed) return XmlToolFeedResult{true, std::move(remainder)};
+    return XmlToolFeedResult{false, {}};
+  }
+}
+
+XmlToolFeedResult flush_xml_tool(XmlToolState& st, const ToolParamTypes& param_types,
+                                 std::vector<ParsedToolCall>& out) {
+  const XmlToolFeedResult pre = drive_xml_tool(st, false, param_types, out);
+  if (pre.closed) return pre;
+  const XmlToolFeedResult res = drive_xml_tool(st, true, param_types, out);
+  if (res.closed) return res;
+  if (st.phase == XmlToolState::Phase::value) {
+    std::string_view value = st.buf;
+    const std::string_view trimmed = rstrip_unicode(value);
+    if (trimmed.ends_with(k_tool_call_close)) {
+      value = trimmed.substr(0, trimmed.size() - k_tool_call_close.size());
+    }
+    value.remove_suffix(partial_tag_suffix(value, k_param_close));
+    if (!st.param_key.empty()) {
+      const std::string_view raw = strip_tag_newlines(value);
+      st.active_args[st.param_key] =
+          coerce_param_value(raw, lookup_param_type(param_types, st.active_fn, st.param_key));
+    }
+    finish_xml_invoke(st, out);
+  } else if (st.phase == XmlToolState::Phase::invoke) {
+    finish_xml_invoke(st, out);
+  } else if (st.phase == XmlToolState::Phase::raw) {
+    finish_xml_raw(st, st.buf, out);
+  }
+  return XmlToolFeedResult{false, {}};
 }
 
 std::string tool_name_of(const Json& tool) {
@@ -1111,7 +1800,14 @@ ToolParamTypes extract_tool_param_types(const Json& tools) {
     for (const auto& [pk, pv] : props->items()) {
       if (!pv.is_object()) continue;
       const Json* ty = get_field(pv, "type");
-      if (ty == nullptr) continue;
+      if (ty == nullptr) {
+        const Json* vals = get_field(pv, "enum");
+        const bool all_str =
+            vals != nullptr && vals->is_array() && !vals->empty() &&
+            std::all_of(vals->begin(), vals->end(), [](const Json& v) { return v.is_string(); });
+        fn_map[pk] = all_str ? "string" : "";
+        continue;
+      }
       if (ty->is_string()) {
         fn_map[pk] = ty->get<std::string>();
       } else if (ty->is_array()) {
@@ -1638,14 +2334,9 @@ void StreamParser::feed(int32_t tok, std::vector<Delta>& out) {
       if (tok == fmt.tool_call_end) {
         const std::string tail = detok_flush();
         if (!tail.empty()) push_xml_tool_text(tail, out);
-        if (kind_ != Kind::ToolXml || stopped_by_string_) return;
-        const bool had_block = !xml_tool_buf_.empty();
-        const int before = tool_call_count_;
-        flush_xml_tool_block(out);
-        state_ = State::Body;
-        kind_ = Kind::Text;
-        if (had_block && tool_call_count_ == before && !stopped_by_string_) {
-          push_chatml_plain(k_tool_call_close, out);
+        if (stopped_by_string_) return;
+        if (kind_ == Kind::ToolXml) {
+          push_xml_tool_text(k_tool_call_close, out);
         }
         return;
       }
@@ -1786,7 +2477,7 @@ void StreamParser::begin_body(Kind kind) {
     tool_->id = new_id_();
     tool_->header = std::string(uni::py_strip(header_));
   } else if (kind == Kind::ToolXml) {
-    xml_tool_buf_.clear();
+    xml_tool_.reset();
   }
 }
 
@@ -1796,30 +2487,35 @@ void StreamParser::end_body(std::vector<Delta>& out) {
     return;
   }
   const std::string tail = detok_flush();
-  if (kind_ == Kind::ToolXml) {
-    if (!tail.empty()) push_xml_tool_text(tail, out);
-    if (kind_ == Kind::ToolXml && !stopped_by_string_) {
+  if (!tail.empty()) {
+    if (kind_ == Kind::ToolXml) {
+      push_xml_tool_text(tail, out);
+    } else {
+      route(tail, out);
+    }
+  }
+  if (stopped_by_string_) return;
+  while ((!pending_route_.empty() || kind_ == Kind::ToolXml) && !stopped_by_string_) {
+    if (!pending_route_.empty()) {
+      std::string chunk = std::move(pending_route_.front());
+      pending_route_.erase(pending_route_.begin());
+      if (!chunk.empty()) route(chunk, out);
+    } else {
       flush_xml_tool_block(out);
     }
-    if (!stopped_by_string_ && !hold_.empty()) {
-      emit_content(hold_, out);
-      hold_.clear();
-    }
-    in_think_tag_ = false;
-    state_ = State::Outside;
-    kind_ = Kind::None;
-    return;
   }
-  if (!tail.empty()) route(tail, out);
   if (stopped_by_string_) return;
-  if (kind_ == Kind::ToolXml) {
-    flush_xml_tool_block(out);
-    if (!stopped_by_string_ && !hold_.empty()) {
-      emit_content(hold_, out);
-      hold_.clear();
-    }
-  } else if (kind_ == Kind::Text) {
+  if (kind_ == Kind::Text) {
     flush_think_tag_buf(out);
+    while ((!pending_route_.empty() || kind_ == Kind::ToolXml) && !stopped_by_string_) {
+      if (!pending_route_.empty()) {
+        std::string chunk = std::move(pending_route_.front());
+        pending_route_.erase(pending_route_.begin());
+        if (!chunk.empty()) route(chunk, out);
+      } else {
+        flush_xml_tool_block(out);
+      }
+    }
     if (fmt_->is_chatml && !stopped_by_string_) {
       if (!tool_tag_buf_.empty()) {
         std::string leftover = std::move(tool_tag_buf_);
@@ -1844,6 +2540,18 @@ void StreamParser::end_body(std::vector<Delta>& out) {
   kind_ = Kind::None;
 }
 
+void StreamParser::drain_pending_route(std::vector<Delta>& out) {
+  if (draining_route_) return;
+  draining_route_ = true;
+  while (!pending_route_.empty() && !stopped_by_string_) {
+    std::string chunk = std::move(pending_route_.front());
+    pending_route_.erase(pending_route_.begin());
+    if (!chunk.empty()) route(chunk, out);
+  }
+  if (stopped_by_string_) pending_route_.clear();
+  draining_route_ = false;
+}
+
 void StreamParser::route(std::string_view text, std::vector<Delta>& out) {
   if (kind_ == Kind::Thinking) {
     emit_reasoning(text, out);
@@ -1858,6 +2566,7 @@ void StreamParser::route(std::string_view text, std::vector<Delta>& out) {
   } else if (kind_ == Kind::ToolXml) {
     push_xml_tool_text(text, out);
   }
+  if (!draining_route_ && !pending_route_.empty()) drain_pending_route(out);
 }
 
 void StreamParser::push_body_text(std::string_view text, std::vector<Delta>& out) {
@@ -1871,7 +2580,9 @@ void StreamParser::push_body_text(std::string_view text, std::vector<Delta>& out
 void StreamParser::push_chatml_plain(std::string_view text, std::vector<Delta>& out) {
   if (text.empty() || stopped_by_string_) return;
   if (!content_emitted_ || !ws_buf_.empty() || after_tool_call_) {
-    if (is_ascii_ws_only(text)) {
+    std::size_t ws_end = 0;
+    while (ws_end < text.size() && is_ascii_ws(text[ws_end])) ++ws_end;
+    if (ws_end == text.size()) {
       ws_buf_.append(text);
       if (!stop_.empty()) {
         for (const std::string& s : stop_) {
@@ -1884,6 +2595,23 @@ void StreamParser::push_chatml_plain(std::string_view text, std::vector<Delta>& 
         }
       }
       return;
+    }
+    if (ws_end > 0) {
+      ws_buf_.append(text.substr(0, ws_end));
+      text.remove_prefix(ws_end);
+      if (!stop_.empty()) {
+        for (const std::string& s : stop_) {
+          if (ws_buf_.find(s) != std::string::npos) {
+            std::string ws = std::move(ws_buf_);
+            ws_buf_.clear();
+            content_emitted_ = true;
+            after_tool_call_ = false;
+            push_text(ws, out);
+            if (!stopped_by_string_) push_text(text, out);
+            return;
+          }
+        }
+      }
     }
     std::string combined;
     if (!ws_buf_.empty()) {
@@ -1915,12 +2643,15 @@ void StreamParser::push_chatml_text(std::string_view text, std::vector<Delta>& o
         emit_content(hold_, out);
         hold_.clear();
       }
-      const std::string after(rem.substr(hit + k_tool_call_open.size()));
+      std::string after(rem.substr(hit + k_tool_call_open.size()));
       tool_tag_buf_.clear();
       state_ = State::Body;
       kind_ = Kind::ToolXml;
-      xml_tool_buf_.clear();
-      if (!after.empty()) push_xml_tool_text(after, out);
+      xml_tool_.reset();
+      if (!after.empty()) {
+        pending_route_.insert(pending_route_.begin(), std::move(after));
+        if (!draining_route_) drain_pending_route(out);
+      }
       return;
     }
     const std::size_t hold_tag = partial_tag_suffix(rem, k_tool_call_open);
@@ -1955,33 +2686,61 @@ void StreamParser::enter_xml_tool(std::vector<Delta>& out) {
   }
   state_ = State::Body;
   kind_ = Kind::ToolXml;
-  xml_tool_buf_.clear();
+  xml_tool_.reset();
 }
 
 void StreamParser::push_xml_tool_text(std::string_view text, std::vector<Delta>& out) {
   if (stopped_by_string_) return;
-  const std::size_t prev_len = xml_tool_buf_.size();
-  xml_tool_buf_.append(text);
-
-  const std::size_t close_scan =
-      prev_len > k_tool_call_close.size() ? (prev_len - k_tool_call_close.size() + 1) : 0;
-  const std::size_t close_pos = xml_tool_buf_.find(k_tool_call_close, close_scan);
+  const std::size_t prev_buf_len = xml_tool_.buf.size();
+  const std::size_t prev_raw_len = xml_tool_.raw_backup.size();
+  xml_tool_.buf.append(text);
+  if (!xml_tool_.has_any_invoke) xml_tool_.raw_backup.append(text);
 
   if (!stop_.empty()) {
+    const std::string& hay = xml_tool_.has_any_invoke ? xml_tool_.buf : xml_tool_.raw_backup;
+    const std::size_t prev_len = xml_tool_.has_any_invoke ? prev_buf_len : prev_raw_len;
     std::size_t stop_pos = std::string::npos;
     const std::string* matched = nullptr;
     for (const std::string& s : stop_) {
       if (s.empty()) continue;
-      const std::size_t scan = prev_len > s.size() ? (prev_len - s.size() + 1) : 0;
-      const std::size_t hit = xml_tool_buf_.find(s, scan);
+      const std::size_t scan = prev_len > s.size() ? (prev_len - s.size() + 1u) : 0u;
+      const std::size_t hit = hay.find(s, scan);
       if (hit != std::string::npos && hit < stop_pos) {
         stop_pos = hit;
         matched = &s;
       }
     }
-    if (stop_pos != std::string::npos && (close_pos == std::string::npos || stop_pos < close_pos)) {
-      xml_tool_buf_.resize(stop_pos);
-      flush_xml_tool_block(out);
+    if (stop_pos != std::string::npos) {
+      if (!xml_tool_.has_any_invoke) {
+        xml_tool_.raw_backup.resize(stop_pos);
+        xml_tool_.buf = xml_tool_.raw_backup;
+        xml_tool_.phase = XmlToolState::Phase::open;
+        xml_tool_.scan.reset();
+      } else {
+        xml_tool_.buf.resize(stop_pos);
+      }
+      pending_route_.clear();
+      while ((!pending_route_.empty() || kind_ == Kind::ToolXml) && !stopped_by_string_) {
+        if (!pending_route_.empty()) {
+          std::string chunk = std::move(pending_route_.front());
+          pending_route_.erase(pending_route_.begin());
+          if (!chunk.empty()) route(chunk, out);
+        } else {
+          flush_xml_tool_block(out);
+        }
+      }
+      if (!stopped_by_string_ && kind_ == Kind::Text) {
+        if (!tool_tag_buf_.empty()) {
+          std::string leftover = std::move(tool_tag_buf_);
+          tool_tag_buf_.clear();
+          push_chatml_plain(leftover, out);
+        }
+        if (!stopped_by_string_ && !ws_buf_.empty()) {
+          std::string ws = std::move(ws_buf_);
+          ws_buf_.clear();
+          if (tool_call_count_ == 0) push_text(ws, out);
+        }
+      }
       if (!hold_.empty()) {
         emit_content(hold_, out);
         hold_.clear();
@@ -1994,31 +2753,54 @@ void StreamParser::push_xml_tool_text(std::string_view text, std::vector<Delta>&
     }
   }
 
-  if (close_pos != std::string::npos) {
-    const std::string after = xml_tool_buf_.substr(close_pos + k_tool_call_close.size());
-    xml_tool_buf_.resize(close_pos);
-    const bool had_block = !xml_tool_buf_.empty();
-    const int before = tool_call_count_;
-    flush_xml_tool_block(out);
+  std::vector<ParsedToolCall> calls;
+  XmlToolFeedResult res = drive_xml_tool(xml_tool_, false, tool_param_types_, calls);
+  if (!calls.empty()) {
+    for (const ParsedToolCall& tc : calls) {
+      emit_parsed_tool_call(tc.name, tc.arguments, out);
+    }
+    after_tool_call_ = true;
+    if (!content_emitted_) ws_buf_.clear();
+  }
+  if (res.closed) {
+    std::string fallback;
+    if (!xml_tool_.emitted_any_call && !xml_tool_.raw_backup.empty()) {
+      const std::size_t suffix_len = res.remainder.size() + k_tool_call_close.size();
+      const std::size_t raw_len =
+          xml_tool_.raw_backup.size() > suffix_len ? (xml_tool_.raw_backup.size() - suffix_len) : 0u;
+      if (raw_len > 0) {
+        fallback.reserve(k_tool_call_open.size() + raw_len + k_tool_call_close.size());
+        fallback.append(k_tool_call_open);
+        fallback.append(xml_tool_.raw_backup.data(), raw_len);
+        fallback.append(k_tool_call_close);
+      }
+    }
+    xml_tool_.reset();
     state_ = State::Body;
     kind_ = Kind::Text;
-    if (had_block && tool_call_count_ == before && !stopped_by_string_) {
-      push_chatml_plain(k_tool_call_close, out);
+    if (!fallback.empty() && !stopped_by_string_) push_chatml_plain(fallback, out);
+    if (!res.remainder.empty() && !stopped_by_string_) {
+      pending_route_.insert(pending_route_.begin(), std::move(res.remainder));
+      if (!draining_route_) drain_pending_route(out);
     }
-    if (!after.empty() && !stopped_by_string_) route(after, out);
     return;
   }
 
-  if (xml_tool_buf_.size() > k_max_xml_tool_bytes) {
+  if (!xml_tool_.has_any_invoke && xml_tool_.raw_backup.size() > k_max_xml_tool_bytes) {
     std::string raw;
-    raw.reserve(k_tool_call_open.size() + xml_tool_buf_.size());
+    raw.reserve(k_tool_call_open.size() + xml_tool_.raw_backup.size());
     raw.append(k_tool_call_open);
-    raw.append(xml_tool_buf_);
-    xml_tool_buf_.clear();
-    xml_tool_buf_.shrink_to_fit();
+    raw.append(xml_tool_.raw_backup);
+    xml_tool_.reset();
+    xml_tool_.buf.shrink_to_fit();
+    xml_tool_.raw_backup.shrink_to_fit();
     state_ = State::Body;
     kind_ = Kind::Text;
     push_chatml_plain(raw, out);
+    return;
+  }
+  if (xml_tool_.has_any_invoke && xml_tool_.buf.size() > k_max_xml_value_bytes) {
+    flush_xml_tool_block(out);
   }
 }
 
@@ -2033,24 +2815,41 @@ void StreamParser::emit_parsed_tool_call(std::string_view name, std::string_view
 }
 
 void StreamParser::flush_xml_tool_block(std::vector<Delta>& out) {
-  const std::string block = std::move(xml_tool_buf_);
-  xml_tool_buf_.clear();
-  const std::vector<ParsedToolCall> parsed = parse_qwen4_tool_block(block, tool_param_types_);
-  if (parsed.empty()) {
-    if (!block.empty()) {
-      std::string raw;
-      raw.reserve(k_tool_call_open.size() + block.size());
-      raw.append(k_tool_call_open);
-      raw.append(block);
-      push_chatml_plain(raw, out);
+  std::vector<ParsedToolCall> calls;
+  XmlToolFeedResult res = flush_xml_tool(xml_tool_, tool_param_types_, calls);
+  if (!calls.empty()) {
+    for (const ParsedToolCall& tc : calls) {
+      emit_parsed_tool_call(tc.name, tc.arguments, out);
     }
-    return;
+    after_tool_call_ = true;
+    if (!content_emitted_) ws_buf_.clear();
   }
-  for (const ParsedToolCall& tc : parsed) {
-    emit_parsed_tool_call(tc.name, tc.arguments, out);
+  std::string fallback;
+  if (!xml_tool_.emitted_any_call && !xml_tool_.raw_backup.empty()) {
+    if (res.closed) {
+      const std::size_t suffix_len = res.remainder.size() + k_tool_call_close.size();
+      const std::size_t raw_len =
+          xml_tool_.raw_backup.size() > suffix_len ? (xml_tool_.raw_backup.size() - suffix_len) : 0u;
+      if (raw_len > 0) {
+        fallback.reserve(k_tool_call_open.size() + raw_len + k_tool_call_close.size());
+        fallback.append(k_tool_call_open);
+        fallback.append(xml_tool_.raw_backup.data(), raw_len);
+        fallback.append(k_tool_call_close);
+      }
+    } else {
+      fallback.reserve(k_tool_call_open.size() + xml_tool_.raw_backup.size());
+      fallback.append(k_tool_call_open);
+      fallback.append(xml_tool_.raw_backup);
+    }
   }
-  after_tool_call_ = true;
-  if (!content_emitted_) ws_buf_.clear();
+  xml_tool_.reset();
+  state_ = State::Body;
+  kind_ = Kind::Text;
+  if (!fallback.empty() && !stopped_by_string_) push_chatml_plain(fallback, out);
+  if (!res.remainder.empty() && !stopped_by_string_) {
+    pending_route_.insert(pending_route_.begin(), std::move(res.remainder));
+    if (!draining_route_) drain_pending_route(out);
+  }
 }
 
 void StreamParser::emit_reasoning(std::string_view text, std::vector<Delta>& out) {
