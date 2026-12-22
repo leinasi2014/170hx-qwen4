@@ -2,7 +2,7 @@
 
 <h4 align="center">
 面向 <code>NVIDIA CMP 170HX 64GB</code> / <code>A100</code> (<code>SM80</code>) 的纯 C++20 / CUDA 12.8 <code>Qwen4-35B-A3B</code> 生产推理引擎<br>
-<code>SealKV (seal4)</code> 无损 4-bit KV · <code>INT8</code> Dense + <code>M=1..8</code> 融合 <code>Q8_0_split</code> MoE · <code>TP=1</code> 融合 Argmax 与 Direct-P2P <code>TP=2/TP=4</code> 分布式采样 · <code>{1,2,3,4,8}</code> 连续批处理与图化 <code>DFlash2</code> · 5 卡全 <code>TP=1</code> 前缀亲和集群
+<code>SealKV (seal4)</code> 无损 4-bit KV · 无损 <code>Tree-DFlash2</code> 与 <code>Solo Mega-Graph</code> · <code>DFlash2 Q4</code> 32K 短列表 · 原生 <code>SM80 W8A8 IMMA</code> + <code>WY16 GDN</code> + <code>HcPrefillCache</code> + <code>i8tc</code> · 8 卡共享 <code>/dev/shm</code> PLE UVA · 11 卡全 <code>TP=1</code> 前缀亲和集群
 </h4>
 
 <p align="center">
@@ -20,12 +20,21 @@
   <a href="docs/BENCHMARKS.md"><b>完整评测档案</b></a>
 </p>
 
+<p align="center">
+  <img src="docs/assets/qwen4_upgrade_compare_poster.jpg" alt="170HX-Qwen4 旧版 1018965 vs 新版 c79e5fc 极限加速升级对比海报" width="100%" />
+</p>
+
 ---
 
 ## 核心架构与关键技术
 
 `170hx-qwen4` 是纯 C++20 / CUDA 12.8 零 Python 运行时依赖的原生推理引擎与多 Agent 服务栈（单二进制 `seppia` + 零外部依赖 Go 前缀亲和路由器 `tools/seppia-router`）。仓库针对 `Qwen4-35B-A3B`（`30× GDN + 10× QSA + 4-Stream mHC + 256-Expert MoE + 20.5B PLE`）与无 NVLink PCIe 多卡服务器（`NVIDIA CMP 170HX 64GB`，`GA100 SM80`）重构了计算、显存、通信与调度全链路：
 
+- **最新 SM80 屋顶线与无损树状投机升级（`1018965` → `c79e5fc`）**：
+  - **无损树状投机 + `Solo Mega-Graph` + 批量 `Lattice-DDTree`**：引入 `EVICT N=5/8` 单路树、精确 `T>0` SpecInfer 多 CTA Top-K 拒绝采样（`452 us → 53.8 us`，提速 `8.4×`）、批量每槽 `Lattice-DDTree`（`B=3` 每轮接受率 `0.95 → 2.52`，`T=0.6` 从 `0.91 → 2.80`）、设备侧动态种子 `SoloMegaGraph`（跨请求零重录 / `0` 次 `graph_cache_evict`）及图化 `solo_qsa_commit_graphs`（将 29 次 QSA/PLE 后置提交折叠为单次图回放）。
+  - **DFlash2 紧凑 `Q4` 32K 短列表 + 自动 VRAM 码本**：DFlash2 词头耗时直降 **`4.0×`**（`579 us → 145 us`），支持全部 13 种权重格式、512 槽滚动热尾同步与融合 `int4` `fc1+swiglu`。
+  - **SM80 预填充引擎重构（破 `10.7K tok/s`，`+22.7%`～`+25.3%`）**：原生 `sm_80` `W8A8` IMMA 预填充（覆盖 `hc.down_inject [260, 8192]`）、4 阶段 `mbarrier` `WY16` GDN 预填充（`2.19×` 加速）与融合 `conv1d+recurrent`、融合 `HcPrefillCache`（`hc_read_prefill` + `hc_up_pre_mix_prefill` + `Q8_0_split` `prefill_routed`）、128 寄存器 2-CTA/SM `i8tc` 稀疏预填充（`1.33×–1.66×`）、`qsa_prefill_u16` 与 `>= 48 GiB` 大显存自动 `4096` 预填充分块。
+  - **8 卡共享 `/dev/shm` PLE UVA 与多 Agent 稳定护栏**：两级零拷贝 UVA PLE 查表（`Q8_0` 与全 9 种格式）配 inode 校验伴生 `.lock` 串行冷启与孤儿清扫，单机 8 卡共用 1 份 `20.27 GiB` `/dev/shm` 表（第 2–8 卡零额外 PLE 内存），小内存主机自动无感回退双缓冲 `PlePrefetchWorker`；集成并行前缀稳定 BPE（64K 分词提速 `7.9×`）、32-gram 思考复读熔断自救（`--thinking-loop-guard 32` / `--thinking-max-tokens 49152` / `--thinking-answer-reserve 512`）与嵌套 XML 工具调用防劫持。
 - **六层无环 C++20 / CUDA 12.8 底座与零溢出门禁**：源码严格遵守单向依赖 `core/ -> kernels/ -> nn/ -> models/{common,qwen4}/ -> engine/ -> serve/ -> cli/`。所有临时显存统一由 `nn::Ctx` 单源计算（`measure()` 与 `run()` 生命周期一致），热路径由 `scripts/perf_lint.py --strict` 门禁保证 `0` 违规（无热循环 `cudaMalloc`、`cudaDeviceSynchronize` 或未缓存 `getenv`），所有修改算子经 `cuobjdump` 静态审计达到 `0 B` 栈帧、`0 B` 本地显存与 `0` 条 SASS `STL`/`LDL`。
 - **`SealKV (seal4)` 无损 4-bit K / 4-bit V KV 缓存 + `MFlashKV (QSA)` FP8 稀疏索引**：`Qwen4` 默认 KV 格式为 `seal4`（`4-bit K / 4-bit V` CPTC 格型量化），消除长程多 Agent 任务中的 V 精度退化。单槽 `256K` 完整序列状态仅占 `1.52 GiB`（`1M` 仅占 `5.89 GiB`，相较 `bf16` 的 `20.38 GiB` 节省 `14.49 GiB`）；`20.5B` 3-gram PLE 词表通过宿主机只读 `mmap` 驻留（`0 GiB` VRAM），并在 `TP=4` 下执行精确的 QSA KV 头复制（`kv_heads=2 -> {0,1}->kv0, {2,3}->kv1`）与 `device_shares()` 显存预算。
 - **`INT8` Dense + `Q8_0_split` MoE 全路径融合与 `TP=1` 融合 Argmax（`TP=1/2/4` 通用提速）**：
@@ -96,6 +105,26 @@ hf download quant-mind/Swift-Qwen4-35B-A3B-Dflash2-Agent \
 - **草稿器**：[`quant-mind/Swift-Qwen4-35B-A3B-Dflash2-Agent`](https://huggingface.co/quant-mind/Swift-Qwen4-35B-A3B-Dflash2-Agent)（`BF16` 5 层块扩散，`--drafter dflash2`，默认 `min_confidence=0.40`）
 - **Wave 1/2 统一配置**：`--quant kv=seal4 --ctx 262144 --max-batch 8`（单次完整基准涵盖 `W1` 4K 代码 `T=0.0`、`W2` 4K 中文+JSON `T=0.7, top_k=20, top_p=0.80`、`W3` 139K 长文冷启与续写 `T=0.0`、`W4_C4` 4-Agent 异构并发、`W4_C8` 8-Agent 16K 共享前缀分叉；共 `12,544` 生成 token、`1,149,316` 提示 token，全部轮次 `0` 错误）
 
+### `[真机实测]` 最新版 `c79e5fc` vs 旧版 `1018965` 单卡与 11 卡集群升级对比（`1M seal4`，`--max-batch 3`）
+
+在 `NVIDIA CMP 170HX 64GB`（`srv-06` GPU 5，`runs=3` 中位数，`Swift-Qwen4-35B-A3B-Uncensored-Heretic-UD-Q8_K_XL` + `DFlash2-Agent`，`--quant kv=seal4 --ctx 1048576 --max-batch 3`）上严格同口径测得；全量开启 `decode_graph=ON spec_graph=ON l2_hints=ON moe_mma=ON`，**`0` 条 `[seppia:perf:warn]`**、**`0` 次 `graph_cache_evict`**：
+
+| 场景 / 指标 | 旧版 `1018965` | Wave 1 `44abd04` | Wave 2 `307edc4` | **新版 `c79e5fc`** | 累计总提升 |
+| :--- | ---: | ---: | ---: | ---: | :--- |
+| **`tokenize_64k` 64K 分词耗时** | `70.97 ms` | `9.65 ms` | `12.46 ms` | **`9.01–12.54 ms`** | **提速 `5.7×–7.9×`** |
+| **`short_2k_b1` 预填充** | `8,621 tok/s` | `8,798` | `9,502` | **`10,798 tok/s`** | **`+25.3%`** |
+| **`long_32k_b1` 预填充 / TTFT** | `8,691` / `3.77s` | `8,834` / `3.71s` | `9,602` / `3.42s` | **`10,695`** / **`3.066s`** | **`+23.1%`** |
+| **`long_64k_b1` 预填充 / TTFT** | `8,530` / `7.68s` | `8,680` / `7.55s` | `9,461` / `6.92s` | **`10,466`** / **`6.258s`** | **`+22.7%`**（总耗时 `-1.40s`） |
+| **`batch3_short_2k` 3并发解码** | `402.9 tok/s` (`acc 0.95`) | `409.4` | `429.3` | **`494.2 tok/s`**（峰 `529`，`acc 2.52`） | **`+22.7%`** |
+| **`batch3_16k` 3并发解码 / E2E** | `151.3` / `107.1` | `154.3` / `109.6` | `165.4` / `117.9` | **`181.9`** / **`131.7 tok/s`** | **`+20.2%` / `+23.0%`** |
+| **`t06_topk20_b3_2k`（`T=0.6`, B=3）** | - | `399.8` (`acc 0.91`) | `408.3` | **`491.7 tok/s`**（峰 `561`，`acc 2.80`） | **`+23.0%` vs W1** |
+| **`short_2k_b1`（`T=0`, B=1）解码** | `393.2 tok/s` (`acc 2.92`) | `383.2` | `395.7` | **`414.2 tok/s`**（峰 `448`，`acc 3.72`） | **`+5.3%`** |
+| **`t06_topk20_b1_2k`（`T=0.6`, B=1）** | - | `371.0` (`acc 2.98`) | `400.0` | **`411.6 tok/s`**（峰 `427`，`acc 3.47`） | **`+10.9%` vs W1** |
+| **`code_edit_wide_suffix`（代码改写 B=1）** | - | `733.5` | `725.7` | **`737.8 tok/s`**（峰 `754`） | **新高（`+1.7%` vs W2）** |
+| **8 卡宿主机 PLE 内存（`srv-06`）** | `8×` 主机暂存 | `8×` 主机暂存 | `1×` `20.27 GiB` `/dev/shm` | **`1×` `20.27 GiB` 共享 UVA**（`78 GiB` 可用 / `251 GiB`） | 零拷贝 GPU 查表，第 2–8 卡零额外 PLE 内存 |
+| **11 卡全集群现网验收** | - | - | - | **`11/11` 健康，`11/11` 并发 `1.09s` 全通** | `10/10` 算术精确 + XML 工具调用无损 |
+| **无损精度门禁 (`validate --verify-path`)** | - | - | - | **`math_seal4`：`0 non-argmax, max_gap 0.0000`**（`dt7` 192 tok `max_gap 0.1250`） | 三版本输出对齐 (`1018965` / `307edc4` / `c79e5fc`) 全过 |
+
 ### `[真机实测]` 端到端 `seppia serve` 核心对比表（Wave 1 / Wave 2, `256K`）
 
 | 工作负载 / 指标 | 原始基线 `ccb2c07` (`TP=1`) | Wave 1 `ab3fc27` (`TP=1`) | **Wave 2 `TP=1`** (单卡多 Agent) | **Wave 2 `TP=2`** (双卡低延迟) | **Wave 2 `TP=4`** (四卡最大显存) | 相对基线收益 |
@@ -134,11 +163,6 @@ hf download quant-mind/Swift-Qwen4-35B-A3B-Dflash2-Agent \
 | **多针反遗忘扫描** | `14.8K -> 832.4K` | **`19/19`** (`0.0%` 遗忘)<br>全部 7 档 `Acc/Rnd` 逐位一致 | `832.4K` 冷预填充 `4,780 ->` **`5,554 tok/s`**（**`+16.2%`**，`174.1s -> 149.9s`，快 `-24.2s`）；7 档累计预填充 `406.9s -> 355.3s`（**`-12.7%`**）；日常甜点 **`113.1K-353.0K`**（预填充 `6,985-8,202 tok/s`，`+12.4%` 至 `+19.6%`）；`832.4K` 热解码 **`460.0 tok/s`** (`Acc/Rnd 5.62`) |
 | **跨文件多跳推理 IQ** (思考 ON, 3 远距模块 @ `12%/50%/88%`, 无锚标签) | `66.6K -> 681.8K` | **`15/15`** (`100%`) | 冷预填充 `66.6K` **`8,473 tok/s`** (`7.9s`)、`113.6K` **`8,280 tok/s`** (`13.7s`)、`477.9K` `6,186 -> 6,592 tok/s` (`+6.6%`)、`681.8K` `5,585 ->` **`5,955 tok/s`** (`+6.6%`)；`reuse=checkpoint` TTFT **`44-62 ms`**，思考解码 **`345.2-481.3 tok/s`** |
 
-<p align="center">
-  <img src="docs/assets/qwen4_ctx_sweetspot_compare_poster.png" alt="Qwen4 15K-832K 抗失忆与并发提速前后对比海报" width="49%" />
-  <img src="docs/assets/qwen4_multihop_iq_compare_poster.png" alt="Qwen4 67K-682K 跨文件多跳真智商前后对比海报" width="49%" />
-</p>
-
 ### `[真机实测]` 全词表 (`248,320`) 无损精度门禁 (`seppia validate --compare-logits`)
 
 在代码与中文/JSON 共 34 个预填充/解码阶段逐 token 校验全词表 FP32 Logits：
@@ -160,8 +184,9 @@ hf download quant-mind/Swift-Qwen4-35B-A3B-Dflash2-Agent \
 ### `[静态与核函数门禁]` 编译期与自动化测试通过状态
 
 - `python3 scripts/perf_lint.py --strict`：**`0` 违规**。
-- `cuobjdump` `SM80` 静态寄存器溢出审计（`allreduce.cu.o`、`gemv.cu.o`、`libseppia_kernels_moe.a`、`qwen4_kernels.cu.o`、`dflash2_kernels.cu.o`）：**`0 B` STACK、`0 B` LOCAL、`0` 条 SASS `STL`/`LDL`**。
-- 全量 CPU / 核函数 / 多卡合成与路由器测试 **全部 PASS**：`test_models_qwen4`、`test_engine_options`、`test_core_allreduce`（`N=2/4`、`direct_p2p` + `host_bounce`、1,200 轮图回放 + 200 轮抖动）、`test_kernels_dense_gemv`、`test_kernels_moe_tp`（含 `M=2..8` 融合 `Q8_0_split` 与 `TP=2/4`）、`test_dflash2_kernels`（含图化批处理与 `slot_cap`）、`test_model_batch_parity`（含精确 `B=3` 桶、`B=1..8` 调度、前缀分叉、SRPF 与 PLE 隔离）、`test_model_pp_synthetic`（含 `PP=2` 融合 argmax）、`test_model_tp_synthetic`（`TP=2/4` 含 `dflash2` 与分布式 `top_k/min_p/top_p`），以及 `tools/seppia-router` `go vet ./...` 与 `go test -race ./...`。
+- `cuobjdump` `SM80` 静态寄存器溢出审计（覆盖全部 7 个静态库 `libseppia_models_common.a`、`libseppia_kernels_{gdn,attn,head,dense,moe}.a`、`libseppia_model_qwen4.a`，较 Wave 2 新增 `+276` 核）：**`0` 新增 `STACK`、`0` 新增 `LOCAL`、`0` 新增 SASS `STL`/`LDL`**。
+- 独立盲审（`GENERAL_OF_PRS` + `BIG_CHIEF_UNSLOP` 全量扫查 `1018965..c79e5fc`）：**`9.1 / 10`（`0` P0 / `0` P1 — SHIP）**。
+- 全量 CPU（`32/32` PASS）、单卡 GPU L0（`17/17` PASS）、多卡合成与 Go 路由器（`go vet`、`go test -race`）测试 **全部 PASS**。
 
 ---
 
@@ -365,7 +390,7 @@ curl -s http://127.0.0.1:8099/v1/stats | jq '{router: .router}'
 | `--drafter-path PATH` | `SEPPIA_DRAFTER_PATH` | - | 外挂 `DFlash2` 草稿器权重目录 |
 | `--draft-tokens N` | `SEPPIA_DRAFT_TOKENS` | `7` | 每轮最大投机提议 token 数 `[1..16]` |
 | `--min-confidence F` | `SEPPIA_MIN_CONFIDENCE` | `DFlash2` 默认 `0.40` | 草稿置信度截断阈值 `[0, 1]`（见 `dflash2::k_default_min_confidence`） |
-| `--prefill-chunk N` | `SEPPIA_PREFILL_CHUNK` | `2048` | 预填充单块 token 数 |
+| `--prefill-chunk N` | `SEPPIA_PREFILL_CHUNK` | `4096` (`>=48 GiB` Qwen4) / `2048` | 预填充单块 token 数（显存余量 `< 4 GiB` 时自动回退 `2048`） |
 | `--prefill-slice N` | `SEPPIA_PREFILL_SLICE` | `4096` | SRPF 可重入预填充切片大小（`>= 256`） |
 | `--kv-host-budget SPEC` | `SEPPIA_KV_HOST_BUDGET` | `auto` | L2 锁页主机内存 KV 驻留池预算（`auto` / `off` / `SIZE`） |
 | `--kv-disk-dir DIR` | `SEPPIA_KV_DISK_DIR` | disabled | L3 `O_DIRECT` NVMe `.kv` 持久化目录 |
@@ -377,6 +402,9 @@ curl -s http://127.0.0.1:8099/v1/stats | jq '{router: .router}'
 | `--decode-idle-timeout SEC` | - | `0` (无限制) | 首个生成 token 后相邻 token 之间的最大静音秒数 |
 | `--on-reasoning-loop MODE` | `SEPPIA_ON_REASONING_LOOP` | `recover` | 思考复读处理策略：`recover`（同槽位检查点外科恢复）或 `abort`（立即中止） |
 | `--loop-recovery-bridge MODE` | `SEPPIA_LOOP_RECOVERY_BRIDGE` | `adaptive` | 恢复收束桥接模式：`adaptive`（按语言自适应）或 `none`（仅原生关闭思考标签） |
+| `--thinking-loop-guard N` | `SEPPIA_THINKING_LOOP_GUARD` | `32` | 32-gram 思考复读窗口哨兵（`0` 关闭） |
+| `--thinking-max-tokens N` | `SEPPIA_THINKING_MAX_TOKENS` | `49152` | 思考 token 硬预算上限，触发后软着陆收束（`0` 不限） |
+| `--thinking-answer-reserve N` | `SEPPIA_THINKING_ANSWER_RESERVE` | `512`（含工具 `1024`） | 关闭 `</think>` 后为最终正文/工具调用保留的最小 token 数 |
 | *(环境变量控制)* | `SEPPIA_ALLREDUCE` | `auto` | 强制指定 AllReduce 后端：`auto` / `direct` / `bounce` |
 
 ---

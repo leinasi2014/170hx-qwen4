@@ -2,7 +2,7 @@
 
 <h4 align="center">
 Pure C++20 / CUDA 12.8 Production Inference Engine for <code>Qwen4-35B-A3B</code> on <code>NVIDIA CMP 170HX 64GB</code> / <code>A100</code> (<code>SM80</code>)<br>
-<code>SealKV (seal4)</code> Lossless 4-bit KV · <code>INT8</code> Dense + <code>M=1..8</code> Fused <code>Q8_0_split</code> MoE · <code>TP=1</code> Fused Argmax &amp; Direct-P2P <code>TP=2/TP=4</code> Distributed Sampling · <code>{1,2,3,4,8}</code> Continuous Batching &amp; Graphed <code>DFlash2</code> · 5-GPU All-<code>TP=1</code> Prefix-Affinity Cluster
+<code>SealKV (seal4)</code> Lossless 4-bit KV · Lossless <code>Tree-DFlash2</code> &amp; <code>Solo Mega-Graph</code> · <code>DFlash2 Q4</code> 32K Shortlist · Native <code>SM80 W8A8 IMMA</code> + <code>WY16 GDN</code> + <code>HcPrefillCache</code> + <code>i8tc</code> · 8-GPU Shared <code>/dev/shm</code> PLE UVA · 11-GPU All-<code>TP=1</code> Prefix-Affinity Cluster
 </h4>
 
 <p align="center">
@@ -20,12 +20,21 @@ Pure C++20 / CUDA 12.8 Production Inference Engine for <code>Qwen4-35B-A3B</code
   <a href="docs/BENCHMARKS.md"><b>Full Benchmarks</b></a>
 </p>
 
+<p align="center">
+  <img src="docs/assets/qwen4_upgrade_compare_poster.jpg" alt="170HX-Qwen4 Old (1018965) vs New (c79e5fc) Performance Comparison Poster" width="100%" />
+</p>
+
 ---
 
 ## Architecture and core engineering
 
 `170hx-qwen4` is a zero-Python C++20 / CUDA 12.8 inference engine and multi-agent serving stack consisting of a single `seppia` binary and a zero-dependency Go prefix-affinity router (`tools/seppia-router`). It is engineered end-to-end for `Qwen4-35B-A3B` (`30x GDN + 10x QSA + 4-Stream mHC + 256-Expert MoE + 20.5B PLE`) on PCIe multi-GPU servers without NVLink (`NVIDIA CMP 170HX 64GB`, `GA100 SM80`):
 
+- **Latest SM80 Roofline & Lossless Tree-DFlash2 Upgrade (`1018965` → `c79e5fc`)**:
+  - **Lossless Tree-DFlash2 + `Solo Mega-Graph` + Batched `Lattice-DDTree`**: Adds `EVICT N=5/8` solo trees, exact `T>0` SpecInfer multi-CTA top-k rejection sampling (`452 us → 53.8 us`, `8.4x` faster), batched per-slot `Lattice-DDTree` (`B=3` acceptance `0.95 → 2.52`, `T=0.6` `0.91 → 2.80`), device-seeded `SoloMegaGraph` (zero cross-request graph recaptures / `0` `graph_cache_evict`), and graphed `solo_qsa_commit_graphs` collapsing 29 post-sync QSA/PLE launches into 1 graph replay.
+  - **DFlash2 Compact `Q4` 32K Tier-0 Shortlist + Auto-VRAM Codebooks**: Cuts DFlash2 drafter LM-head latency `4.0x` (`579 us → 145 us`) across all 13 `DenseFormat`s with rolling 512-slot hot-tail sync and fused `int4` `fc1+swiglu`.
+  - **SM80 Prefill Overhaul (`10.7K+ tok/s`, `+22.7%` to `+25.3%`)**: Native `sm_80` `W8A8` IMMA prefill (including `hc.down_inject [260, 8192]`), 4-stage `mbarrier` `WY16` GDN prefill (`2.19x` faster) + fused `conv1d+recurrent`, fused `HcPrefillCache` (`hc_read_prefill` + `hc_up_pre_mix_prefill` + `Q8_0_split` `prefill_routed`), 128-reg 2-CTA/SM `i8tc` sparse prefill (`1.33x–1.66x` faster), `qsa_prefill_u16`, and dynamic `4096` prefill chunks on `>= 48 GiB` GPUs.
+  - **8-GPU Shared `/dev/shm` PLE UVA & Production Guardrails**: 2-tier zero-copy UVA PLE gather (`Q8_0` + all 9 storages) with inode-verified companion `.lock` cold-start serialization and orphan sweep — 8 GPUs on a single host share ONE `20.27 GiB` `/dev/shm` table (`0 MiB` extra PLE RAM for GPUs 1..7) and gracefully fall back to double-buffered `PlePrefetchWorker` on smaller-RAM hosts. Includes parallel prefix-stable BPE (`7.9x` faster 64K tokenization), 32-gram thinking loop guard (`--thinking-loop-guard 32`, `--thinking-max-tokens 49152`, `--thinking-answer-reserve 512`), and hardened nested XML tool-call parsing.
 - **Six-layer acyclic C++20 / CUDA 12.8 stack with zero-spill gates.** The source tree enforces a strict DAG: `core/ -> kernels/ -> nn/ -> models/{common,qwen4}/ -> engine/ -> serve/ -> cli/`. `nn::Ctx` sizes all temporary VRAM from a single source (`measure()` and `run()` share identical scopes). `scripts/perf_lint.py --strict` enforces zero hot-path violations (no hot-loop `cudaMalloc`, `cudaDeviceSynchronize`, or uncached `getenv`), and `cuobjdump` verifies `0 B` stack frame, `0 B` local memory, and `0` SASS `STL`/`LDL` spills across all modified SM80 kernels.
 - **`SealKV (seal4)` lossless 4-bit K / 4-bit V cache + `MFlashKV (QSA)` FP8 sparse indexing.** `Qwen4` defaults to `kv=seal4` (4-bit K / 4-bit V CPTC lattice quantization), preventing V-channel accuracy loss across long multi-agent reasoning tasks. Full per-slot sequence state takes `1.52 GiB` at `256K` and `5.89 GiB` at `1M` (saving `14.49 GiB` over `20.38 GiB` `bf16`). The `20.5B` 3-gram PLE table stays host-resident via read-only `mmap` (`0 GiB` VRAM). Under `TP=4`, QSA KV heads replicate across rank pairs (`kv_heads=2 -> {0,1}->kv0, {2,3}->kv1`) with exact `device_shares()` memory accounting (`kv_share = 0.50`).
 - **Full-width `M=1..8` fused `Q8_0_split` MoE, `INT8` Dense overlap, and `TP=1` fused argmax.**
@@ -96,6 +105,26 @@ Results below strictly separate **`[Real-Hardware Measurements]`** from **`[Stat
 - **Drafter**: [`quant-mind/Swift-Qwen4-35B-A3B-Dflash2-Agent`](https://huggingface.co/quant-mind/Swift-Qwen4-35B-A3B-Dflash2-Agent) (`BF16` 5-layer block diffusion, `--drafter dflash2`, default `min_confidence=0.40`)
 - **Wave 1/2 suite**: `--quant kv=seal4 --ctx 262144 --max-batch 8` (`W1` 4K code `T=0.0`, `W2` 4K Chinese+JSON `T=0.7, top_k=20, top_p=0.80`, `W3` 139K cold & extend `T=0.0`, `W4_C4` 4-agent heterogeneous concurrency, `W4_C8` 8-agent 16K shared-prefix fork; `12,544` generated tokens, `1,149,316` prompt tokens, `0` errors)
 
+### `[Real-Hardware Measurements]` Latest `1018965` vs `c79e5fc` Single-GPU & 11-GPU Cluster Upgrade (`1M seal4`, `--max-batch 3`)
+
+Measured strictly apples-to-apples on `NVIDIA CMP 170HX 64GB` (`srv-06` GPU 5, `runs=3` median `[min..max]`, `Swift-Qwen4-35B-A3B-Uncensored-Heretic-UD-Q8_K_XL` + `DFlash2-Agent`, `--quant kv=seal4 --ctx 1048576 --max-batch 3`, `decode_graph=ON spec_graph=ON l2_hints=ON moe_mma=ON`, **`0` `[seppia:perf:warn]`**, **`0` `graph_cache_evict`**):
+
+| Case / metric | Old `1018965` | Wave 1 `44abd04` | Wave 2 `307edc4` | **New `c79e5fc`** | Total gain |
+| :--- | ---: | ---: | ---: | ---: | :--- |
+| **`tokenize_64k` latency** | `70.97 ms` | `9.65 ms` | `12.46 ms` | **`9.01–12.54 ms`** | **`5.7x–7.9x` faster** |
+| **`short_2k_b1` prefill** | `8,621 tok/s` | `8,798` | `9,502` | **`10,798 tok/s`** | **`+25.3%`** |
+| **`long_32k_b1` prefill / TTFT** | `8,691` / `3.77s` | `8,834` / `3.71s` | `9,602` / `3.42s` | **`10,695`** / **`3.066s`** | **`+23.1%`** |
+| **`long_64k_b1` prefill / TTFT** | `8,530` / `7.68s` | `8,680` / `7.55s` | `9,461` / `6.92s` | **`10,466`** / **`6.258s`** | **`+22.7%`** (`-1.40s` total) |
+| **`batch3_short_2k` agg decode** | `402.9 tok/s` (`acc 0.95`) | `409.4` | `429.3` | **`494.2 tok/s`** (peak `529`, `acc 2.52`) | **`+22.7%`** |
+| **`batch3_16k` agg decode / E2E** | `151.3` / `107.1` | `154.3` / `109.6` | `165.4` / `117.9` | **`181.9`** / **`131.7 tok/s`** | **`+20.2%` / `+23.0%`** |
+| **`t06_topk20_b3_2k` (`T=0.6`, B=3)** | - | `399.8` (`acc 0.91`) | `408.3` | **`491.7 tok/s`** (peak `561`, `acc 2.80`) | **`+23.0%` vs W1** |
+| **`short_2k_b1` (`T=0`, B=1) decode** | `393.2 tok/s` (`acc 2.92`) | `383.2` | `395.7` | **`414.2 tok/s`** (peak `448`, `acc 3.72`) | **`+5.3%`** |
+| **`t06_topk20_b1_2k` (`T=0.6`, B=1)** | - | `371.0` (`acc 2.98`) | `400.0` | **`411.6 tok/s`** (peak `427`, `acc 3.47`) | **`+10.9%` vs W1** |
+| **`code_edit_wide_suffix` (B=1)** | - | `733.5` | `725.7` | **`737.8 tok/s`** (peak `754`) | **`+1.7%` vs W2 (all-time high)** |
+| **8-GPU host PLE RAM (`srv-06`)** | `8x` host staging | `8x` host staging | `1x` `20.27 GiB` `/dev/shm` | **`1x` `20.27 GiB` shared UVA** (`78 GiB` free / `251 GiB`) | Zero-copy GPU gather, `0` extra PLE RAM for GPUs 1..7 |
+| **11-GPU cluster live smoke** | - | - | - | **`11/11` healthy, `11/11` concurrent PASS in `1.09s`** | `10/10` exact math + XML tool call verified |
+| **Lossless accuracy (`validate --verify-path`)** | - | - | - | **`math_seal4`: `0 non-argmax, max_gap 0.0000`** (`dt7` 192 tok `max_gap 0.1250`) | `3-way` parity (`1018965` vs `307edc4` vs `c79e5fc`) PASS |
+
 ### `[Real-Hardware Measurements]` End-to-end `seppia serve` evolution (Wave 1 / Wave 2, `256K`)
 
 | Workload / metric | Baseline `ccb2c07` (`TP=1`) | Wave 1 `ab3fc27` (`TP=1`) | **Wave 2 `TP=1`** (single-GPU multi-agent) | **Wave 2 `TP=2`** (dual-GPU low latency) | **Wave 2 `TP=4`** (4-GPU max KV VRAM) | Gain vs baseline |
@@ -134,11 +163,6 @@ Measured on a real, non-repetitive Python standard library corpus on `NVIDIA CMP
 | **Anti-forgetting multi-needle sweep** | `14.8K -> 832.4K` | **`19/19`** (`0.0%` forgetting)<br>bit-exact `Acc/Rnd` across all 7 depths | `832.4K` cold prefill `4,780 ->` **`5,554 tok/s`** (**`+16.2%`**, `174.1s -> 149.9s`, `-24.2s`); cumulative 7-depth prefill `406.9s -> 355.3s` (**`-12.7%`**); daily sweet spot **`113.1K-353.0K`** (`6,985-8,202 tok/s` prefill, `+12.4%` to `+19.6%`); `832.4K` warm decode **`460.0 tok/s`** (`Acc/Rnd 5.62`) |
 | **Cross-file multi-hop reasoning IQ** (Thinking ON, 3 distant modules @ `12%/50%/88%`, no explicit tags) | `66.6K -> 681.8K` | **`15/15`** (`100%`) | Cold prefill `66.6K` **`8,473 tok/s`** (`7.9s`), `113.6K` **`8,280 tok/s`** (`13.7s`), `477.9K` `6,186 -> 6,592 tok/s` (`+6.6%`), `681.8K` `5,585 ->` **`5,955 tok/s`** (`+6.6%`); `reuse=checkpoint` TTFT **`44-62 ms`**, thinking decode **`345.2-481.3 tok/s`** |
 
-<p align="center">
-  <img src="docs/assets/qwen4_ctx_sweetspot_compare_poster.png" alt="Qwen4 15K-832K Anti-Forgetting and Concurrency Before-vs-After Poster" width="49%" />
-  <img src="docs/assets/qwen4_multihop_iq_compare_poster.png" alt="Qwen4 67K-682K Cross-File Multi-Hop True IQ Before-vs-After Poster" width="49%" />
-</p>
-
 ### `[Real-Hardware Measurements]` Full-vocab (`248,320`) lossless logit gate (`seppia validate --compare-logits`)
 
 Verified across 34 prefill and decode steps on code and Chinese+JSON prompts:
@@ -160,8 +184,9 @@ Verified across 34 prefill and decode steps on code and Chinese+JSON prompts:
 ### `[Static / Unit / Kernel Gate Audits]`
 
 - `python3 scripts/perf_lint.py --strict`: **`0` violations**.
-- `cuobjdump` `SM80` register-spill audit (`allreduce.cu.o`, `gemv.cu.o`, `libseppia_kernels_moe.a`, `qwen4_kernels.cu.o`, `dflash2_kernels.cu.o`): **`0 B` STACK, `0 B` LOCAL, `0` SASS `STL`/`LDL`**.
-- All C++ CPU/GPU test targets and Go router suites **PASS**: `test_models_qwen4`, `test_engine_options`, `test_core_allreduce` (`N=2/4`, `direct_p2p` + `host_bounce`, 1,200 graph replays + 200 jitter rounds), `test_kernels_dense_gemv`, `test_kernels_moe_tp` (including `M=2..8` fused `Q8_0_split` and `TP=2/4`), `test_dflash2_kernels` (graphed batched commit/draft + `slot_cap`), `test_model_batch_parity` (exact `B=3` bucket, `B=1..8`, prefix forking, SRPF, PLE isolation), `test_model_pp_synthetic` (`PP=2` fused argmax), `test_model_tp_synthetic` (`TP=2/4` with `dflash2` and distributed `top_k/min_p/top_p`), plus `tools/seppia-router` `go vet ./...` and `go test -race ./...`.
+- `cuobjdump` `SM80` register-spill audit across all 7 touched static libraries (`libseppia_models_common.a`, `libseppia_kernels_{gdn,attn,head,dense,moe}.a`, `libseppia_model_qwen4.a`; `+276` new kernels vs Wave 2): **`0` new `STACK`, `0` new `LOCAL`, `0` new SASS `STL`/`LDL`**.
+- Independent blind review (`GENERAL_OF_PRS` + `BIG_CHIEF_UNSLOP` across `1018965..c79e5fc`): **`9.1 / 10` (`0` P0 / `0` P1 — SHIP)**.
+- All C++ CPU (`32/32` PASS), single-GPU L0 (`17/17` PASS), multi-GPU synthetic, and Go router (`go vet`, `go test -race`) test suites **PASS**.
 
 ---
 
@@ -365,7 +390,7 @@ Appending this protocol to `messages[0]` via `--append-system-file` curbs line-b
 | `--drafter-path PATH` | `SEPPIA_DRAFTER_PATH` | - | External `DFlash2` drafter directory |
 | `--draft-tokens N` | `SEPPIA_DRAFT_TOKENS` | `7` | Maximum proposed draft tokens per round `[1..16]` |
 | `--min-confidence F` | `SEPPIA_MIN_CONFIDENCE` | `DFlash2` default `0.40` | Draft confidence cutoff `[0, 1]` (`dflash2::k_default_min_confidence`) |
-| `--prefill-chunk N` | `SEPPIA_PREFILL_CHUNK` | `2048` | Prefill chunk size in tokens |
+| `--prefill-chunk N` | `SEPPIA_PREFILL_CHUNK` | `4096` (`>=48 GiB` Qwen4) / `2048` | Prefill chunk size in tokens (auto-clamps to `2048` when VRAM headroom `< 4 GiB`) |
 | `--prefill-slice N` | `SEPPIA_PREFILL_SLICE` | `4096` | SRPF re-entrant prefill slice size (`>= 256`) |
 | `--kv-host-budget SPEC` | `SEPPIA_KV_HOST_BUDGET` | `auto` | L2 pinned host-RAM KV parking budget (`auto` / `off` / `SIZE`) |
 | `--kv-disk-dir DIR` | `SEPPIA_KV_DISK_DIR` | disabled | L3 `O_DIRECT` NVMe `.kv` parking directory |
@@ -377,6 +402,9 @@ Appending this protocol to `messages[0]` via `--append-system-file` curbs line-b
 | `--decode-idle-timeout SEC` | - | `0` (unlimited) | Maximum idle gap between consecutive decoded tokens |
 | `--on-reasoning-loop MODE` | `SEPPIA_ON_REASONING_LOOP` | `recover` | Reasoning-loop action: `recover` (same-slot checkpoint rebase) or `abort` |
 | `--loop-recovery-bridge MODE` | `SEPPIA_LOOP_RECOVERY_BRIDGE` | `adaptive` | Recovery close-think bridge: `adaptive` (language-matched) or `none` |
+| `--thinking-loop-guard N` | `SEPPIA_THINKING_LOOP_GUARD` | `32` | Hybrid 32-gram thinking-loop window guard (`0` disables) |
+| `--thinking-max-tokens N` | `SEPPIA_THINKING_MAX_TOKENS` | `49152` | Max reasoning token budget before soft-landing recovery (`0` unlimited) |
+| `--thinking-answer-reserve N` | `SEPPIA_THINKING_ANSWER_RESERVE` | `512` (`1024` w/ tools) | Reserved output tokens guaranteed after closing `</think>` |
 | *(env only)* | `SEPPIA_ALLREDUCE` | `auto` | Force AllReduce transport: `auto` / `direct` / `bounce` |
 
 ---
