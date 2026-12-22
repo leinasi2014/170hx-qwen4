@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-22
+
+### Added
+- **Waves 1–3 SM80 Roofline & Lossless Tree-Speculative Upgrade (`1018965..c79e5fc`):**
+  - **Wave 1 (`b6f035f..44abd04`)**: Prefix-stable parallel BPE tokenizer (`tokenize_64k`: `70.97 ms -> 9.01–12.54 ms`, **`5.7x–7.9x`** faster), CUDA 12.8 L2 `cs` residency fallback & `L2PersistPartition` (`#481` DFlash2 L2 gating), warp-bitonic Top-K (`#387`), REDUX MoE router (`#235`) with `-1` sentinel masking (`#464`), SealKV 2 KB LUT / `B=2` Viterbi & QSA NaN/tie-skip, plus `#103/#114/#120/#121/#123/#461/#477/#485/#74` hardening.
+  - **Wave 2 (`c599500..307edc4`)**: `sm_80` W8A8 IMMA prefill & fused `add_residual` decode, generalized `PrunedHead` (`H=2048`, `Q8_0`/`Q6_K`/`BF16`, `M=1..32`, `top_k<=64`), 4-stage `mbarrier` WY16 GDN prefill + fused `conv1d+recurrent` + zero-atomic `v128` batched GDN, `qsa_prefill_u16` INT8-TC indexer & `seal4`-compatible grouped `u8` sparse prefill, 2-tier shared-`/dev/shm` PLE UVA gather + 2-slot async `PlePrefetchWorker` (8 GPUs sharing ONE `20.27 GiB` `/dev/shm` PLE table on `srv-06`, saving `7x` host RAM), and Universal `ConsensusSuffix` + `SuffixAimd` (`code_edit_wide_suffix` **`737.8 tok/s`**, peak `754`).
+  - **Wave 3 (`c2e75d7..c79e5fc`)**: Compact Q4 DFlash2 shortlist + fused INT4 SwiGLU + tree drafting, `TreeSpec` & online `DraftPolicy`/`SpecPolicy`, `4096`-token `--prefill-chunk` default for large-VRAM GPUs, full solo `SoloMegaGraph` tree-DFlash2 verify/commit + batched `lattice-DDTree` + fused `HcPrefillCache` + `#397` `sm_80` i8tc prefill.
+- **Surgical Thinking Loop Recovery & Guardrails (`50a4508..ac127f6`):**
+  - Multi-period reasoning/content loop detector with sliding ring monitor, `--thinking-loop-guard 32` (32-gram default ON), `--thinking-max-tokens 49152`, `--thinking-answer-reserve 512`, and atomic same-slot job rebase soft-landing (`LoopRecovery`).
+- **Verified Production Speedups (`NVIDIA CMP 170HX 64GB`, `UD-Q8_K_XL + DFlash2-Agent + kv=seal4 + 1M ctx`, `0` warns, `0` new spills):**
+  - Single-GPU (`srv-06` GPU 5, `runs=3` median vs `1018965`): `short_2k_b1` prefill `8,621 ->` **`10,798 tok/s`** (**`+25.3%`**), `long_64k_b1` prefill `8,530 ->` **`10,466 tok/s`** (**`+22.7%`**), `batch3_short_2k` agg decode `402.9 ->` **`494.2 tok/s`** (peak `529`, **`+22.7%`**), `t06_topk20_b3_2k` (`T=0.6`, B=3) **`491.7 tok/s`** (peak `561`, **`+23.0%`** vs W1), `short_2k_b1` (`T=0`, B=1) `393.2 ->` **`414.2 tok/s`** (**`+5.3%`**), `t06_topk20_b1_2k` (`T=0.6`, B=1) **`411.6 tok/s`** (**`+10.9%`** vs W1).
+  - Single-GPU `66.6K -> 689.6K` cross-file multi-hop IQ (`srv06-gpu7`, `714db4c` vs `c79e5fc`): **`30/30` (`100%`, `0.0%` forgetting)**; cold prefill **`+21.6%` to `+28.1%`** (`689.6K` `5,955 ->` **`7,627 tok/s`**, `114.5s -> 90.4s`); warm-graph thinking decode **`500.0 tok/s`** at `66.6K` (`+3.9%`), **`401.7 tok/s`** at `113.6K` (`+16.4%`), and **`400.8 tok/s`** at `689.6K` (`+12.3%`).
+  - Live 11-GPU cluster (`srv-06x8 + srv-01x2 + srv-00x1`): **`33/33` (`100%`)** concurrent `58.3K -> 697.9K` (`T=0` + `T=0.6`) in **`92.63 s`**, `0` warnings, `0` loop false-triggers.
+
+### Fixed
+- Closed all 13 blind-review P0/P1 findings (`ba8b89d`, `c79e5fc`): `gqa_decode_seal_m1_cta` sparse-tree self-attention visibility, `hc_prefill.cuh` `sm_120` guard, `moe_up`/`router`/`recurrent.cu` `sm_90+` PDL ordering & CUDA `<13` bounds, `dflash2.h` Clang `override`, `qsa_indexer` `committed_only`, `ple.cpp` `/dev/shm` `O_NOFOLLOW`/orphan-sweep/`lfd` guards, `topk.cuh` `+INFINITY`/raw-logit sort key, `chat.cpp` nested XML arg framing, and `mix.cu` `active_rows_dev`.
+
 ## [0.4.0] - 2026-12-17
 
 ### Added
