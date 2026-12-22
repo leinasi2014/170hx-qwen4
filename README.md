@@ -156,12 +156,17 @@ Strict single-GPU ABBA on `NVIDIA CMP 170HX 64GB` (`600d9bb` baseline vs Wave 3 
 
 ### `[Real-Hardware Measurements]` Long-context anti-forgetting and multi-hop IQ (`14.8K-832.4K`, `1M seal4 + DFlash2-Agent`)
 
-Measured on a real, non-repetitive Python standard library corpus on `NVIDIA CMP 170HX 64GB` (apples-to-apples re-run comparing `600d9bb` SSD-only vs Wave 3 `714db4c` + `--kv-host-budget 24G` L2 host-RAM KV; combined **`34/34` (`100%`, zero IQ loss)**):
+Measured on a real, non-repetitive Python standard library corpus on `NVIDIA CMP 170HX 64GB` (strict apples-to-apples re-runs on `srv06-gpu7` comparing `600d9bb` SSD-only, Wave 3 `714db4c` + L2 RAM KV, and **new `c79e5fc` Cold-Graph Pass-1 & Warm-Graph Steady-State**, plus an **11-GPU live cluster concurrent sweep**):
 
-| Evaluation suite | Context span | Accuracy | Measured throughput and latency (`714db4c` + `24G` L2 RAM vs `600d9bb`) |
+| Evaluation suite | Context span | Accuracy | Measured throughput and latency |
 | :--- | :--- | :---: | :--- |
-| **Anti-forgetting multi-needle sweep** | `14.8K -> 832.4K` | **`19/19`** (`0.0%` forgetting)<br>bit-exact `Acc/Rnd` across all 7 depths | `832.4K` cold prefill `4,780 ->` **`5,554 tok/s`** (**`+16.2%`**, `174.1s -> 149.9s`, `-24.2s`); cumulative 7-depth prefill `406.9s -> 355.3s` (**`-12.7%`**); daily sweet spot **`113.1K-353.0K`** (`6,985-8,202 tok/s` prefill, `+12.4%` to `+19.6%`); `832.4K` warm decode **`460.0 tok/s`** (`Acc/Rnd 5.62`) |
-| **Cross-file multi-hop reasoning IQ** (Thinking ON, 3 distant modules @ `12%/50%/88%`, no explicit tags) | `66.6K -> 681.8K` | **`15/15`** (`100%`) | Cold prefill `66.6K` **`8,473 tok/s`** (`7.9s`), `113.6K` **`8,280 tok/s`** (`13.7s`), `477.9K` `6,186 -> 6,592 tok/s` (`+6.6%`), `681.8K` `5,585 ->` **`5,955 tok/s`** (`+6.6%`); `reuse=checkpoint` TTFT **`44-62 ms`**, thinking decode **`345.2-481.3 tok/s`** |
+| **Anti-forgetting multi-needle sweep** (`714db4c` vs `600d9bb`) | `14.8K -> 832.4K` | **`19/19`** (`0.0%` forgetting)<br>bit-exact `Acc/Rnd` across all 7 depths | `832.4K` cold prefill `4,780 ->` **`5,554 tok/s`** (**`+16.2%`**, `174.1s -> 149.9s`, `-24.2s`); cumulative 7-depth prefill `406.9s -> 355.3s` (**`-12.7%`**); daily sweet spot **`113.1K-353.0K`** (`6,985-8,202 tok/s` prefill); `832.4K` warm decode **`460.0 tok/s`** (`Acc/Rnd 5.62`) |
+| **Cross-file multi-hop IQ — single-GPU `c79e5fc` vs `714db4c`** (Thinking ON, 3 distant modules @ `12%/50%/88%`, no explicit tags, `srv06-gpu7` 465-file corpus) | `66.6K -> 689.6K` | **`30/30`** (`100%`)<br>Cold `15/15` + Warm `15/15`<br>`0.0%` forgetting, `0` warns | Cold prefill **`+21.6%` to `+28.1%`** across all 5 depths (`66.6K` `8,473 ->` **`10,305 tok/s`**, `113.6K` `8,280 ->` **`10,152 tok/s`**, `395.7K` `6,879 ->` **`8,604 tok/s`**, `477.8K` `6,592 ->` **`8,352 tok/s`**, `689.6K` `5,955 ->` **`7,627 tok/s`**, cumulative `266.1s ->` **`211.3s`**); Warm-graph thinking decode: `66.6K` **`500.0 tok/s`** (`+3.9%`), `113.6K` **`401.7 tok/s`** (`+16.4%`), `477.8K` **`389.6 tok/s`** (`+2.4%`), `689.6K` **`400.8 tok/s`** (`+12.3%`, `356.9 -> 400.8`); `reuse=checkpoint` TTFT **`45-61 ms`** |
+| **Cross-file multi-hop IQ — 11-GPU live cluster concurrent** (`c79e5fc`, `T=0` 5 depths + `T=0.6, top_p=0.95, top_k=20` 5 depths + `srv00-gpu0`) | `58.3K -> 697.9K` | **`33/33`** (`100%`)<br>`0.0%` forgetting, `0` loop false-triggers, `0` warns | All 11 GPUs finished concurrently in **`92.63 s`**; `697.9K` `T=0.6` cold prefill **`7,781 tok/s`** (`89.7s`, **`+30.7%`** vs `714db4c`) and thinking decode **`378.7 tok/s`** (`acc 4.79`); `22/22` follow-ups hit `reuse=checkpoint` (`45-64 ms`), `decode_graph=ON spec_graph=ON l2_hints=ON moe_mma=ON` |
+
+<p align="center">
+  <img src="docs/assets/qwen4_1gpu_cold_warm_compare_poster.jpg" alt="170HX-Qwen4 Single-GPU 66.6K-689.6K Cold vs Warm Multi-Hop IQ & Speed Comparison (714db4c vs c79e5fc)" width="100%" />
+</p>
 
 ### `[Real-Hardware Measurements]` Full-vocab (`248,320`) lossless logit gate (`seppia validate --compare-logits`)
 
