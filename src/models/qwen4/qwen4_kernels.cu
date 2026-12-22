@@ -2039,9 +2039,9 @@ __device__ __forceinline__ void rope_sincos_cody_waite(int pair, int64_t pos,
 
 template <int k_n_threads>
 __device__ __forceinline__ void rmsnorm_neox_rope_head(
-    const __nv_bfloat16* __restrict__ src, const float* __restrict__ norm_w,
-    __nv_bfloat16* __restrict__ dst, int head_dim, int rotary_dim, float eps,
-    float neg_2_log_theta_over_d, int64_t pos, bool apply_rope, float* smem, float* s_rot) {
+    const __nv_bfloat16* src, const float* __restrict__ norm_w, __nv_bfloat16* dst, int head_dim,
+    int rotary_dim, float eps, float neg_2_log_theta_over_d, int64_t pos, bool apply_rope,
+    float* smem, float* s_rot) {
     const int tid = static_cast<int>(threadIdx.x);
     const float v = (tid < head_dim) ? __bfloat162float(src[tid]) : 0.0f;
     const float inv_rms =
@@ -2073,15 +2073,14 @@ __device__ __forceinline__ void rmsnorm_neox_rope_head(
 }
 
 __global__ void __launch_bounds__(k_threads)
-qsa_qkv_prep_bf16_kernel(const __nv_bfloat16* __restrict__ qg, int qg_row_stride,
-                         const __nv_bfloat16* k_src, int k_row_stride,
-                         const __nv_bfloat16* __restrict__ v_src, int v_row_stride,
+qsa_qkv_prep_bf16_kernel(const __nv_bfloat16* qg, int qg_row_stride, const __nv_bfloat16* k_src,
+                         int k_row_stride, const __nv_bfloat16* v_src, int v_row_stride,
                          const float* __restrict__ q_norm_w, const float* __restrict__ k_norm_w,
-                         __nv_bfloat16* __restrict__ q_out, __nv_bfloat16* k_out,
-                         __nv_bfloat16* __restrict__ v_out, int q_heads, int kv_heads,
-                         int total_slots, int head_dim, int rotary_dim, float eps,
-                         float neg_2_log_theta_over_d, int64_t pos0,
-                         const int64_t* __restrict__ pos_dev, bool apply_rope) {
+                         __nv_bfloat16* q_out, __nv_bfloat16* k_out, __nv_bfloat16* v_out,
+                         int q_heads, int kv_heads, int total_slots, int head_dim, int rotary_dim,
+                         float eps, float neg_2_log_theta_over_d, int64_t pos0,
+                         const int64_t* __restrict__ pos_dev, bool apply_rope,
+                         const int32_t* __restrict__ tree_depths) {
     __shared__ float smem[k_threads >> 5];
     __shared__ float s_rot[k_threads];
 
@@ -2118,9 +2117,12 @@ qsa_qkv_prep_bf16_kernel(const __nv_bfloat16* __restrict__ qg, int qg_row_stride
         norm_w = k_norm_w;
     }
 
-    const int64_t pos = pos_dev != nullptr ? (pos_dev[0] + token) : (pos0 + token);
+    const int64_t base_pos = pos_dev != nullptr ? pos_dev[0] : pos0;
+    const int64_t pos_off = tree_depths != nullptr ? static_cast<int64_t>(tree_depths[token])
+                                                   : static_cast<int64_t>(token);
     rmsnorm_neox_rope_head<k_threads>(src, norm_w, dst, head_dim, rotary_dim, eps,
-                                      neg_2_log_theta_over_d, pos, apply_rope, smem, s_rot);
+                                      neg_2_log_theta_over_d, base_pos + pos_off, apply_rope, smem,
+                                      s_rot);
 }
 
 constexpr int k_idx_threads = 128;
@@ -2128,10 +2130,11 @@ constexpr int k_idx_threads = 128;
 __global__ void __launch_bounds__(k_idx_threads)
 qsa_idx_prep_bf16_kernel(const __nv_bfloat16* qk_src, int src_row_stride,
                          const float* __restrict__ q_norm_w, __nv_bfloat16* q_out,
-                         __nv_bfloat16* __restrict__ k_out, int idx_q_heads, int idx_kv_heads,
-                         int q_slots, int total_slots, int head_dim, int rotary_dim, float eps,
+                         __nv_bfloat16* k_out, int idx_q_heads, int idx_kv_heads, int q_slots,
+                         int total_slots, int head_dim, int rotary_dim, float eps,
                          float neg_2_log_theta_over_d, int64_t pos0,
-                         const int64_t* __restrict__ pos_dev) {
+                         const int64_t* __restrict__ pos_dev,
+                         const int32_t* __restrict__ tree_depths) {
     __shared__ float smem[k_idx_threads >> 5];
     __shared__ float s_rot[k_idx_threads];
 
@@ -2156,23 +2159,26 @@ qsa_idx_prep_bf16_kernel(const __nv_bfloat16* qk_src, int src_row_stride,
                                static_cast<std::size_t>(slot) * head_dim;
     __nv_bfloat16* dst = q_out + (static_cast<std::size_t>(token) * idx_q_heads + slot) * head_dim;
 
-    const int64_t pos = pos_dev != nullptr ? (pos_dev[0] + token) : (pos0 + token);
+    const int64_t base_pos = pos_dev != nullptr ? pos_dev[0] : pos0;
+    const int64_t pos_off = tree_depths != nullptr ? static_cast<int64_t>(tree_depths[token])
+                                                   : static_cast<int64_t>(token);
     rmsnorm_neox_rope_head<k_idx_threads>(src, q_norm_w, dst, head_dim, rotary_dim, eps,
-                                          neg_2_log_theta_over_d, pos, true, smem, s_rot);
+                                          neg_2_log_theta_over_d, base_pos + pos_off, true, smem,
+                                          s_rot);
 }
 
 __global__ void __launch_bounds__(k_threads)
-qsa_qkv_prep_bf16_batched_kernel(const __nv_bfloat16* __restrict__ qg, int qg_row_stride,
+qsa_qkv_prep_bf16_batched_kernel(const __nv_bfloat16* qg, int qg_row_stride,
                                  const __nv_bfloat16* k_src, int k_row_stride,
-                                 const __nv_bfloat16* __restrict__ v_src, int v_row_stride,
+                                 const __nv_bfloat16* v_src, int v_row_stride,
                                  const float* __restrict__ q_norm_w,
-                                 const float* __restrict__ k_norm_w,
-                                 __nv_bfloat16* __restrict__ q_out, __nv_bfloat16* k_out,
-                                 __nv_bfloat16* __restrict__ v_out,
+                                 const float* __restrict__ k_norm_w, __nv_bfloat16* q_out,
+                                 __nv_bfloat16* k_out, __nv_bfloat16* v_out,
                                  const Qwen4BatchLaneDesc* __restrict__ lanes, int m_stride,
                                  int q_heads, int kv_heads, int total_slots, int head_dim,
                                  int rotary_dim, float eps, float neg_2_log_theta_over_d,
-                                 bool apply_rope) {
+                                 bool apply_rope, const int32_t* __restrict__ lane_tree_depths,
+                                 int tree_stride) {
     __shared__ float smem[k_threads >> 5];
     __shared__ float s_rot[k_threads];
 
@@ -2222,7 +2228,14 @@ qsa_qkv_prep_bf16_batched_kernel(const __nv_bfloat16* __restrict__ qg, int qg_ro
         return;
     }
 
-    const int64_t pos = lane.rope_pos + m;
+    const int64_t pos_off =
+        lane_tree_depths != nullptr
+            ? static_cast<int64_t>(
+                  lane_tree_depths[static_cast<std::size_t>(b) *
+                                       static_cast<std::size_t>(tree_stride) +
+                                   static_cast<std::size_t>(m)])
+            : static_cast<int64_t>(m);
+    const int64_t pos = lane.rope_pos + pos_off;
     rmsnorm_neox_rope_head<k_threads>(src, norm_w, dst, head_dim, rotary_dim, eps,
                                       neg_2_log_theta_over_d, pos, apply_rope, smem, s_rot);
 }
@@ -2230,11 +2243,12 @@ qsa_qkv_prep_bf16_batched_kernel(const __nv_bfloat16* __restrict__ qg, int qg_ro
 __global__ void __launch_bounds__(k_idx_threads)
 qsa_idx_prep_bf16_batched_kernel(const __nv_bfloat16* qk_src, int src_row_stride,
                                  const float* __restrict__ q_norm_w, __nv_bfloat16* q_out,
-                                 __nv_bfloat16* __restrict__ k_out,
+                                 __nv_bfloat16* k_out,
                                  const Qwen4BatchLaneDesc* __restrict__ lanes, int m_stride,
                                  int idx_q_heads, int idx_kv_heads, int q_slots, int total_slots,
                                  int head_dim, int rotary_dim, float eps,
-                                 float neg_2_log_theta_over_d) {
+                                 float neg_2_log_theta_over_d,
+                                 const int32_t* __restrict__ lane_tree_depths, int tree_stride) {
     __shared__ float smem[k_idx_threads >> 5];
     __shared__ float s_rot[k_idx_threads];
 
@@ -2272,7 +2286,14 @@ qsa_idx_prep_bf16_batched_kernel(const __nv_bfloat16* qk_src, int src_row_stride
         return;
     }
 
-    const int64_t pos = lane.pos0 + m;
+    const int64_t pos_off =
+        lane_tree_depths != nullptr
+            ? static_cast<int64_t>(
+                  lane_tree_depths[static_cast<std::size_t>(b) *
+                                       static_cast<std::size_t>(tree_stride) +
+                                   static_cast<std::size_t>(m)])
+            : static_cast<int64_t>(m);
+    const int64_t pos = lane.pos0 + pos_off;
     rmsnorm_neox_rope_head<k_idx_threads>(src, q_norm_w, dst, head_dim, rotary_dim, eps,
                                           neg_2_log_theta_over_d, pos, true, smem, s_rot);
 }
@@ -4059,7 +4080,7 @@ void qsa_qkv_prep_bf16(const __nv_bfloat16* qg, int qg_row_stride, const __nv_bf
                        __nv_bfloat16* k_out, __nv_bfloat16* v_out, int tokens, int q_heads,
                        int kv_heads, int head_dim, int rotary_dim, float eps, float rope_theta,
                        int64_t pos0, const int64_t* pos_dev, bool apply_rope,
-                       cudaStream_t stream) {
+                       cudaStream_t stream, const int32_t* tree_depths_dev) {
     if (tokens <= 0) return;
     SEPPIA_CHECK(qg != nullptr && k_src != nullptr && q_out != nullptr && k_out != nullptr,
                  "qwen4::qsa_qkv_prep_bf16: null pointer");
@@ -4077,7 +4098,8 @@ void qsa_qkv_prep_bf16(const __nv_bfloat16* qg, int qg_row_stride, const __nv_bf
                                      static_cast<double>(rotary_dim))
                 : 0.0f;
     const int rot_mode = do_rope ? rotary_dim : 0;
-    if (try_launch_qsa_qkv_prep_warp(qg, qg_row_stride, k_src, k_row_stride, v_src, v_row_stride,
+    if (tree_depths_dev == nullptr &&
+        try_launch_qsa_qkv_prep_warp(qg, qg_row_stride, k_src, k_row_stride, v_src, v_row_stride,
                                      q_norm_w, k_norm_w, q_out, k_out, v_out, copy_v, tokens,
                                      q_heads, kv_heads, total_slots, head_dim, rot_mode, eps,
                                      neg_2_log_theta_over_d, pos0, pos_dev, stream)) {
@@ -4087,7 +4109,7 @@ void qsa_qkv_prep_bf16(const __nv_bfloat16* qg, int qg_row_stride, const __nv_bf
     qsa_qkv_prep_bf16_kernel<<<grid, k_threads, 0, stream>>>(
         qg, qg_row_stride, k_src, k_row_stride, v_src, v_row_stride, q_norm_w, k_norm_w, q_out,
         k_out, v_out, q_heads, kv_heads, total_slots, head_dim, rotary_dim, eps,
-        neg_2_log_theta_over_d, pos0, pos_dev, apply_rope);
+        neg_2_log_theta_over_d, pos0, pos_dev, apply_rope, tree_depths_dev);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -4095,7 +4117,7 @@ void qsa_idx_prep_bf16(const __nv_bfloat16* qk_src, int src_row_stride, const fl
                        __nv_bfloat16* q_out, __nv_bfloat16* k_out, int tokens, int idx_q_heads,
                        int idx_kv_heads, int head_dim, int rotary_dim, float eps, float rope_theta,
                        int64_t pos0, const int64_t* pos_dev, bool prepare_q, bool copy_k,
-                       cudaStream_t stream) {
+                       cudaStream_t stream, const int32_t* tree_depths_dev) {
     if (tokens <= 0) return;
     const int q_slots = prepare_q ? idx_q_heads : 0;
     const int k_slots = copy_k ? idx_kv_heads : 0;
@@ -4115,7 +4137,8 @@ void qsa_idx_prep_bf16(const __nv_bfloat16* qk_src, int src_row_stride, const fl
                                      static_cast<double>(rotary_dim))
                 : 0.0f;
     const int rot_mode = do_rope ? rotary_dim : 0;
-    if (try_launch_qsa_idx_prep_warp(qk_src, src_row_stride, q_norm_w, q_out, k_out, prepare_q,
+    if (tree_depths_dev == nullptr &&
+        try_launch_qsa_idx_prep_warp(qk_src, src_row_stride, q_norm_w, q_out, k_out, prepare_q,
                                      copy_k, tokens, idx_q_heads, idx_kv_heads, q_slots,
                                      total_slots, head_dim, rot_mode, eps, neg_2_log_theta_over_d,
                                      pos0, pos_dev, stream)) {
@@ -4124,7 +4147,8 @@ void qsa_idx_prep_bf16(const __nv_bfloat16* qk_src, int src_row_stride, const fl
     const unsigned grid = static_cast<unsigned>(tokens * total_slots);
     qsa_idx_prep_bf16_kernel<<<grid, k_idx_threads, 0, stream>>>(
         qk_src, src_row_stride, q_norm_w, q_out, k_out, idx_q_heads, idx_kv_heads, q_slots,
-        total_slots, head_dim, rotary_dim, eps, neg_2_log_theta_over_d, pos0, pos_dev);
+        total_slots, head_dim, rotary_dim, eps, neg_2_log_theta_over_d, pos0, pos_dev,
+        tree_depths_dev);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -4239,7 +4263,8 @@ void qsa_qkv_prep_bf16_batched(const __nv_bfloat16* qg, int qg_row_stride,
                                __nv_bfloat16* v_out, const Qwen4BatchLaneDesc* lanes_dev,
                                int b_bucket, int m_stride, int q_heads, int kv_heads,
                                int head_dim, int rotary_dim, float eps, float rope_theta,
-                               bool apply_rope, cudaStream_t stream) {
+                               bool apply_rope, cudaStream_t stream,
+                               const int32_t* lane_tree_depths_dev, int tree_stride_elems) {
     if (b_bucket <= 0 || m_stride <= 0) return;
     SEPPIA_CHECK(qg != nullptr && k_src != nullptr && q_out != nullptr && k_out != nullptr &&
                      lanes_dev != nullptr,
@@ -4249,6 +4274,9 @@ void qsa_qkv_prep_bf16_batched(const __nv_bfloat16* qg, int qg_row_stride,
                  "qwen4::qsa_qkv_prep_bf16_batched: invalid head_dim or rotary_dim");
     SEPPIA_CHECK(!apply_rope || rotary_dim == 0 || rope_theta > 1.0f,
                  "qwen4::qsa_qkv_prep_bf16_batched: invalid rope_theta");
+    const int eff_tree_stride = (tree_stride_elems > 0) ? tree_stride_elems : m_stride;
+    SEPPIA_CHECK(lane_tree_depths_dev == nullptr || eff_tree_stride >= m_stride,
+                 "qwen4::qsa_qkv_prep_bf16_batched: tree_stride_elems too small");
     const bool copy_v = (v_out != nullptr && v_src != nullptr && v_out != v_src);
     const int total_slots = q_heads + kv_heads + (copy_v ? kv_heads : 0);
     if (total_slots <= 0) return;
@@ -4258,7 +4286,8 @@ void qsa_qkv_prep_bf16_batched(const __nv_bfloat16* qg, int qg_row_stride,
                                      static_cast<double>(rotary_dim))
                 : 0.0f;
     const int rot_mode = do_rope ? rotary_dim : 0;
-    if (try_launch_qsa_qkv_prep_batched_warp(qg, qg_row_stride, k_src, k_row_stride, v_src,
+    if (lane_tree_depths_dev == nullptr &&
+        try_launch_qsa_qkv_prep_batched_warp(qg, qg_row_stride, k_src, k_row_stride, v_src,
                                              v_row_stride, q_norm_w, k_norm_w, q_out, k_out, v_out,
                                              copy_v, lanes_dev, b_bucket, m_stride, q_heads,
                                              kv_heads, total_slots, head_dim, rot_mode, eps,
@@ -4270,7 +4299,7 @@ void qsa_qkv_prep_bf16_batched(const __nv_bfloat16* qg, int qg_row_stride,
     qsa_qkv_prep_bf16_batched_kernel<<<grid, k_threads, 0, stream>>>(
         qg, qg_row_stride, k_src, k_row_stride, v_src, v_row_stride, q_norm_w, k_norm_w, q_out,
         k_out, v_out, lanes_dev, m_stride, q_heads, kv_heads, total_slots, head_dim, rotary_dim,
-        eps, neg_2_log_theta_over_d, apply_rope);
+        eps, neg_2_log_theta_over_d, apply_rope, lane_tree_depths_dev, eff_tree_stride);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -4279,7 +4308,8 @@ void qsa_idx_prep_bf16_batched(const __nv_bfloat16* qk_src, int src_row_stride,
                                __nv_bfloat16* k_out, const Qwen4BatchLaneDesc* lanes_dev,
                                int b_bucket, int m_stride, int idx_q_heads, int idx_kv_heads,
                                int head_dim, int rotary_dim, float eps, float rope_theta,
-                               bool prepare_q, bool copy_k, cudaStream_t stream) {
+                               bool prepare_q, bool copy_k, cudaStream_t stream,
+                               const int32_t* lane_tree_depths_dev, int tree_stride_elems) {
     if (b_bucket <= 0 || m_stride <= 0) return;
     const int q_slots = prepare_q ? idx_q_heads : 0;
     const int k_slots = copy_k ? idx_kv_heads : 0;
@@ -4293,13 +4323,17 @@ void qsa_idx_prep_bf16_batched(const __nv_bfloat16* qk_src, int src_row_stride,
                  "qwen4::qsa_idx_prep_bf16_batched: invalid head_dim or rotary_dim");
     SEPPIA_CHECK(!prepare_q || rotary_dim == 0 || rope_theta > 1.0f,
                  "qwen4::qsa_idx_prep_bf16_batched: invalid rope_theta");
+    const int eff_tree_stride = (tree_stride_elems > 0) ? tree_stride_elems : m_stride;
+    SEPPIA_CHECK(lane_tree_depths_dev == nullptr || eff_tree_stride >= m_stride,
+                 "qwen4::qsa_idx_prep_bf16_batched: tree_stride_elems too small");
     const bool do_rope = prepare_q && (rotary_dim > 0);
     const float neg_2_log_theta_over_d =
         do_rope ? static_cast<float>(-2.0 * std::log(static_cast<double>(rope_theta)) /
                                      static_cast<double>(rotary_dim))
                 : 0.0f;
     const int rot_mode = do_rope ? rotary_dim : 0;
-    if (try_launch_qsa_idx_prep_batched_warp(qk_src, src_row_stride, q_norm_w, q_out, k_out,
+    if (lane_tree_depths_dev == nullptr &&
+        try_launch_qsa_idx_prep_batched_warp(qk_src, src_row_stride, q_norm_w, q_out, k_out,
                                              prepare_q, copy_k, lanes_dev, b_bucket, m_stride,
                                              idx_q_heads, idx_kv_heads, q_slots, total_slots,
                                              head_dim, rot_mode, eps, neg_2_log_theta_over_d,
@@ -4310,7 +4344,8 @@ void qsa_idx_prep_bf16_batched(const __nv_bfloat16* qk_src, int src_row_stride,
                     static_cast<unsigned>(b_bucket));
     qsa_idx_prep_bf16_batched_kernel<<<grid, k_idx_threads, 0, stream>>>(
         qk_src, src_row_stride, q_norm_w, q_out, k_out, lanes_dev, m_stride, idx_q_heads,
-        idx_kv_heads, q_slots, total_slots, head_dim, rotary_dim, eps, neg_2_log_theta_over_d);
+        idx_kv_heads, q_slots, total_slots, head_dim, rotary_dim, eps, neg_2_log_theta_over_d,
+        lane_tree_depths_dev, eff_tree_stride);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -6250,4 +6285,853 @@ void ple_uva_gather_dequant_slots(weights::Storage storage, const void* table_de
     SEPPIA_CHECK(dispatched, "qwen4::ple_uva_gather_dequant_slots: unsupported PLE storage");
 }
 
+namespace {
+
+__global__ void __launch_bounds__(k_threads)
+copy_strided_bf16_vec8_kernel(const uint4* __restrict__ src, int src_stride8,
+                              uint4* __restrict__ dst, int dst_stride8, int rows, int cols8) {
+    const std::size_t idx =
+        static_cast<std::size_t>(blockIdx.x) * k_threads + static_cast<std::size_t>(threadIdx.x);
+    const std::size_t total = static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols8);
+    if (idx >= total) return;
+    const std::size_t r = idx / static_cast<std::size_t>(cols8);
+    const std::size_t c = idx - r * static_cast<std::size_t>(cols8);
+    dst[r * static_cast<std::size_t>(dst_stride8) + c] =
+        src[r * static_cast<std::size_t>(src_stride8) + c];
 }
+
+__global__ void __launch_bounds__(k_threads)
+copy_strided_bf16_scalar_kernel(const __nv_bfloat16* __restrict__ src, int src_row_stride,
+                                __nv_bfloat16* __restrict__ dst, int dst_row_stride, int rows,
+                                int cols) {
+    const std::size_t idx =
+        static_cast<std::size_t>(blockIdx.x) * k_threads + static_cast<std::size_t>(threadIdx.x);
+    const std::size_t total = static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols);
+    if (idx >= total) return;
+    const std::size_t r = idx / static_cast<std::size_t>(cols);
+    const std::size_t c = idx - r * static_cast<std::size_t>(cols);
+    dst[r * static_cast<std::size_t>(dst_row_stride) + c] =
+        src[r * static_cast<std::size_t>(src_row_stride) + c];
+}
+
+__global__ void __launch_bounds__(k_threads)
+zero_inactive_rows_bf16_kernel(__nv_bfloat16* __restrict__ rows_bf16,
+                               const Qwen4BatchLaneDesc* __restrict__ lanes, int m_stride,
+                               int cols, bool vec8) {
+    const int row = static_cast<int>(blockIdx.x);
+    const int b = row / m_stride;
+    const int m = row - b * m_stride;
+    const Qwen4BatchLaneDesc lane = lanes[b];
+    if (lane.active != 0 && lane.phys_slot >= 0 && m < lane.m_valid) return;
+
+    __nv_bfloat16* dst = rows_bf16 + static_cast<std::size_t>(row) * static_cast<std::size_t>(cols);
+    const int tid = static_cast<int>(threadIdx.x);
+    if (vec8) {
+        auto* dst4 = reinterpret_cast<uint4*>(dst);
+        const int n4 = cols >> 3;
+        const uint4 z = make_uint4(0u, 0u, 0u, 0u);
+        for (int i = tid; i < n4; i += k_threads) dst4[i] = z;
+    } else {
+        const __nv_bfloat16 z = __float2bfloat16_rn(0.0f);
+        for (int i = tid; i < cols; i += k_threads) dst[i] = z;
+    }
+}
+
+__global__ void __launch_bounds__(32)
+apply_solo_step_args_kernel(const SoloStepArgs* __restrict__ args, int64_t* __restrict__ dev_pos,
+                            int32_t* __restrict__ dev_ple_prev, int ple_prev_cap) {
+    if (threadIdx.x != 0) return;
+    if (dev_pos != nullptr) {
+        dev_pos[0] = args->verify_pos[0];
+        dev_pos[1] = args->verify_pos[1];
+    }
+    if (dev_ple_prev != nullptr && ple_prev_cap > 0) {
+        const int n = min(max(args->ple_prev_count, 0), min(ple_prev_cap, k_max_ple_ngram));
+        for (int i = 0; i < n; ++i) {
+            dev_ple_prev[i] = args->ple_prev[i];
+        }
+    }
+}
+
+__device__ __forceinline__ int ple_tree_step_parent(const int8_t* __restrict__ tree_parents,
+                                                    int node) {
+    if (node < 0) return node - 1;
+    if (tree_parents == nullptr) return node - 1;
+    const int p = static_cast<int>(tree_parents[node]);
+    return (p >= 0 && p < node) ? p : -1;
+}
+
+__device__ __forceinline__ void fill_ple_tree_ancestors(const int8_t* __restrict__ tree_parents,
+                                                        int nt,
+                                                        int8_t (&s_anc)[k_qwen4_max_tree_nodes][3]) {
+    for (int t = 0; t < nt; ++t) {
+        int cur = t;
+        for (int s = 0; s < 3; ++s) cur = ple_tree_step_parent(tree_parents, cur);
+        s_anc[t][2] = static_cast<int8_t>(max(-9, min(t - 1, cur)));
+        for (int s = 0; s < 3; ++s) cur = ple_tree_step_parent(tree_parents, cur);
+        s_anc[t][1] = static_cast<int8_t>(max(-9, min(t - 1, cur)));
+        for (int s = 0; s < 3; ++s) cur = ple_tree_step_parent(tree_parents, cur);
+        s_anc[t][0] = static_cast<int8_t>(max(-9, min(t - 1, cur)));
+    }
+}
+
+__device__ __forceinline__ float select_slot9(int idx, float o0, float o1, float o2, float o3,
+                                              float o4, float o5, float o6, float o7, float o8) {
+    switch (idx) {
+        case 0: return o0;
+        case 1: return o1;
+        case 2: return o2;
+        case 3: return o3;
+        case 4: return o4;
+        case 5: return o5;
+        case 6: return o6;
+        case 7: return o7;
+        default: return o8;
+    }
+}
+
+__global__ void __launch_bounds__(k_threads)
+ple_dilated_conv_k4d3_tree_kernel(const __nv_bfloat16* __restrict__ x_norm,
+                                  const __nv_bfloat16* __restrict__ gated_val,
+                                  const float* __restrict__ conv_w,
+                                  const float* __restrict__ state_in,
+                                  __nv_bfloat16* __restrict__ hc_state,
+                                  __nv_bfloat16* __restrict__ conv_in_stash,
+                                  const int8_t* __restrict__ tree_parents, int tokens,
+                                  int channels) {
+    __shared__ float s_hist[9 + k_qwen4_max_tree_nodes][k_threads];
+    __shared__ int8_t s_anc[k_qwen4_max_tree_nodes][3];
+
+    const int tx = static_cast<int>(threadIdx.x);
+    const int c = static_cast<int>(blockIdx.x) * k_threads + tx;
+    const int nt = min(tokens, k_qwen4_max_tree_nodes);
+    if (tx == 0) fill_ple_tree_ancestors(tree_parents, nt, s_anc);
+    __syncthreads();
+    if (c >= channels) return;
+
+    const std::size_t C = static_cast<std::size_t>(channels);
+    const float w0 = conv_w[static_cast<std::size_t>(c) * 4 + 0];
+    const float w1 = conv_w[static_cast<std::size_t>(c) * 4 + 1];
+    const float w2 = conv_w[static_cast<std::size_t>(c) * 4 + 2];
+    const float w3 = conv_w[static_cast<std::size_t>(c) * 4 + 3];
+
+#pragma unroll
+    for (int i = 0; i < 9; ++i) {
+        s_hist[i][tx] = state_in != nullptr ? state_in[static_cast<std::size_t>(i) * C + c] : 0.0f;
+    }
+
+    for (int t = 0; t < nt; ++t) {
+        const std::size_t off = static_cast<std::size_t>(t) * C + c;
+        const __nv_bfloat16 x_raw = x_norm[off];
+        if (conv_in_stash != nullptr) conv_in_stash[off] = x_raw;
+        const float xt = __bfloat162float(x_raw);
+        s_hist[9 + t][tx] = xt;
+        const float a0 = s_hist[static_cast<int>(s_anc[t][0]) + 9][tx];
+        const float a1 = s_hist[static_cast<int>(s_anc[t][1]) + 9][tx];
+        const float a2 = s_hist[static_cast<int>(s_anc[t][2]) + 9][tx];
+        const float acc = fmaf(w3, xt, fmaf(w2, a2, fmaf(w1, a1, w0 * a0)));
+        const float gv = __bfloat162float(gated_val[off]);
+        const float h = __bfloat162float(hc_state[off]);
+        hc_state[off] = __float2bfloat16_rn(h + gv + silu_f32(acc));
+    }
+}
+
+__global__ void __launch_bounds__(k_threads)
+ple_dilated_conv_k4d3_commit_tree_kernel(const __nv_bfloat16* __restrict__ conv_in_stash,
+                                         float* __restrict__ state, int channels,
+                                         const int32_t* __restrict__ path_nodes, int path_len,
+                                         const int32_t* __restrict__ path_len_dev, int max_nodes) {
+    const int c = static_cast<int>(blockIdx.x) * k_threads + static_cast<int>(threadIdx.x);
+    if (c >= channels) return;
+
+    const int raw_len = path_len_dev != nullptr ? *path_len_dev : path_len;
+    const int acc = min(max(raw_len, 0), min(max_nodes, k_qwen4_max_tree_nodes));
+    if (acc <= 0) return;
+
+    const std::size_t C = static_cast<std::size_t>(channels);
+    const float o0 = state[0 * C + c];
+    const float o1 = state[1 * C + c];
+    const float o2 = state[2 * C + c];
+    const float o3 = state[3 * C + c];
+    const float o4 = state[4 * C + c];
+    const float o5 = state[5 * C + c];
+    const float o6 = state[6 * C + c];
+    const float o7 = state[7 * C + c];
+    const float o8 = state[8 * C + c];
+
+    auto resolve = [&](int j) -> float {
+        const int src_i = acc - 9 + j;
+        if (src_i < 0) return select_slot9(src_i + 9, o0, o1, o2, o3, o4, o5, o6, o7, o8);
+        const int src_dt = path_nodes != nullptr ? path_nodes[src_i] : src_i;
+        if (src_dt < 0 || src_dt >= max_nodes) return 0.0f;
+        return __bfloat162float(conv_in_stash[static_cast<std::size_t>(src_dt) * C + c]);
+    };
+
+#pragma unroll
+    for (int j = 0; j < 9; ++j) {
+        state[static_cast<std::size_t>(j) * C + c] = resolve(j);
+    }
+}
+
+__global__ void __launch_bounds__(k_threads)
+ple_dilated_conv_k4d3_tree_batched_kernel(const __nv_bfloat16* __restrict__ x_norm,
+                                          const __nv_bfloat16* __restrict__ gated_val,
+                                          const float* __restrict__ conv_w,
+                                          float* const* __restrict__ slot_states,
+                                          __nv_bfloat16* __restrict__ hc_state,
+                                          __nv_bfloat16* __restrict__ conv_in_stash,
+                                          const Qwen4BatchLaneDesc* __restrict__ lanes,
+                                          const int8_t* __restrict__ lane_tree_parents,
+                                          int tree_stride, int m_stride, int channels,
+                                          std::size_t state_offset_elems) {
+    __shared__ float s_hist[9 + k_qwen4_max_tree_nodes][k_threads];
+    __shared__ int8_t s_anc[k_qwen4_max_tree_nodes][3];
+
+    const int tx = static_cast<int>(threadIdx.x);
+    const int c = static_cast<int>(blockIdx.x) * k_threads + tx;
+    const int b = static_cast<int>(blockIdx.z);
+    const std::size_t C = static_cast<std::size_t>(channels);
+    const std::size_t lane_row0 =
+        static_cast<std::size_t>(b) * static_cast<std::size_t>(m_stride);
+    const Qwen4BatchLaneDesc lane = lanes[b];
+    if (!lane.active || lane.phys_slot < 0) {
+        if (c < channels) {
+            for (int t = 0; t < m_stride; ++t) {
+                hc_state[(lane_row0 + static_cast<std::size_t>(t)) * C + c] =
+                    __float2bfloat16_rn(0.0f);
+            }
+        }
+        return;
+    }
+
+    const int eff_valid =
+        min(lane.m_valid <= 0 ? 0 : (lane.m_valid < m_stride ? lane.m_valid : m_stride),
+            k_qwen4_max_tree_nodes);
+    const int8_t* const tree_parents =
+        lane_tree_parents != nullptr
+            ? (lane_tree_parents +
+               static_cast<std::size_t>(b) * static_cast<std::size_t>(tree_stride))
+            : nullptr;
+    if (tx == 0) fill_ple_tree_ancestors(tree_parents, eff_valid, s_anc);
+    __syncthreads();
+    if (c >= channels) return;
+
+    const float* const state = slot_states[lane.phys_slot] + state_offset_elems;
+    const float w0 = conv_w[static_cast<std::size_t>(c) * 4 + 0];
+    const float w1 = conv_w[static_cast<std::size_t>(c) * 4 + 1];
+    const float w2 = conv_w[static_cast<std::size_t>(c) * 4 + 2];
+    const float w3 = conv_w[static_cast<std::size_t>(c) * 4 + 3];
+
+#pragma unroll
+    for (int i = 0; i < 9; ++i) s_hist[i][tx] = state[static_cast<std::size_t>(i) * C + c];
+
+    for (int t = 0; t < eff_valid; ++t) {
+        const std::size_t off = (lane_row0 + static_cast<std::size_t>(t)) * C + c;
+        const __nv_bfloat16 x_raw = x_norm[off];
+        if (conv_in_stash != nullptr) conv_in_stash[off] = x_raw;
+        const float xt = __bfloat162float(x_raw);
+        s_hist[9 + t][tx] = xt;
+        const float a0 = s_hist[static_cast<int>(s_anc[t][0]) + 9][tx];
+        const float a1 = s_hist[static_cast<int>(s_anc[t][1]) + 9][tx];
+        const float a2 = s_hist[static_cast<int>(s_anc[t][2]) + 9][tx];
+        const float acc = fmaf(w3, xt, fmaf(w2, a2, fmaf(w1, a1, w0 * a0)));
+        const float gv = __bfloat162float(gated_val[off]);
+        const float h = __bfloat162float(hc_state[off]);
+        hc_state[off] = __float2bfloat16_rn(h + gv + silu_f32(acc));
+    }
+
+    for (int t = eff_valid; t < m_stride; ++t) {
+        hc_state[(lane_row0 + static_cast<std::size_t>(t)) * C + c] = __float2bfloat16_rn(0.0f);
+    }
+}
+
+__global__ void __launch_bounds__(k_threads)
+ple_dilated_conv_k4d3_commit_tree_batched_kernel(
+    const __nv_bfloat16* __restrict__ conv_in_stash, float* const* __restrict__ slot_states,
+    const Qwen4BatchLaneDesc* __restrict__ lanes, const int32_t* __restrict__ lane_path_nodes,
+    int path_stride, const int32_t* __restrict__ lane_path_len, int m_stride, int channels,
+    std::size_t state_offset_elems) {
+    const int c = static_cast<int>(blockIdx.x) * k_threads + static_cast<int>(threadIdx.x);
+    if (c >= channels) return;
+
+    const int b = static_cast<int>(blockIdx.z);
+    const Qwen4BatchLaneDesc lane = lanes[b];
+    if (!lane.active || lane.phys_slot < 0) return;
+
+    const int raw_len =
+        lane_path_len != nullptr ? lane_path_len[b] : (lane.accepted_idx >= 0 ? lane.accepted_idx + 1 : 0);
+    const int cap = min(min(m_stride, path_stride), k_qwen4_max_tree_nodes);
+    const int acc = min(max(raw_len, 0), cap);
+    if (acc <= 0) return;
+
+    const std::size_t C = static_cast<std::size_t>(channels);
+    const std::size_t lane_row0 =
+        static_cast<std::size_t>(b) * static_cast<std::size_t>(m_stride);
+    float* const state = slot_states[lane.phys_slot] + state_offset_elems;
+    const int32_t* const path_nodes =
+        lane_path_nodes != nullptr
+            ? (lane_path_nodes +
+               static_cast<std::size_t>(b) * static_cast<std::size_t>(path_stride))
+            : nullptr;
+
+    const float o0 = state[0 * C + c];
+    const float o1 = state[1 * C + c];
+    const float o2 = state[2 * C + c];
+    const float o3 = state[3 * C + c];
+    const float o4 = state[4 * C + c];
+    const float o5 = state[5 * C + c];
+    const float o6 = state[6 * C + c];
+    const float o7 = state[7 * C + c];
+    const float o8 = state[8 * C + c];
+
+    auto resolve = [&](int j) -> float {
+        const int src_i = acc - 9 + j;
+        if (src_i < 0) return select_slot9(src_i + 9, o0, o1, o2, o3, o4, o5, o6, o7, o8);
+        const int src_dt = path_nodes != nullptr ? path_nodes[src_i] : src_i;
+        if (src_dt < 0 || src_dt >= m_stride) return 0.0f;
+        return __bfloat162float(
+            conv_in_stash[(lane_row0 + static_cast<std::size_t>(src_dt)) * C + c]);
+    };
+
+#pragma unroll
+    for (int j = 0; j < 9; ++j) {
+        state[static_cast<std::size_t>(j) * C + c] = resolve(j);
+    }
+}
+
+template <class ElemT>
+__global__ void __launch_bounds__(k_threads)
+gather_tree_taps_kernel(const ElemT* __restrict__ src_taps, ElemT* __restrict__ dst_taps,
+                        const int32_t* __restrict__ path_nodes, int max_path_len,
+                        const int32_t* __restrict__ path_len_dev, int row_elems) {
+    const int step = static_cast<int>(blockIdx.y);
+    const int len = path_len_dev != nullptr ? min(max(*path_len_dev, 0), max_path_len) : max_path_len;
+    if (step >= len) return;
+    const int node = path_nodes != nullptr ? path_nodes[step] : step;
+    if (node < 0) return;
+
+    const int e = static_cast<int>(blockIdx.x) * k_threads + static_cast<int>(threadIdx.x);
+    if (e >= row_elems) return;
+    dst_taps[static_cast<std::size_t>(step) * static_cast<std::size_t>(row_elems) + e] =
+        src_taps[static_cast<std::size_t>(node) * static_cast<std::size_t>(row_elems) + e];
+}
+
+template <class ElemT>
+__global__ void __launch_bounds__(k_threads)
+gather_tree_taps_batched_kernel(const ElemT* __restrict__ src_taps, ElemT* __restrict__ dst_taps,
+                                const Qwen4BatchLaneDesc* __restrict__ lanes,
+                                const int32_t* __restrict__ lane_path_nodes, int path_stride,
+                                const int32_t* __restrict__ lane_path_len, int m_stride,
+                                int max_path_len, int row_elems) {
+    const int b = static_cast<int>(blockIdx.z);
+    const Qwen4BatchLaneDesc lane = lanes[b];
+    if (!lane.active || lane.phys_slot < 0) return;
+
+    const int step = static_cast<int>(blockIdx.y);
+    const int raw_len =
+        lane_path_len != nullptr ? lane_path_len[b] : (lane.accepted_idx >= 0 ? lane.accepted_idx + 1 : 0);
+    const int len = min(max(raw_len, 0), min(max_path_len, path_stride));
+    if (step >= len) return;
+
+    const int node =
+        lane_path_nodes != nullptr
+            ? lane_path_nodes[static_cast<std::size_t>(b) * static_cast<std::size_t>(path_stride) +
+                              static_cast<std::size_t>(step)]
+            : step;
+    if (node < 0 || node >= m_stride) return;
+
+    const int e = static_cast<int>(blockIdx.x) * k_threads + static_cast<int>(threadIdx.x);
+    if (e >= row_elems) return;
+    const std::size_t src_row =
+        static_cast<std::size_t>(b) * static_cast<std::size_t>(m_stride) +
+        static_cast<std::size_t>(node);
+    const std::size_t dst_row =
+        static_cast<std::size_t>(b) * static_cast<std::size_t>(max_path_len) +
+        static_cast<std::size_t>(step);
+    dst_taps[dst_row * static_cast<std::size_t>(row_elems) + e] =
+        src_taps[src_row * static_cast<std::size_t>(row_elems) + e];
+}
+
+__global__ void __launch_bounds__(k_threads)
+commit_snap_states_tree_kernel(const SnapCopyDesc* __restrict__ descs,
+                               const int32_t* __restrict__ path_nodes,
+                               const int32_t* __restrict__ path_len_dev, int max_nodes) {
+    const int len = min(max(*path_len_dev, 0), max_nodes);
+    if (len <= 0) return;
+    const int idx = path_nodes != nullptr ? path_nodes[len - 1] : (len - 1);
+    if (idx < 0 || idx >= max_nodes) return;
+
+    const SnapCopyDesc desc = descs[blockIdx.y];
+    const uint32_t elems = desc.elems;
+    if (elems == 0u || desc.snap_base == nullptr || desc.dst == nullptr) return;
+
+    const float* const src = desc.snap_base + static_cast<std::size_t>(idx) * elems;
+    float* const dst = desc.dst;
+    const uint32_t tid = blockIdx.x * static_cast<uint32_t>(k_threads) + threadIdx.x;
+    const uint32_t stride = gridDim.x * static_cast<uint32_t>(k_threads);
+
+    const bool aligned = ((reinterpret_cast<std::uintptr_t>(src) & 15u) == 0u) &&
+                         ((reinterpret_cast<std::uintptr_t>(dst) & 15u) == 0u);
+    if (aligned) {
+        const uint32_t elems4 = elems >> 2;
+        const auto* const src4 = reinterpret_cast<const float4*>(src);
+        auto* const dst4 = reinterpret_cast<float4*>(dst);
+        for (uint32_t i = tid; i < elems4; i += stride) dst4[i] = src4[i];
+        const uint32_t tail_rem = elems & 3u;
+        if (tid < tail_rem) {
+            const uint32_t tail_start = elems4 << 2;
+            dst[tail_start + tid] = src[tail_start + tid];
+        }
+    } else {
+        for (uint32_t i = tid; i < elems; i += stride) dst[i] = src[i];
+    }
+}
+
+__global__ void __launch_bounds__(k_threads)
+commit_snap_states_tree_batched_kernel(const SnapCopyDesc* __restrict__ slot_descs,
+                                       int descs_per_slot,
+                                       const Qwen4BatchLaneDesc* __restrict__ lanes,
+                                       const int32_t* __restrict__ lane_path_nodes,
+                                       int path_stride, const int32_t* __restrict__ lane_path_len,
+                                       int max_nodes) {
+    const int b = static_cast<int>(blockIdx.z);
+    const Qwen4BatchLaneDesc lane = lanes[b];
+    if (!lane.active || lane.phys_slot < 0) return;
+
+    const int raw_len =
+        lane_path_len != nullptr ? lane_path_len[b] : (lane.accepted_idx >= 0 ? lane.accepted_idx + 1 : 0);
+    const int len = min(max(raw_len, 0), min(max_nodes, path_stride));
+    if (len <= 0) return;
+
+    const int idx =
+        lane_path_nodes != nullptr
+            ? lane_path_nodes[static_cast<std::size_t>(b) * static_cast<std::size_t>(path_stride) +
+                              static_cast<std::size_t>(len - 1)]
+            : (len - 1);
+    if (idx < 0 || idx >= max_nodes) return;
+    if (lane.m_valid > 0 && idx >= lane.m_valid) return;
+
+    const SnapCopyDesc desc =
+        slot_descs[static_cast<std::size_t>(lane.phys_slot) *
+                       static_cast<std::size_t>(descs_per_slot) +
+                   blockIdx.y];
+    const uint32_t elems = desc.elems;
+    if (elems == 0u || desc.snap_base == nullptr || desc.dst == nullptr) return;
+
+    const float* const src = desc.snap_base + static_cast<std::size_t>(idx) * elems;
+    float* const dst = desc.dst;
+    const uint32_t tid = blockIdx.x * static_cast<uint32_t>(k_threads) + threadIdx.x;
+    const uint32_t stride = gridDim.x * static_cast<uint32_t>(k_threads);
+
+    const bool aligned = ((reinterpret_cast<std::uintptr_t>(src) & 15u) == 0u) &&
+                         ((reinterpret_cast<std::uintptr_t>(dst) & 15u) == 0u);
+    if (aligned) {
+        const uint32_t elems4 = elems >> 2;
+        const auto* const src4 = reinterpret_cast<const float4*>(src);
+        auto* const dst4 = reinterpret_cast<float4*>(dst);
+        for (uint32_t i = tid; i < elems4; i += stride) dst4[i] = src4[i];
+        const uint32_t tail_rem = elems & 3u;
+        if (tid < tail_rem) {
+            const uint32_t tail_start = elems4 << 2;
+            dst[tail_start + tid] = src[tail_start + tid];
+        }
+    } else {
+        for (uint32_t i = tid; i < elems; i += stride) dst[i] = src[i];
+    }
+}
+
+__device__ __forceinline__ void shift_ple_prev_tokens(int32_t* ple_prev, int n_prev,
+                                                      const int32_t* verify_tokens,
+                                                      const int32_t* path_nodes, int len,
+                                                      int max_nodes) {
+    if (ple_prev == nullptr || n_prev <= 0 || len <= 0) return;
+    const int n = min(n_prev, k_max_ple_ngram);
+    const int32_t o0 = n > 0 ? ple_prev[0] : -1;
+    const int32_t o1 = n > 1 ? ple_prev[1] : -1;
+    const int32_t o2 = n > 2 ? ple_prev[2] : -1;
+    const int32_t o3 = n > 3 ? ple_prev[3] : -1;
+    auto old_at = [&](int i) -> int32_t {
+        if (i == 0) return o0;
+        if (i == 1) return o1;
+        if (i == 2) return o2;
+        return o3;
+    };
+    for (int j = 0; j < n; ++j) {
+        const int src = j + len - n;
+        if (src < 0) {
+            ple_prev[j] = old_at(j + len);
+        } else if (verify_tokens != nullptr) {
+            const int node = path_nodes != nullptr ? path_nodes[src] : src;
+            ple_prev[j] = (node >= 0 && node < max_nodes) ? verify_tokens[node] : -1;
+        }
+    }
+}
+
+__global__ void __launch_bounds__(32)
+prepare_next_solo_step_desc_kernel(int64_t* __restrict__ dev_pos,
+                                   int32_t* __restrict__ dev_ple_prev, int ple_prev_count,
+                                   int32_t* dev_tokens, const int32_t* verify_tokens,
+                                   const int32_t* __restrict__ path_nodes,
+                                   const int32_t* __restrict__ path_len_dev,
+                                   const int32_t* __restrict__ bonus_token_dev, int max_nodes) {
+    if (threadIdx.x != 0) return;
+    const int len = min(max(*path_len_dev, 0), max_nodes);
+    if (len > 0) {
+        if (dev_pos != nullptr) {
+            dev_pos[0] += static_cast<int64_t>(len);
+            dev_pos[1] += static_cast<int64_t>(len);
+        }
+        shift_ple_prev_tokens(dev_ple_prev, ple_prev_count, verify_tokens, path_nodes, len,
+                              max_nodes);
+    }
+    if (dev_tokens != nullptr && bonus_token_dev != nullptr) {
+        dev_tokens[0] = *bonus_token_dev;
+    }
+}
+
+__global__ void __launch_bounds__(32)
+prepare_next_batch_lanes_desc_kernel(Qwen4BatchLaneDesc* __restrict__ lanes,
+                                     int32_t* __restrict__ ple_prev_dev, int prev_stride_elems,
+                                     int ple_prev_count, int32_t* tokens_dev,
+                                     const int32_t* verify_tokens_dev,
+                                     const int32_t* __restrict__ lane_path_nodes, int path_stride,
+                                     const int32_t* __restrict__ lane_path_len,
+                                     const int32_t* __restrict__ bonus_tokens_dev, int m_stride,
+                                     int max_nodes, bool index_prev_by_phys_slot) {
+    if (threadIdx.x != 0) return;
+    const int b = static_cast<int>(blockIdx.x);
+    Qwen4BatchLaneDesc lane = lanes[b];
+    if (!lane.active || lane.phys_slot < 0) return;
+
+    const int cap = min(min(max_nodes, m_stride), path_stride);
+    const int len = min(max(lane_path_len[b], 0), cap);
+    const int32_t* const path_nodes =
+        lane_path_nodes != nullptr
+            ? (lane_path_nodes +
+               static_cast<std::size_t>(b) * static_cast<std::size_t>(path_stride))
+            : nullptr;
+
+    if (len > 0) {
+        const int leaf = path_nodes != nullptr ? path_nodes[len - 1] : (len - 1);
+        lane.pos0 += static_cast<int64_t>(len);
+        lane.rope_pos += static_cast<int64_t>(len);
+        lane.accepted_idx = (leaf >= 0 && leaf < m_stride) ? leaf : -1;
+        if (ple_prev_dev != nullptr && ple_prev_count > 0) {
+            const int prev_idx = index_prev_by_phys_slot ? lane.phys_slot : b;
+            int32_t* const lane_prev =
+                ple_prev_dev +
+                static_cast<std::size_t>(prev_idx) * static_cast<std::size_t>(prev_stride_elems);
+            const int32_t* const lane_vtok =
+                verify_tokens_dev != nullptr
+                    ? (verify_tokens_dev +
+                       static_cast<std::size_t>(b) * static_cast<std::size_t>(m_stride))
+                    : nullptr;
+            shift_ple_prev_tokens(lane_prev, ple_prev_count, lane_vtok, path_nodes, len, m_stride);
+        }
+    } else {
+        lane.accepted_idx = -1;
+    }
+    lanes[b] = lane;
+
+    if (tokens_dev != nullptr && bonus_tokens_dev != nullptr) {
+        tokens_dev[static_cast<std::size_t>(b) * static_cast<std::size_t>(m_stride)] =
+            bonus_tokens_dev[b];
+    }
+}
+
+__global__ void __launch_bounds__(32)
+patch_batch_tree_tokens_kernel(int32_t* batch_tokens, int8_t* batch_tree_parents,
+                               int32_t* batch_tree_depths, int tree_stride,
+                               Qwen4BatchLaneDesc* __restrict__ lanes, int m_stride,
+                               const int32_t* src_tokens, const int8_t* src_parents,
+                               const int32_t* src_depths, const int32_t* __restrict__ src_counts,
+                               int src_stride) {
+    if (threadIdx.x != 0) return;
+    const int b = static_cast<int>(blockIdx.x);
+    Qwen4BatchLaneDesc lane = lanes[b];
+    if (!lane.active || lane.phys_slot < 0) return;
+
+    const int cap = min(min(m_stride, tree_stride), min(src_stride, k_qwen4_max_tree_nodes));
+    const int raw_n = src_counts != nullptr ? src_counts[b] : lane.m_valid;
+    const int n_nodes = max(1, min(raw_n, cap));
+    lane.m_valid = n_nodes;
+    lanes[b] = lane;
+
+    const std::size_t dst_t0 = static_cast<std::size_t>(b) * static_cast<std::size_t>(m_stride);
+    const std::size_t dst_tr0 = static_cast<std::size_t>(b) * static_cast<std::size_t>(tree_stride);
+    const std::size_t src_0 = static_cast<std::size_t>(b) * static_cast<std::size_t>(src_stride);
+
+    if (src_tokens != nullptr) {
+        for (int j = 1; j < n_nodes; ++j) {
+            batch_tokens[dst_t0 + static_cast<std::size_t>(j)] =
+                src_tokens[src_0 + static_cast<std::size_t>(j)];
+        }
+    }
+    if (batch_tree_parents != nullptr) {
+        batch_tree_parents[dst_tr0] = static_cast<int8_t>(-1);
+        for (int j = 1; j < n_nodes; ++j) {
+            batch_tree_parents[dst_tr0 + static_cast<std::size_t>(j)] =
+                src_parents != nullptr ? src_parents[src_0 + static_cast<std::size_t>(j)]
+                                       : static_cast<int8_t>(j - 1);
+        }
+    }
+    if (batch_tree_depths != nullptr) {
+        batch_tree_depths[dst_tr0] = 0;
+        for (int j = 1; j < n_nodes; ++j) {
+            batch_tree_depths[dst_tr0 + static_cast<std::size_t>(j)] =
+                src_depths != nullptr ? src_depths[src_0 + static_cast<std::size_t>(j)] : j;
+        }
+    }
+}
+
+}  // namespace
+
+void copy_strided_bf16(const __nv_bfloat16* src, int src_row_stride, __nv_bfloat16* dst,
+                       int dst_row_stride, int rows, int cols, cudaStream_t stream) {
+    if (rows <= 0 || cols <= 0) return;
+    SEPPIA_CHECK(src != nullptr && dst != nullptr && src_row_stride >= cols &&
+                     dst_row_stride >= cols,
+                 "qwen4::copy_strided_bf16: invalid arguments");
+    if ((cols & 7) == 0 && (src_row_stride & 7) == 0 && (dst_row_stride & 7) == 0 &&
+        is_aligned_16(src) && is_aligned_16(dst)) {
+        const int cols8 = cols >> 3;
+        const std::size_t total = static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols8);
+        const unsigned grid = static_cast<unsigned>(math::ceil_div(total, std::size_t{k_threads}));
+        copy_strided_bf16_vec8_kernel<<<grid, k_threads, 0, stream>>>(
+            reinterpret_cast<const uint4*>(src), src_row_stride >> 3, reinterpret_cast<uint4*>(dst),
+            dst_row_stride >> 3, rows, cols8);
+    } else {
+        const std::size_t total = static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols);
+        const unsigned grid = static_cast<unsigned>(math::ceil_div(total, std::size_t{k_threads}));
+        copy_strided_bf16_scalar_kernel<<<grid, k_threads, 0, stream>>>(
+            src, src_row_stride, dst, dst_row_stride, rows, cols);
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void zero_inactive_rows_bf16(__nv_bfloat16* rows_bf16, const Qwen4BatchLaneDesc* lanes_dev,
+                             int b_bucket, int m_stride, int cols, cudaStream_t stream) {
+    if (b_bucket <= 0 || m_stride <= 0 || cols <= 0) return;
+    SEPPIA_CHECK(rows_bf16 != nullptr && lanes_dev != nullptr,
+                 "qwen4::zero_inactive_rows_bf16: null pointer");
+    const bool vec8 = ((cols & 7) == 0) && is_aligned_16(rows_bf16);
+    zero_inactive_rows_bf16_kernel<<<static_cast<unsigned>(b_bucket * m_stride), k_threads, 0,
+                                     stream>>>(rows_bf16, lanes_dev, m_stride, cols, vec8);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void apply_solo_step_args(const SoloStepArgs* args_dev, int64_t* dev_pos, int32_t* dev_ple_prev,
+                          int ple_prev_cap, cudaStream_t stream) {
+    SEPPIA_CHECK(args_dev != nullptr, "qwen4::apply_solo_step_args: null args");
+    apply_solo_step_args_kernel<<<1, 32, 0, stream>>>(args_dev, dev_pos, dev_ple_prev,
+                                                      ple_prev_cap);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void ple_dilated_conv1d_tree(const __nv_bfloat16* x_norm, const __nv_bfloat16* gated_val,
+                             const float* conv_w, const float* state_in, __nv_bfloat16* hc_state,
+                             __nv_bfloat16* conv_in_stash, const int8_t* tree_parents_dev,
+                             int tokens, int channels, int conv_k, int dilation,
+                             cudaStream_t stream) {
+    if (tokens <= 0 || channels <= 0) return;
+    SEPPIA_CHECK(conv_k == 4 && dilation == 3,
+                 "qwen4::ple_dilated_conv1d_tree: requires conv_k=4, dilation=3");
+    SEPPIA_CHECK(tokens <= k_qwen4_max_tree_nodes && x_norm != nullptr && gated_val != nullptr &&
+                     conv_w != nullptr && hc_state != nullptr,
+                 "qwen4::ple_dilated_conv1d_tree: invalid arguments");
+    const unsigned grid = static_cast<unsigned>(math::ceil_div(channels, k_threads));
+    ple_dilated_conv_k4d3_tree_kernel<<<grid, k_threads, 0, stream>>>(
+        x_norm, gated_val, conv_w, state_in, hc_state, conv_in_stash, tree_parents_dev, tokens,
+        channels);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void ple_dilated_conv1d_commit_tree(const __nv_bfloat16* conv_in_stash, float* state, int channels,
+                                    const int32_t* path_nodes_dev, int path_len,
+                                    const int32_t* path_len_dev, cudaStream_t stream,
+                                    int max_nodes) {
+    if (channels <= 0 || max_nodes <= 0) return;
+    if (path_len_dev == nullptr && path_len <= 0) return;
+    SEPPIA_CHECK(conv_in_stash != nullptr && state != nullptr,
+                 "qwen4::ple_dilated_conv1d_commit_tree: null pointer");
+    const unsigned grid = static_cast<unsigned>(math::ceil_div(channels, k_threads));
+    ple_dilated_conv_k4d3_commit_tree_kernel<<<grid, k_threads, 0, stream>>>(
+        conv_in_stash, state, channels, path_nodes_dev, path_len, path_len_dev, max_nodes);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void ple_dilated_conv1d_tree_batched(const __nv_bfloat16* x_norm, const __nv_bfloat16* gated_val,
+                                     const float* conv_w, float* const* slot_states_dev,
+                                     __nv_bfloat16* hc_state, __nv_bfloat16* conv_in_stash,
+                                     const Qwen4BatchLaneDesc* lanes_dev,
+                                     const int8_t* lane_tree_parents_dev, int tree_stride_elems,
+                                     int b_bucket, int m_stride, int channels, int conv_k,
+                                     int dilation, cudaStream_t stream,
+                                     std::size_t state_offset_elems) {
+    if (b_bucket <= 0 || m_stride <= 0 || channels <= 0) return;
+    SEPPIA_CHECK(conv_k == 4 && dilation == 3,
+                 "qwen4::ple_dilated_conv1d_tree_batched: requires conv_k=4, dilation=3");
+    const int eff_tree_stride = (tree_stride_elems > 0) ? tree_stride_elems : m_stride;
+    SEPPIA_CHECK(m_stride <= k_qwen4_max_tree_nodes && x_norm != nullptr && gated_val != nullptr &&
+                     conv_w != nullptr && slot_states_dev != nullptr && hc_state != nullptr &&
+                     lanes_dev != nullptr &&
+                     (lane_tree_parents_dev == nullptr || eff_tree_stride >= m_stride),
+                 "qwen4::ple_dilated_conv1d_tree_batched: invalid arguments");
+    const dim3 grid(static_cast<unsigned>(math::ceil_div(channels, k_threads)), 1u,
+                    static_cast<unsigned>(b_bucket));
+    ple_dilated_conv_k4d3_tree_batched_kernel<<<grid, k_threads, 0, stream>>>(
+        x_norm, gated_val, conv_w, slot_states_dev, hc_state, conv_in_stash, lanes_dev,
+        lane_tree_parents_dev, eff_tree_stride, m_stride, channels, state_offset_elems);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void ple_dilated_conv1d_commit_tree_batched(
+    const __nv_bfloat16* conv_in_stash, float* const* slot_states_dev,
+    const Qwen4BatchLaneDesc* lanes_dev, const int32_t* lane_path_nodes_dev, int path_stride_elems,
+    const int32_t* lane_path_len_dev, int b_bucket, int m_stride, int channels,
+    cudaStream_t stream, std::size_t state_offset_elems) {
+    if (b_bucket <= 0 || m_stride <= 0 || channels <= 0) return;
+    const int eff_path_stride = (path_stride_elems > 0) ? path_stride_elems : m_stride;
+    SEPPIA_CHECK(conv_in_stash != nullptr && slot_states_dev != nullptr && lanes_dev != nullptr &&
+                     eff_path_stride >= 1,
+                 "qwen4::ple_dilated_conv1d_commit_tree_batched: invalid arguments");
+    const dim3 grid(static_cast<unsigned>(math::ceil_div(channels, k_threads)), 1u,
+                    static_cast<unsigned>(b_bucket));
+    ple_dilated_conv_k4d3_commit_tree_batched_kernel<<<grid, k_threads, 0, stream>>>(
+        conv_in_stash, slot_states_dev, lanes_dev, lane_path_nodes_dev, eff_path_stride,
+        lane_path_len_dev, m_stride, channels, state_offset_elems);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void gather_tree_taps_bf16(const uint16_t* src_taps, uint16_t* dst_taps,
+                           const int32_t* path_nodes_dev, int max_path_len,
+                           const int32_t* path_len_dev, int row_elems, cudaStream_t stream) {
+    if (max_path_len <= 0 || row_elems <= 0) return;
+    SEPPIA_CHECK(src_taps != nullptr && dst_taps != nullptr && src_taps != dst_taps,
+                 "qwen4::gather_tree_taps_bf16: invalid pointers");
+    if ((row_elems & 7) == 0 && is_aligned_16(src_taps) && is_aligned_16(dst_taps)) {
+        const int elems8 = row_elems >> 3;
+        const dim3 grid(static_cast<unsigned>(math::ceil_div(elems8, k_threads)),
+                        static_cast<unsigned>(max_path_len));
+        gather_tree_taps_kernel<uint4><<<grid, k_threads, 0, stream>>>(
+            reinterpret_cast<const uint4*>(src_taps), reinterpret_cast<uint4*>(dst_taps),
+            path_nodes_dev, max_path_len, path_len_dev, elems8);
+    } else {
+        const dim3 grid(static_cast<unsigned>(math::ceil_div(row_elems, k_threads)),
+                        static_cast<unsigned>(max_path_len));
+        gather_tree_taps_kernel<uint16_t><<<grid, k_threads, 0, stream>>>(
+            src_taps, dst_taps, path_nodes_dev, max_path_len, path_len_dev, row_elems);
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void gather_tree_taps_batched_bf16(const uint16_t* src_taps, uint16_t* dst_taps,
+                                   const Qwen4BatchLaneDesc* lanes_dev,
+                                   const int32_t* lane_path_nodes_dev, int path_stride_elems,
+                                   const int32_t* lane_path_len_dev, int b_bucket, int m_stride,
+                                   int max_path_len, int row_elems, cudaStream_t stream) {
+    if (b_bucket <= 0 || m_stride <= 0 || max_path_len <= 0 || row_elems <= 0) return;
+    const int eff_path_stride = (path_stride_elems > 0) ? path_stride_elems : max_path_len;
+    SEPPIA_CHECK(src_taps != nullptr && dst_taps != nullptr && src_taps != dst_taps &&
+                     lanes_dev != nullptr && eff_path_stride >= 1,
+                 "qwen4::gather_tree_taps_batched_bf16: invalid arguments");
+    if ((row_elems & 7) == 0 && is_aligned_16(src_taps) && is_aligned_16(dst_taps)) {
+        const int elems8 = row_elems >> 3;
+        const dim3 grid(static_cast<unsigned>(math::ceil_div(elems8, k_threads)),
+                        static_cast<unsigned>(max_path_len), static_cast<unsigned>(b_bucket));
+        gather_tree_taps_batched_kernel<uint4><<<grid, k_threads, 0, stream>>>(
+            reinterpret_cast<const uint4*>(src_taps), reinterpret_cast<uint4*>(dst_taps), lanes_dev,
+            lane_path_nodes_dev, eff_path_stride, lane_path_len_dev, m_stride, max_path_len,
+            elems8);
+    } else {
+        const dim3 grid(static_cast<unsigned>(math::ceil_div(row_elems, k_threads)),
+                        static_cast<unsigned>(max_path_len), static_cast<unsigned>(b_bucket));
+        gather_tree_taps_batched_kernel<uint16_t><<<grid, k_threads, 0, stream>>>(
+            src_taps, dst_taps, lanes_dev, lane_path_nodes_dev, eff_path_stride, lane_path_len_dev,
+            m_stride, max_path_len, row_elems);
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void commit_snap_states_tree(const SnapCopyDesc* descs_dev, int count,
+                             const int32_t* path_nodes_dev, const int32_t* path_len_dev,
+                             int max_nodes, cudaStream_t stream) {
+    if (count <= 0 || max_nodes <= 0) return;
+    SEPPIA_CHECK(descs_dev != nullptr && path_len_dev != nullptr,
+                 "qwen4::commit_snap_states_tree: null pointer");
+    const dim3 grid(16u, static_cast<unsigned>(count));
+    commit_snap_states_tree_kernel<<<grid, k_threads, 0, stream>>>(
+        descs_dev, path_nodes_dev, path_len_dev, max_nodes);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void commit_snap_states_tree_batched(const SnapCopyDesc* slot_descs_dev, int descs_per_slot,
+                                     const Qwen4BatchLaneDesc* lanes_dev,
+                                     const int32_t* lane_path_nodes_dev, int path_stride_elems,
+                                     const int32_t* lane_path_len_dev, int b_bucket, int max_nodes,
+                                     cudaStream_t stream) {
+    if (descs_per_slot <= 0 || b_bucket <= 0 || max_nodes <= 0) return;
+    const int eff_path_stride = (path_stride_elems > 0) ? path_stride_elems : max_nodes;
+    SEPPIA_CHECK(slot_descs_dev != nullptr && lanes_dev != nullptr && eff_path_stride >= 1,
+                 "qwen4::commit_snap_states_tree_batched: invalid arguments");
+    const dim3 grid(16u, static_cast<unsigned>(descs_per_slot), static_cast<unsigned>(b_bucket));
+    commit_snap_states_tree_batched_kernel<<<grid, k_threads, 0, stream>>>(
+        slot_descs_dev, descs_per_slot, lanes_dev, lane_path_nodes_dev, eff_path_stride,
+        lane_path_len_dev, max_nodes);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void prepare_next_solo_step_desc(int64_t* dev_pos, int32_t* dev_ple_prev, int ple_prev_count,
+                                 int32_t* dev_tokens, const int32_t* verify_tokens_dev,
+                                 const int32_t* path_nodes_dev, const int32_t* path_len_dev,
+                                 const int32_t* bonus_token_dev, int max_nodes,
+                                 cudaStream_t stream) {
+    if (max_nodes <= 0) return;
+    SEPPIA_CHECK(path_len_dev != nullptr, "qwen4::prepare_next_solo_step_desc: null path_len_dev");
+    prepare_next_solo_step_desc_kernel<<<1, 32, 0, stream>>>(
+        dev_pos, dev_ple_prev, ple_prev_count, dev_tokens, verify_tokens_dev, path_nodes_dev,
+        path_len_dev, bonus_token_dev, max_nodes);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void prepare_next_batch_lanes_desc(Qwen4BatchLaneDesc* lanes_dev, int32_t* ple_prev_dev,
+                                   int prev_stride_elems, int ple_prev_count, int32_t* tokens_dev,
+                                   const int32_t* verify_tokens_dev,
+                                   const int32_t* lane_path_nodes_dev, int path_stride_elems,
+                                   const int32_t* lane_path_len_dev,
+                                   const int32_t* bonus_tokens_dev, int b_bucket, int m_stride,
+                                   int max_nodes, cudaStream_t stream,
+                                   bool index_prev_by_phys_slot) {
+    if (b_bucket <= 0 || m_stride <= 0 || max_nodes <= 0) return;
+    const int eff_path_stride = (path_stride_elems > 0) ? path_stride_elems : max_nodes;
+    SEPPIA_CHECK(lanes_dev != nullptr && lane_path_len_dev != nullptr &&
+                     (ple_prev_dev == nullptr || prev_stride_elems >= ple_prev_count),
+                 "qwen4::prepare_next_batch_lanes_desc: invalid arguments");
+    prepare_next_batch_lanes_desc_kernel<<<static_cast<unsigned>(b_bucket), 32, 0, stream>>>(
+        lanes_dev, ple_prev_dev, prev_stride_elems, ple_prev_count, tokens_dev, verify_tokens_dev,
+        lane_path_nodes_dev, eff_path_stride, lane_path_len_dev, bonus_tokens_dev, m_stride,
+        max_nodes, index_prev_by_phys_slot);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void patch_batch_tree_tokens(int32_t* batch_tokens_dev, int8_t* batch_tree_parents_dev,
+                             int32_t* batch_tree_depths_dev, int tree_stride_elems,
+                             Qwen4BatchLaneDesc* lanes_dev, int b_bucket, int m_stride,
+                             const int32_t* src_tokens_dev, const int8_t* src_parents_dev,
+                             const int32_t* src_depths_dev, const int32_t* src_counts_dev,
+                             int src_stride_elems, cudaStream_t stream) {
+    if (b_bucket <= 0 || m_stride <= 0) return;
+    const int eff_tree_stride = (tree_stride_elems > 0) ? tree_stride_elems : m_stride;
+    const int eff_src_stride = (src_stride_elems > 0) ? src_stride_elems : m_stride;
+    SEPPIA_CHECK(batch_tokens_dev != nullptr && lanes_dev != nullptr && eff_tree_stride >= 1 &&
+                     eff_src_stride >= 1,
+                 "qwen4::patch_batch_tree_tokens: invalid arguments");
+    patch_batch_tree_tokens_kernel<<<static_cast<unsigned>(b_bucket), 32, 0, stream>>>(
+        batch_tokens_dev, batch_tree_parents_dev, batch_tree_depths_dev, eff_tree_stride, lanes_dev,
+        m_stride, src_tokens_dev, src_parents_dev, src_depths_dev, src_counts_dev, eff_src_stride);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+}
+
+#include "models/qwen4/kernels/hc_prefill.cuh"

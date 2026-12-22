@@ -2,7 +2,9 @@
 
 #include "core/cuda/allreduce.h"
 #include "kernels/head/head.h"
+#include "models/qwen4/arch.h"
 #include "models/qwen4/ple.h"
+#include "seppia/gpu_facts.h"
 #include "seppia/weights.h"
 
 #include <cuda_bf16.h>
@@ -16,6 +18,7 @@ namespace seppia::models::qwen4::kernels_q4 {
 
 inline constexpr int k_max_batch = 8;
 inline constexpr int k_max_lane_m = 8;
+inline constexpr int k_qwen4_max_tree_nodes = 16;
 inline constexpr int k_hc_int8_max_m = k_max_batch * k_max_lane_m;
 inline constexpr int k_hc_down_max_rows = 260;
 inline constexpr int k_hc_down_max_row_blocks = (k_hc_down_max_rows + 15) / 16;
@@ -120,13 +123,13 @@ void qsa_qkv_prep_bf16(const __nv_bfloat16* qg, int qg_row_stride, const __nv_bf
                        __nv_bfloat16* k_out, __nv_bfloat16* v_out, int tokens, int q_heads,
                        int kv_heads, int head_dim, int rotary_dim, float eps, float rope_theta,
                        int64_t pos0, const int64_t* pos_dev, bool apply_rope,
-                       cudaStream_t stream);
+                       cudaStream_t stream, const int32_t* tree_depths_dev = nullptr);
 
 void qsa_idx_prep_bf16(const __nv_bfloat16* qk_src, int src_row_stride, const float* q_norm_w,
                        __nv_bfloat16* q_out, __nv_bfloat16* k_out, int tokens, int idx_q_heads,
                        int idx_kv_heads, int head_dim, int rotary_dim, float eps, float rope_theta,
                        int64_t pos0, const int64_t* pos_dev, bool prepare_q, bool copy_k,
-                       cudaStream_t stream);
+                       cudaStream_t stream, const int32_t* tree_depths_dev = nullptr);
 
 void gdn_conv1d_silu_strided(const __nv_bfloat16* x, int x_row_stride, const float* weight,
                              const float* state_in, float* state_out, __nv_bfloat16* out,
@@ -267,14 +270,18 @@ void qsa_qkv_prep_bf16_batched(const __nv_bfloat16* qg, int qg_row_stride,
                                __nv_bfloat16* v_out, const Qwen4BatchLaneDesc* lanes_dev,
                                int b_bucket, int m_stride, int q_heads, int kv_heads,
                                int head_dim, int rotary_dim, float eps, float rope_theta,
-                               bool apply_rope, cudaStream_t stream);
+                               bool apply_rope, cudaStream_t stream,
+                               const int32_t* lane_tree_depths_dev = nullptr,
+                               int tree_stride_elems = 0);
 
 void qsa_idx_prep_bf16_batched(const __nv_bfloat16* qk_src, int src_row_stride,
                                const float* q_norm_w, __nv_bfloat16* q_out,
                                __nv_bfloat16* k_out, const Qwen4BatchLaneDesc* lanes_dev,
                                int b_bucket, int m_stride, int idx_q_heads, int idx_kv_heads,
                                int head_dim, int rotary_dim, float eps, float rope_theta,
-                               bool prepare_q, bool copy_k, cudaStream_t stream);
+                               bool prepare_q, bool copy_k, cudaStream_t stream,
+                               const int32_t* lane_tree_depths_dev = nullptr,
+                               int tree_stride_elems = 0);
 
 void gdn_conv1d_silu_strided_batched(const __nv_bfloat16* x, int x_row_stride,
                                      const float* weight, float* const* slot_states_dev,
@@ -402,5 +409,150 @@ void fill_empty_val_id(ValId* out, int count, cudaStream_t stream);
 void pack_topk_chunks(const float* vals0, const int32_t* ids0, const ValId* peer_chunks,
                       int num_ranks, float* out_vals, int32_t* out_ids, int rows, int top_k,
                       cudaStream_t stream);
+
+enum class HcPrefillQuant : uint8_t {
+    none = 0,
+    fp8 = 1,
+    int8 = 2,
+};
+
+struct HcReadPrefillArgs {
+    __nv_bfloat16* hc_state = nullptr;
+    const __nv_bfloat16* hc_state_ro = nullptr;
+    int tokens = 0;
+    int hidden = 0;
+    int hc_count = 0;
+    float eps = 1e-6f;
+    const __nv_bfloat16* block_bf16 = nullptr;
+    const __nv_bfloat16* moe_down_bf16 = nullptr;
+    const float* moe_wts = nullptr;
+    int moe_top_k = 0;
+    const __nv_bfloat16* shared_out = nullptr;
+    const __nv_bfloat16* shared_gate_logit = nullptr;
+    const float* inject_in = nullptr;
+    const float* cvec_dir = nullptr;
+    const float* next_norm_w = nullptr;
+    weights::Dense next_inject{};
+    float* rs_out = nullptr;
+    __nv_bfloat16* xn_bf16_out = nullptr;
+    void* xq_out = nullptr;
+    float* xs_out = nullptr;
+    float* next_inject_out = nullptr;
+    HcPrefillQuant quant_mode = HcPrefillQuant::none;
+};
+static_assert(std::is_trivially_copyable_v<HcReadPrefillArgs>);
+static_assert(!std::is_polymorphic_v<HcReadPrefillArgs>);
+
+bool supports_hc_read_prefill(int hidden, int hc_count) noexcept;
+
+bool supports_hc_read_inject(const weights::Dense& w, int hc_count, int hidden) noexcept;
+
+void hc_read_prefill(const HcReadPrefillArgs& args, cudaStream_t stream);
+
+void hc_silu_div_quant(const __nv_bfloat16* raw_lo, int src_stride, void* lq_out, float* ls_out,
+                       float* inject_out, int tokens, int lo_dim, int hc_count, bool merged_inject,
+                       bool is_fp8, cudaStream_t stream);
+
+bool supports_hc_up_pre_mix_prefill(const weights::Dense& w_up, int hidden, int hc_count,
+                                    int hc_lowrank, const gpu::Facts& facts) noexcept;
+
+void hc_up_pre_mix_prefill(const void* lo_q, const float* lo_s, const weights::Dense& w_up,
+                           const __nv_bfloat16* hc_state, const float* rs, const float* norm_w,
+                           __nv_bfloat16* mixed_out, int tokens, int hidden, int hc_count,
+                           int hc_lowrank, cudaStream_t stream, uint16_t* taps = nullptr,
+                           int num_taps = 0, int tap_slot = -1, bool w_sign_mag = true);
+
+struct SoloStepArgs {
+    int64_t verify_pos[2]{};
+    int64_t commit_pos0 = 0;
+    uint64_t rng_seed = 0;
+    uint64_t rng_counter = 0;
+    float temperature = 0.0f;
+    float top_p = 1.0f;
+    float min_p = 0.0f;
+    float softcap = 0.0f;
+    int32_t ple_prev[k_max_ple_ngram]{};
+    int32_t ple_prev_count = 0;
+    int32_t pad = 0;
+};
+static_assert(std::is_trivially_copyable_v<SoloStepArgs>);
+static_assert(!std::is_polymorphic_v<SoloStepArgs>);
+
+void copy_strided_bf16(const __nv_bfloat16* src, int src_row_stride, __nv_bfloat16* dst,
+                       int dst_row_stride, int rows, int cols, cudaStream_t stream);
+
+void zero_inactive_rows_bf16(__nv_bfloat16* rows_bf16, const Qwen4BatchLaneDesc* lanes_dev,
+                             int b_bucket, int m_stride, int cols, cudaStream_t stream);
+
+void apply_solo_step_args(const SoloStepArgs* args_dev, int64_t* dev_pos, int32_t* dev_ple_prev,
+                          int ple_prev_cap, cudaStream_t stream);
+
+void ple_dilated_conv1d_tree(const __nv_bfloat16* x_norm, const __nv_bfloat16* gated_val,
+                             const float* conv_w, const float* state_in, __nv_bfloat16* hc_state,
+                             __nv_bfloat16* conv_in_stash, const int8_t* tree_parents_dev,
+                             int tokens, int channels, int conv_k, int dilation,
+                             cudaStream_t stream);
+
+void ple_dilated_conv1d_commit_tree(const __nv_bfloat16* conv_in_stash, float* state, int channels,
+                                    const int32_t* path_nodes_dev, int path_len,
+                                    const int32_t* path_len_dev, cudaStream_t stream,
+                                    int max_nodes = k_qwen4_max_tree_nodes);
+
+void ple_dilated_conv1d_tree_batched(const __nv_bfloat16* x_norm, const __nv_bfloat16* gated_val,
+                                     const float* conv_w, float* const* slot_states_dev,
+                                     __nv_bfloat16* hc_state, __nv_bfloat16* conv_in_stash,
+                                     const Qwen4BatchLaneDesc* lanes_dev,
+                                     const int8_t* lane_tree_parents_dev, int tree_stride_elems,
+                                     int b_bucket, int m_stride, int channels, int conv_k,
+                                     int dilation, cudaStream_t stream,
+                                     std::size_t state_offset_elems = 0);
+
+void ple_dilated_conv1d_commit_tree_batched(
+    const __nv_bfloat16* conv_in_stash, float* const* slot_states_dev,
+    const Qwen4BatchLaneDesc* lanes_dev, const int32_t* lane_path_nodes_dev, int path_stride_elems,
+    const int32_t* lane_path_len_dev, int b_bucket, int m_stride, int channels,
+    cudaStream_t stream, std::size_t state_offset_elems = 0);
+
+void gather_tree_taps_bf16(const uint16_t* src_taps, uint16_t* dst_taps,
+                           const int32_t* path_nodes_dev, int max_path_len,
+                           const int32_t* path_len_dev, int row_elems, cudaStream_t stream);
+
+void gather_tree_taps_batched_bf16(const uint16_t* src_taps, uint16_t* dst_taps,
+                                   const Qwen4BatchLaneDesc* lanes_dev,
+                                   const int32_t* lane_path_nodes_dev, int path_stride_elems,
+                                   const int32_t* lane_path_len_dev, int b_bucket, int m_stride,
+                                   int max_path_len, int row_elems, cudaStream_t stream);
+
+void commit_snap_states_tree(const SnapCopyDesc* descs_dev, int count,
+                             const int32_t* path_nodes_dev, const int32_t* path_len_dev,
+                             int max_nodes, cudaStream_t stream);
+
+void commit_snap_states_tree_batched(const SnapCopyDesc* slot_descs_dev, int descs_per_slot,
+                                     const Qwen4BatchLaneDesc* lanes_dev,
+                                     const int32_t* lane_path_nodes_dev, int path_stride_elems,
+                                     const int32_t* lane_path_len_dev, int b_bucket, int max_nodes,
+                                     cudaStream_t stream);
+
+void prepare_next_solo_step_desc(int64_t* dev_pos, int32_t* dev_ple_prev, int ple_prev_count,
+                                 int32_t* dev_tokens, const int32_t* verify_tokens_dev,
+                                 const int32_t* path_nodes_dev, const int32_t* path_len_dev,
+                                 const int32_t* bonus_token_dev, int max_nodes,
+                                 cudaStream_t stream);
+
+void prepare_next_batch_lanes_desc(Qwen4BatchLaneDesc* lanes_dev, int32_t* ple_prev_dev,
+                                   int prev_stride_elems, int ple_prev_count, int32_t* tokens_dev,
+                                   const int32_t* verify_tokens_dev,
+                                   const int32_t* lane_path_nodes_dev, int path_stride_elems,
+                                   const int32_t* lane_path_len_dev,
+                                   const int32_t* bonus_tokens_dev, int b_bucket, int m_stride,
+                                   int max_nodes, cudaStream_t stream,
+                                   bool index_prev_by_phys_slot = false);
+
+void patch_batch_tree_tokens(int32_t* batch_tokens_dev, int8_t* batch_tree_parents_dev,
+                             int32_t* batch_tree_depths_dev, int tree_stride_elems,
+                             Qwen4BatchLaneDesc* lanes_dev, int b_bucket, int m_stride,
+                             const int32_t* src_tokens_dev, const int8_t* src_parents_dev,
+                             const int32_t* src_depths_dev, const int32_t* src_counts_dev,
+                             int src_stride_elems, cudaStream_t stream);
 
 }

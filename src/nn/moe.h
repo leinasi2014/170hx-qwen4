@@ -35,13 +35,21 @@ struct MoE {
               float* conv_hist_f32 = nullptr, const std::uint8_t* tree_mask = nullptr,
               const kernels::moe::Workspace& ws = {}) const;
 
+  bool can_prefill_routed(int tokens) const noexcept;
+
+  void prefill_routed(Ctx& c, Tensor<const __nv_bfloat16> x, const float* router_logits,
+                      Tensor<__nv_bfloat16> down_out, Tensor<float> wts_out,
+                      const kernels::moe::Workspace& ws = {}, bool use_softmax = false) const;
+
   void prefill(Ctx& c, Tensor<const __nv_bfloat16> x, const float* router_logits,
-               Tensor<__nv_bfloat16> out, const kernels::moe::Workspace& ws = {}) const;
+               Tensor<__nv_bfloat16> out, const kernels::moe::Workspace& ws = {},
+               bool use_softmax = false) const;
 
   Tensor<__nv_bfloat16> prefill(Ctx& c, Tensor<const __nv_bfloat16> x, const float* router_logits,
-                                const kernels::moe::Workspace& ws = {}) const {
+                                const kernels::moe::Workspace& ws = {},
+                                bool use_softmax = false) const {
     auto out = c.alloc<__nv_bfloat16>(x.rows, x.cols);
-    prefill(c, x, router_logits, out, ws);
+    prefill(c, x, router_logits, out, ws, use_softmax);
     return out;
   }
 };

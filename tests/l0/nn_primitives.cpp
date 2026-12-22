@@ -7,6 +7,7 @@
 #include "nn/embedding.h"
 #include "nn/linear.h"
 #include "nn/mlp.h"
+#include "nn/moe.h"
 #include "nn/norm.h"
 #include "nn/rope.h"
 #include "nn/tensor.h"
@@ -660,6 +661,179 @@ void test_ctx_and_graph_cache(Rng& rng, const GpuContext& gpu) {
   SEPPIA_TEST_CHECK(cache.entries.empty());
 }
 
+void make_split_q8_0(Rng& rng, std::size_t rows, int cols, double scale,
+                     std::vector<std::int8_t>& qs, std::vector<std::uint16_t>& ds) {
+  const std::size_t blocks_per_row = static_cast<std::size_t>(cols / 32);
+  qs.resize(rows * static_cast<std::size_t>(cols));
+  ds.resize(rows * blocks_per_row);
+  for (std::size_t r = 0; r < rows; ++r) {
+    for (std::size_t b = 0; b < blocks_per_row; ++b) {
+      float vals[32];
+      float amax = 0.0f;
+      for (int j = 0; j < 32; ++j) {
+        vals[j] = static_cast<float>(scale * rng.normal());
+        amax = std::max(amax, std::fabs(vals[j]));
+      }
+      const float d = amax > 0.0f ? (amax / 127.0f) : 0.0f;
+      const __half dh = __float2half_rn(d);
+      const float d_q = __half2float(dh);
+      const float inv = d_q > 0.0f ? (1.0f / d_q) : 0.0f;
+      ds[r * blocks_per_row + b] = static_cast<std::uint16_t>(__half_as_ushort(dh));
+      for (int j = 0; j < 32; ++j) {
+        const int q = std::clamp(static_cast<int>(std::lrint(vals[j] * inv)), -127, 127);
+        qs[r * static_cast<std::size_t>(cols) + b * 32 + static_cast<std::size_t>(j)] =
+            static_cast<std::int8_t>(q);
+      }
+    }
+  }
+}
+
+void test_moe_prefill_routed(Rng& rng, const GpuContext& gpu) {
+  constexpr int k_hidden = 2048;
+  constexpr int k_inter = 512;
+  constexpr int k_experts = 16;
+  constexpr int k_top_k = 8;
+
+  const kernels::moe::Shape shape{
+      .hidden = k_hidden,
+      .inter = k_inter,
+      .experts = k_experts,
+      .top_k = k_top_k,
+      .softcap_act = false,
+  };
+
+  std::vector<std::int8_t> w13_qs, w2_qs;
+  std::vector<std::uint16_t> w13_ds, w2_ds;
+  make_split_q8_0(rng, static_cast<std::size_t>(k_experts) * (2 * k_inter), k_hidden, 0.04, w13_qs,
+                  w13_ds);
+  make_split_q8_0(rng, static_cast<std::size_t>(k_experts) * k_hidden, k_inter, 0.04, w2_qs, w2_ds);
+  const auto router_w = rand_bf16(rng, static_cast<std::size_t>(k_experts) * k_hidden, 0.05);
+
+  DeviceArray<std::int8_t> d_w13_qs(w13_qs), d_w2_qs(w2_qs);
+  DeviceArray<std::uint16_t> d_w13_ds(w13_ds), d_w2_ds(w2_ds);
+  DeviceArray<__nv_bfloat16> d_router_w(router_w);
+
+  nn::MoE moe{};
+  moe.experts = weights::Expert{
+      .w13 = d_w13_qs.get(),
+      .w13_scale = d_w13_ds.get(),
+      .w2 = d_w2_qs.get(),
+      .w2_scale = d_w2_ds.get(),
+      .w13_format = weights::ExpertFormat::q8_0,
+      .w2_format = weights::ExpertFormat::q8_0,
+      .gate_up = weights::GateUpLayout::split,
+  };
+  moe.router_w = d_router_w.get();
+  moe.facts = &gpu.facts;
+  moe.paths = &gpu.paths;
+  moe.shape = shape;
+  moe.blas_workspace_bytes = std::size_t{4} << 20;
+
+  SEPPIA_TEST_CHECK(!moe.can_prefill_routed(0));
+  SEPPIA_TEST_CHECK(moe.can_prefill_routed(64));
+
+  for (const int tokens : {1, 17, 64}) {
+    const auto x = rand_bf16(rng, static_cast<std::size_t>(tokens) * k_hidden, 0.25);
+    const auto logits = rand_f32(rng, static_cast<std::size_t>(tokens) * k_experts, 1.0);
+    DeviceArray<__nv_bfloat16> d_x(x);
+    DeviceArray<float> d_logits(logits);
+    DeviceArray<__nv_bfloat16> d_y_prefill(static_cast<std::size_t>(tokens) * k_hidden);
+    DeviceArray<__nv_bfloat16> d_y_routed(static_cast<std::size_t>(tokens) * k_hidden);
+    DeviceArray<__nv_bfloat16> d_down(static_cast<std::size_t>(tokens) * k_top_k * k_hidden);
+    DeviceArray<float> d_wts(static_cast<std::size_t>(tokens) * k_top_k);
+
+    for (const bool use_softmax : {true, false}) {
+      for (const bool pass_logits : {true, false}) {
+        const float* const rl = pass_logits ? d_logits.get() : nullptr;
+
+        nn::Ctx mc = nn::Ctx::measure();
+        moe.prefill(mc, {nullptr, tokens, k_hidden}, rl, {nullptr, tokens, k_hidden}, {},
+                    use_softmax);
+        moe.prefill_routed(mc, {nullptr, tokens, k_hidden}, rl,
+                           {nullptr, tokens * k_top_k, k_hidden}, {nullptr, tokens, k_top_k}, {},
+                           use_softmax);
+        cuda::Arena scratch(mc.total_bytes());
+
+        {
+          nn::Ctx c = nn::Ctx::over(scratch.at(0), scratch.capacity_bytes(), gpu.stream.get());
+          moe.prefill(c, {d_x.get(), tokens, k_hidden}, rl, {d_y_prefill.get(), tokens, k_hidden},
+                      {}, use_softmax);
+          moe.prefill_routed(c, {d_x.get(), tokens, k_hidden}, rl,
+                             {d_down.get(), tokens * k_top_k, k_hidden},
+                             {d_wts.get(), tokens, k_top_k}, {}, use_softmax);
+        }
+        kernels::moe::combine(reinterpret_cast<const std::uint16_t*>(d_down.get()), d_wts.get(),
+                              tokens, reinterpret_cast<std::uint16_t*>(d_y_routed.get()),
+                              gpu.stream.get(), shape);
+        gpu.sync();
+
+        const auto got_pf = d_y_prefill.download();
+        const auto got_rt = d_y_routed.download();
+        std::vector<double> ref_pf(got_pf.size());
+        for (std::size_t i = 0; i < got_pf.size(); ++i) ref_pf[i] = to_f64(got_pf[i]);
+        SEPPIA_TEST_CHECK(rel_l2_diff(got_rt, ref_pf) < 1e-6);
+      }
+    }
+  }
+
+  constexpr int k_bf_tokens = 13;
+  constexpr int k_bf_inter = 128;
+  constexpr int k_bf_experts = 256;
+  const kernels::moe::Shape bf_shape{
+      .hidden = k_hidden,
+      .inter = k_bf_inter,
+      .experts = k_bf_experts,
+      .top_k = k_top_k,
+      .softcap_act = false,
+  };
+  const auto w13_bf =
+      rand_bf16(rng, static_cast<std::size_t>(k_bf_experts) * (2 * k_bf_inter) * k_hidden, 0.04);
+  const auto w2_bf =
+      rand_bf16(rng, static_cast<std::size_t>(k_bf_experts) * k_hidden * k_bf_inter, 0.04);
+  const auto x_bf = rand_bf16(rng, static_cast<std::size_t>(k_bf_tokens) * k_hidden, 0.25);
+  const auto logits_bf = rand_f32(rng, static_cast<std::size_t>(k_bf_tokens) * k_bf_experts, 1.0);
+  DeviceArray<__nv_bfloat16> d_w13_bf(w13_bf), d_w2_bf(w2_bf), d_x_bf(x_bf);
+  DeviceArray<float> d_logits_bf(logits_bf);
+  DeviceArray<__nv_bfloat16> d_y_bf_pf(static_cast<std::size_t>(k_bf_tokens) * k_hidden);
+  DeviceArray<__nv_bfloat16> d_y_bf_rt(static_cast<std::size_t>(k_bf_tokens) * k_hidden);
+  DeviceArray<__nv_bfloat16> d_down_bf(static_cast<std::size_t>(k_bf_tokens) * k_top_k * k_hidden);
+  DeviceArray<float> d_wts_bf(static_cast<std::size_t>(k_bf_tokens) * k_top_k);
+
+  nn::MoE moe_bf = moe;
+  moe_bf.shape = bf_shape;
+  moe_bf.experts = weights::Expert{
+      .w13 = d_w13_bf.get(),
+      .w2 = d_w2_bf.get(),
+      .w13_format = weights::ExpertFormat::bf16,
+      .w2_format = weights::ExpertFormat::bf16,
+      .gate_up = weights::GateUpLayout::split,
+  };
+  nn::Ctx mc_bf = nn::Ctx::measure();
+  moe_bf.prefill(mc_bf, {nullptr, k_bf_tokens, k_hidden}, d_logits_bf.get(),
+                 {nullptr, k_bf_tokens, k_hidden}, {}, true);
+  moe_bf.prefill_routed(mc_bf, {nullptr, k_bf_tokens, k_hidden}, d_logits_bf.get(),
+                        {nullptr, k_bf_tokens * k_top_k, k_hidden},
+                        {nullptr, k_bf_tokens, k_top_k}, {}, true);
+  cuda::Arena scratch_bf(mc_bf.total_bytes());
+  {
+    nn::Ctx c = nn::Ctx::over(scratch_bf.at(0), scratch_bf.capacity_bytes(), gpu.stream.get());
+    moe_bf.prefill(c, {d_x_bf.get(), k_bf_tokens, k_hidden}, d_logits_bf.get(),
+                   {d_y_bf_pf.get(), k_bf_tokens, k_hidden}, {}, true);
+    moe_bf.prefill_routed(c, {d_x_bf.get(), k_bf_tokens, k_hidden}, d_logits_bf.get(),
+                          {d_down_bf.get(), k_bf_tokens * k_top_k, k_hidden},
+                          {d_wts_bf.get(), k_bf_tokens, k_top_k}, {}, true);
+  }
+  kernels::moe::combine(reinterpret_cast<const std::uint16_t*>(d_down_bf.get()), d_wts_bf.get(),
+                        k_bf_tokens, reinterpret_cast<std::uint16_t*>(d_y_bf_rt.get()),
+                        gpu.stream.get(), bf_shape);
+  gpu.sync();
+  const auto got_bf_pf = d_y_bf_pf.download();
+  const auto got_bf_rt = d_y_bf_rt.download();
+  std::vector<double> ref_bf_pf(got_bf_pf.size());
+  for (std::size_t i = 0; i < got_bf_pf.size(); ++i) ref_bf_pf[i] = to_f64(got_bf_pf[i]);
+  SEPPIA_TEST_CHECK(rel_l2_diff(got_bf_rt, ref_bf_pf) < 1e-6);
+}
+
 }
 
 int main() {
@@ -674,5 +848,6 @@ int main() {
     test_rope(rng, gpu);
     test_embedding(rng, gpu);
     test_ctx_and_graph_cache(rng, gpu);
+    test_moe_prefill_routed(rng, gpu);
   });
 }
