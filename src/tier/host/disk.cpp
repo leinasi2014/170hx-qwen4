@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cstring>
 #include <fstream>
@@ -36,15 +37,106 @@ namespace seppia::tier::disk {
 namespace {
 
 constexpr std::array<char, 4> k_magic = {'S', 'P', 'K', 'V'};
-constexpr uint32_t k_version = 1;
-constexpr std::size_t k_header_bytes = 80;
+constexpr uint32_t k_version = k_format_version;
+constexpr std::size_t k_header_meta_bytes = 80;
+static_assert(k_header_bytes == 96);
 constexpr uint64_t k_max_tokens = uint64_t{1} << 22;
 constexpr uint64_t k_max_drafter_context = uint64_t{1} << 20;
 constexpr std::size_t k_direct_align_bytes = 4096;
 constexpr std::size_t k_io_slab_bytes = std::size_t{8} << 20;
 constexpr auto k_mtime_touch_interval = std::chrono::seconds(300);
+constexpr uint64_t k_checksum64_seed = 0x243f6a8885a308d3ULL;
 
 static_assert((k_io_slab_bytes % k_direct_align_bytes) == 0);
+
+constexpr uint64_t fmix64(uint64_t x) noexcept {
+    x ^= x >> 33;
+    x *= 0xff51afd7ed558ccdULL;
+    x ^= x >> 33;
+    x *= 0xc4ceb9fe1a85ec53ULL;
+    return x ^ (x >> 33);
+}
+
+class Checksum64 {
+  public:
+    static constexpr uint64_t k_p1 = 0x9e3779b185ebca87ULL;
+    static constexpr uint64_t k_p2 = 0xc2b2ae3d27d4eb4fULL;
+    static constexpr uint64_t k_p4 = 0x85ebca77c2b2ae63ULL;
+    static constexpr uint64_t k_p5 = 0x27d4eb2f165667c5ULL;
+
+    explicit constexpr Checksum64(uint64_t seed = k_checksum64_seed) noexcept
+        : v1_(seed + k_p1 + k_p2), v2_(seed + k_p2), v3_(seed), v4_(seed - k_p1) {}
+
+    void update(const void* data, std::size_t bytes) noexcept {
+        if (bytes == 0 || data == nullptr) return;
+        const auto* p = static_cast<const uint8_t*>(data);
+        const uint8_t* const end = p + bytes;
+        total_bytes_ += bytes;
+        if (tail_len_ > 0) {
+            const std::size_t take = std::min(bytes, std::size_t{32} - tail_len_);
+            std::memcpy(tail_.data() + tail_len_, p, take);
+            p += take;
+            tail_len_ += take;
+            if (tail_len_ == 32) {
+                consume_stripe(tail_.data());
+                tail_len_ = 0;
+            }
+        }
+        for (; p + 32 <= end; p += 32) consume_stripe(p);
+        if (p < end) {
+            tail_len_ = static_cast<std::size_t>(end - p);
+            std::memcpy(tail_.data(), p, tail_len_);
+        }
+    }
+
+    [[nodiscard]] uint64_t finish() const noexcept {
+        uint64_t h = v3_ + k_p5;
+        if (total_bytes_ >= 32) {
+            h = std::rotl(v1_, 1) + std::rotl(v2_, 7) + std::rotl(v3_, 12) + std::rotl(v4_, 18);
+            for (uint64_t v : std::array<uint64_t, 4>{v1_, v2_, v3_, v4_}) {
+                h = (h ^ (std::rotl(v * k_p2, 31) * k_p1)) * k_p1 + k_p4;
+            }
+        }
+        h += total_bytes_;
+        const uint8_t* p = tail_.data();
+        const uint8_t* const end = p + tail_len_;
+        for (; p + 8 <= end; p += 8) {
+            h = std::rotl(h ^ (std::rotl(rd64(p) * k_p2, 31) * k_p1), 27) * k_p1 + k_p4;
+        }
+        for (; p < end; ++p) {
+            h = std::rotl(h ^ (static_cast<uint64_t>(*p) * k_p5), 11) * k_p1;
+        }
+        return fmix64(h);
+    }
+
+  private:
+    static uint64_t rd64(const uint8_t* p) noexcept {
+        uint64_t v = 0;
+        if constexpr (std::endian::native == std::endian::little) {
+            std::memcpy(&v, p, sizeof(v));
+        } else {
+            for (int i = 0; i < 8; ++i) {
+                v |= static_cast<uint64_t>(p[i]) << (i * 8);
+            }
+        }
+        return v;
+    }
+
+    void consume_stripe(const uint8_t* p) noexcept {
+        v1_ = std::rotl(v1_ + rd64(p + 0) * k_p2, 31) * k_p1;
+        v2_ = std::rotl(v2_ + rd64(p + 8) * k_p2, 31) * k_p1;
+        v3_ = std::rotl(v3_ + rd64(p + 16) * k_p2, 31) * k_p1;
+        v4_ = std::rotl(v4_ + rd64(p + 24) * k_p2, 31) * k_p1;
+    }
+
+    uint64_t v1_ = 0;
+    uint64_t v2_ = 0;
+    uint64_t v3_ = 0;
+    uint64_t v4_ = 0;
+    uint64_t total_bytes_ = 0;
+    std::array<uint8_t, 32> tail_{};
+    std::size_t tail_len_ = 0;
+};
 
 struct FileHeader {
     Fingerprint fingerprint{};
@@ -52,6 +144,25 @@ struct FileHeader {
     uint64_t drafter_context_count = 0;
     uint64_t payload_bytes = 0;
     uint64_t last_used_tick = 0;
+    uint64_t meta_checksum = 0;
+    uint64_t payload_checksum = 0;
+};
+
+enum class HeaderStatus : uint8_t {
+    ok,
+    corrupt,
+    newer_version,
+};
+
+struct DecodedHeader {
+    HeaderStatus status = HeaderStatus::corrupt;
+    FileHeader header{};
+};
+
+enum class InspectStatus : uint8_t {
+    ok,
+    foreign,
+    corrupt,
 };
 
 enum class ReadStatus : uint8_t {
@@ -90,12 +201,18 @@ std::array<std::byte, k_header_bytes> encode_header(const FileHeader& h) noexcep
     write_le<uint64_t>(buf.data() + 56, h.drafter_context_count);
     write_le<uint64_t>(buf.data() + 64, h.payload_bytes);
     write_le<uint64_t>(buf.data() + 72, h.last_used_tick);
+    write_le<uint64_t>(buf.data() + 80, h.meta_checksum);
+    write_le<uint64_t>(buf.data() + 88, h.payload_checksum);
     return buf;
 }
 
-std::optional<FileHeader> decode_header(std::span<const std::byte, k_header_bytes> buf) noexcept {
-    if (std::memcmp(buf.data(), k_magic.data(), 4) != 0) return std::nullopt;
-    if (read_le<uint32_t>(buf.data() + 4) != k_version) return std::nullopt;
+DecodedHeader decode_header(std::span<const std::byte, k_header_bytes> buf) noexcept {
+    if (std::memcmp(buf.data(), k_magic.data(), 4) != 0) {
+        return {HeaderStatus::corrupt, {}};
+    }
+    const uint32_t ver = read_le<uint32_t>(buf.data() + 4);
+    if (ver > k_version) return {HeaderStatus::newer_version, {}};
+    if (ver != k_version) return {HeaderStatus::corrupt, {}};
 
     FileHeader h{};
     h.fingerprint.model_hash = read_le<uint64_t>(buf.data() + 8);
@@ -108,7 +225,21 @@ std::optional<FileHeader> decode_header(std::span<const std::byte, k_header_byte
     h.drafter_context_count = read_le<uint64_t>(buf.data() + 56);
     h.payload_bytes = read_le<uint64_t>(buf.data() + 64);
     h.last_used_tick = read_le<uint64_t>(buf.data() + 72);
-    return h;
+    h.meta_checksum = read_le<uint64_t>(buf.data() + 80);
+    h.payload_checksum = read_le<uint64_t>(buf.data() + 88);
+    return {HeaderStatus::ok, h};
+}
+
+uint64_t compute_meta_checksum(const std::byte* raw_hdr, const Entry& entry) noexcept {
+    Checksum64 cs{};
+    cs.update(raw_hdr, k_header_meta_bytes);
+    if (!entry.tokens.empty()) {
+        cs.update(entry.tokens.data(), entry.tokens.size() * sizeof(int32_t));
+    }
+    if (!entry.drafter_context.empty()) {
+        cs.update(entry.drafter_context.data(), entry.drafter_context.size() * sizeof(int32_t));
+    }
+    return cs.finish();
 }
 
 uint64_t hash_tokens(std::span<const int32_t> tokens) noexcept {
@@ -563,9 +694,10 @@ bool flush_final_slab(PlatformWriter& writer, const os::AlignedBuffer& slab, std
     return true;
 }
 
-bool write_atomic_stream(const std::filesystem::path& file_path, const FileHeader& hdr,
+bool write_atomic_stream(const std::filesystem::path& file_path, FileHeader hdr,
                          const Entry& entry, std::size_t payload_bytes,
-                         const ProduceChunkFn& produce, os::AlignedBuffer& slab) {
+                         const ProduceChunkFn& produce, os::AlignedBuffer& slab,
+                         uint64_t& out_payload_checksum) {
     const uint64_t payload_offset = k_header_bytes + entry.tokens.size() * sizeof(int32_t) +
                                     entry.drafter_context.size() * sizeof(int32_t);
     const uint64_t total_file_bytes = payload_offset + payload_bytes;
@@ -589,8 +721,9 @@ bool write_atomic_stream(const std::filesystem::path& file_path, const FileHeade
 
     uint64_t file_off = 0;
     std::size_t buffered = 0;
+    std::vector<std::byte> first_page;
 
-    auto append_bytes = [&](const void* src, std::size_t len) noexcept -> bool {
+    auto append_bytes = [&](const void* src, std::size_t len) -> bool {
         const auto* p = static_cast<const std::byte*>(src);
         while (len > 0) {
             const std::size_t take = std::min(len, slab.size() - buffered);
@@ -599,6 +732,9 @@ bool write_atomic_stream(const std::filesystem::path& file_path, const FileHeade
             p += take;
             len -= take;
             if (buffered == slab.size()) {
+                if (file_off == 0) {
+                    first_page.assign(slab.data(), slab.data() + k_direct_align_bytes);
+                }
                 if (!guard.writer.write_at(slab.data(), slab.size(), file_off)) return false;
                 guard.writer.advise_chunk(file_off, slab.size());
                 file_off += slab.size();
@@ -608,7 +744,9 @@ bool write_atomic_stream(const std::filesystem::path& file_path, const FileHeade
         return true;
     };
 
-    const auto raw_hdr = encode_header(hdr);
+    auto raw_hdr = encode_header(hdr);
+    hdr.meta_checksum = compute_meta_checksum(raw_hdr.data(), entry);
+    write_le<uint64_t>(raw_hdr.data() + 80, hdr.meta_checksum);
     if (!append_bytes(raw_hdr.data(), raw_hdr.size())) return false;
     if (!entry.tokens.empty() &&
         !append_bytes(entry.tokens.data(), entry.tokens.size() * sizeof(int32_t))) {
@@ -620,17 +758,29 @@ bool write_atomic_stream(const std::filesystem::path& file_path, const FileHeade
         return false;
     }
 
+    Checksum64 payload_cs{};
     for (std::size_t remaining = payload_bytes; remaining > 0;) {
         const std::span<const std::byte> chunk = produce();
         if (chunk.empty()) return false;
         if (chunk.size() > remaining) {
             throw std::invalid_argument("tier::disk::put_stream: chunk exceeds payload_bytes");
         }
+        payload_cs.update(chunk.data(), chunk.size());
         if (!append_bytes(chunk.data(), chunk.size())) return false;
         remaining -= chunk.size();
     }
 
-    if (!flush_final_slab(guard.writer, slab, buffered, file_off)) return false;
+    const uint64_t final_payload_cs = payload_cs.finish();
+    if (file_off == 0) {
+        write_le<uint64_t>(slab.data() + 88, final_payload_cs);
+        if (!flush_final_slab(guard.writer, slab, buffered, file_off)) return false;
+    } else {
+        if (!flush_final_slab(guard.writer, slab, buffered, file_off)) return false;
+        std::memcpy(slab.data(), first_page.data(), k_direct_align_bytes);
+        write_le<uint64_t>(slab.data() + 88, final_payload_cs);
+        if (!guard.writer.write_at(slab.data(), k_direct_align_bytes, 0)) return false;
+        guard.writer.advise_chunk(0, k_direct_align_bytes);
+    }
     if (file_off != total_file_bytes || !guard.writer.sync_and_close()) return false;
 
     try {
@@ -639,6 +789,7 @@ bool write_atomic_stream(const std::filesystem::path& file_path, const FileHeade
         return false;
     }
     guard.committed = true;
+    out_payload_checksum = final_payload_cs;
     return true;
 }
 
@@ -715,7 +866,7 @@ class DiskStore final : public Store {
     }
 
     std::optional<uint64_t> park_stream(Entry entry, std::size_t payload_bytes,
-                                        const ProduceChunkFn& produce) {
+                                        const ProduceChunkFn& produce, uint64_t protected_id = 0) {
         std::lock_guard lock(mu_);
         if (entry.tokens.size() > k_max_tokens ||
             entry.drafter_context.size() > k_max_drafter_context) {
@@ -769,23 +920,20 @@ class DiskStore final : public Store {
             }
         }
 
+        const std::size_t remaining_bytes = budget_bytes_ - payload_bytes;
         const std::filesystem::path target = entry_path(entry.tokens);
-        for (std::size_t i = slots_.size(); i > 0; --i) {
-            const std::size_t idx = i - 1;
-            const auto& existing_tokens = slots_[idx].meta->entry.tokens;
-            const bool is_exact = existing_tokens == entry.tokens;
-            const bool is_strict_prefix =
-                existing_tokens.size() < entry.tokens.size() &&
-                std::equal(existing_tokens.begin(), existing_tokens.end(), entry.tokens.begin());
-            const bool same_path = slots_[idx].file_path == target;
-            if (is_exact || is_strict_prefix || same_path) {
-                erase_at_locked(idx, !same_path);
+        if (protected_id != 0) {
+            for (const Slot& s : slots_) {
+                if (s.id != protected_id) continue;
+                if (s.meta->entry.tokens == entry.tokens) return s.id;
+                if (s.file_path == target) return std::nullopt;
+                if (s.meta->payload_bytes > remaining_bytes) return std::nullopt;
+                break;
             }
         }
 
-        while (payload_bytes > budget_bytes_ - used_bytes_) {
-            if (!evict_lru_locked()) return std::nullopt;
-        }
+        const auto plan = plan_admission_locked(entry, target, remaining_bytes, protected_id);
+        if (!plan.has_value()) return std::nullopt;
 
         const uint64_t tick = ++clock_;
         FileHeader hdr{};
@@ -795,11 +943,13 @@ class DiskStore final : public Store {
         hdr.payload_bytes = static_cast<uint64_t>(payload_bytes);
         hdr.last_used_tick = tick;
 
+        uint64_t payload_checksum = 0;
         if (!write_atomic_stream(target, hdr, entry, payload_bytes, produce,
-                                 ensure_io_buf_locked())) {
+                                 ensure_io_buf_locked(), payload_checksum)) {
             return std::nullopt;
         }
 
+        commit_victims_locked(*plan);
         const uint64_t payload_offset = k_header_bytes + entry.tokens.size() * sizeof(int32_t) +
                                         entry.drafter_context.size() * sizeof(int32_t);
         const uint64_t total_file_bytes = payload_offset + payload_bytes;
@@ -810,8 +960,16 @@ class DiskStore final : public Store {
             payload_bytes,
             Location::disk,
         });
-        slots_.push_back(
-            Slot{id, target, payload_offset, tick, std::chrono::steady_clock::now(), std::move(m)});
+        Slot next{id, target, payload_offset, payload_checksum, tick,
+                  std::chrono::steady_clock::now(), std::move(m)};
+        const auto replaced = std::find_if(slots_.begin(), slots_.end(),
+                                           [&](const Slot& s) { return s.file_path == target; });
+        if (replaced != slots_.end()) {
+            used_bytes_ -= replaced->meta->payload_bytes;
+            *replaced = std::move(next);
+        } else {
+            slots_.push_back(std::move(next));
+        }
         used_bytes_ += payload_bytes;
         bytes_written_ += total_file_bytes;
         ++park_ops_;
@@ -829,10 +987,12 @@ class DiskStore final : public Store {
         }
 
         std::size_t delivered = 0;
+        Checksum64 payload_cs{};
         const ReadStatus st = read_payload_stream(
             it->file_path, it->payload_offset_bytes, expected_bytes, ensure_io_buf_locked(),
             [&](std::span<const std::byte> chunk) {
                 if (!chunk.empty()) {
+                    payload_cs.update(chunk.data(), chunk.size());
                     consume(chunk);
                     delivered += chunk.size();
                 }
@@ -841,7 +1001,8 @@ class DiskStore final : public Store {
             erase_at_locked(static_cast<std::size_t>(it - slots_.begin()), false);
             return false;
         }
-        if (st != ReadStatus::ok || delivered != expected_bytes) {
+        if (st != ReadStatus::ok || delivered != expected_bytes ||
+            payload_cs.finish() != it->payload_checksum) {
             erase_at_locked(static_cast<std::size_t>(it - slots_.begin()), true);
             return false;
         }
@@ -860,12 +1021,20 @@ class DiskStore final : public Store {
     }
 
     std::optional<uint64_t> park_bytes(Entry entry, std::span<const std::byte> blob) override {
+        return park_bytes_protected(std::move(entry), blob, 0);
+    }
+
+    std::optional<uint64_t> park_bytes_protected(Entry entry, std::span<const std::byte> blob,
+                                                 uint64_t protected_id) override {
         bool sent = false;
-        return park_stream(std::move(entry), blob.size(), [&]() -> std::span<const std::byte> {
-            if (sent) return {};
-            sent = true;
-            return blob;
-        });
+        return park_stream(
+            std::move(entry), blob.size(),
+            [&]() -> std::span<const std::byte> {
+                if (sent) return {};
+                sent = true;
+                return blob;
+            },
+            protected_id);
     }
 
     bool restore_bytes(uint64_t id, std::span<std::byte> out_blob) override {
@@ -924,6 +1093,7 @@ class DiskStore final : public Store {
         uint64_t id = 0;
         std::filesystem::path file_path;
         uint64_t payload_offset_bytes = 0;
+        uint64_t payload_checksum = 0;
         uint64_t last_used_tick = 0;
         std::chrono::steady_clock::time_point last_mtime_touch{};
         std::shared_ptr<const Meta> meta;
@@ -932,10 +1102,17 @@ class DiskStore final : public Store {
     struct LoadedEntry {
         std::filesystem::path file_path;
         uint64_t payload_offset_bytes = 0;
+        uint64_t payload_checksum = 0;
         std::size_t payload_bytes = 0;
         uint64_t header_tick = 0;
         int64_t mtime_ticks = 0;
         Entry entry;
+    };
+
+    struct AdmissionPlan {
+        std::vector<uint64_t> victim_ids;
+        std::size_t replaced_bytes = 0;
+        bool evicted_lru = false;
     };
 
     os::AlignedBuffer& ensure_io_buf_locked() {
@@ -946,6 +1123,65 @@ class DiskStore final : public Store {
     std::filesystem::path entry_path(std::span<const int32_t> tokens) const {
         return dir_ / (os::hex_u64(fingerprint_.model_hash) + "_" +
                        os::hex_u64(hash_tokens(tokens)) + ".kv");
+    }
+
+    std::optional<AdmissionPlan> plan_admission_locked(const Entry& entry,
+                                                       const std::filesystem::path& target,
+                                                       std::size_t remaining_bytes,
+                                                       uint64_t protected_id) const {
+        AdmissionPlan plan{};
+        std::vector<bool> planned(slots_.size(), false);
+        std::size_t freed_bytes = 0;
+        for (std::size_t i = 0; i < slots_.size(); ++i) {
+            const Slot& s = slots_[i];
+            if (s.id == protected_id) continue;
+            if (s.file_path == target) {
+                plan.replaced_bytes = s.meta->payload_bytes;
+                continue;
+            }
+            const auto& existing_tokens = s.meta->entry.tokens;
+            const bool is_exact = existing_tokens == entry.tokens;
+            const bool is_strict_prefix =
+                existing_tokens.size() < entry.tokens.size() &&
+                std::equal(existing_tokens.begin(), existing_tokens.end(), entry.tokens.begin());
+            if (is_exact || is_strict_prefix) {
+                planned[i] = true;
+                plan.victim_ids.push_back(s.id);
+                freed_bytes += s.meta->payload_bytes;
+            }
+        }
+        while (used_bytes_ - plan.replaced_bytes - freed_bytes > remaining_bytes) {
+            std::size_t best = slots_.size();
+            for (std::size_t i = 0; i < slots_.size(); ++i) {
+                if (planned[i] || slots_[i].id == protected_id || slots_[i].file_path == target) {
+                    continue;
+                }
+                if (best == slots_.size() ||
+                    slots_[i].last_used_tick < slots_[best].last_used_tick) {
+                    best = i;
+                }
+            }
+            if (best == slots_.size()) return std::nullopt;
+            planned[best] = true;
+            plan.victim_ids.push_back(slots_[best].id);
+            freed_bytes += slots_[best].meta->payload_bytes;
+            plan.evicted_lru = true;
+        }
+        return plan;
+    }
+
+    void commit_victims_locked(const AdmissionPlan& plan) {
+        for (uint64_t vid : plan.victim_ids) {
+            for (std::size_t i = 0; i < slots_.size(); ++i) {
+                if (slots_[i].id == vid) {
+                    erase_at_locked(i, true);
+                    break;
+                }
+            }
+        }
+        if (plan.evicted_lru) {
+            perf::state().note("tier_disk_lru_evict", "disk KV parking evicted LRU conversation");
+        }
     }
 
     void erase_at_locked(std::size_t idx, bool unlink_file) {
@@ -970,62 +1206,80 @@ class DiskStore final : public Store {
         return true;
     }
 
-    std::optional<LoadedEntry> inspect_file(const std::filesystem::path& p) const {
+    std::pair<InspectStatus, std::optional<LoadedEntry>> inspect_file(
+        const std::filesystem::path& p) const {
         std::error_code ec;
         const uint64_t file_bytes = std::filesystem::file_size(p, ec);
-        if (ec || file_bytes < k_header_bytes) return std::nullopt;
+        if (ec) return {InspectStatus::foreign, std::nullopt};
+        if (file_bytes < k_header_bytes) return {InspectStatus::corrupt, std::nullopt};
 
         std::ifstream in(p, std::ios::binary);
-        if (!in.is_open()) return std::nullopt;
+        if (!in.is_open()) return {InspectStatus::foreign, std::nullopt};
 
         std::array<std::byte, k_header_bytes> raw_hdr{};
         in.read(reinterpret_cast<char*>(raw_hdr.data()),
                 static_cast<std::streamsize>(raw_hdr.size()));
-        if (!in.good()) return std::nullopt;
+        if (!in.good()) return {InspectStatus::corrupt, std::nullopt};
 
-        const auto hdr = decode_header(raw_hdr);
-        if (!hdr.has_value() || hdr->fingerprint != fingerprint_) return std::nullopt;
-        if (hdr->token_count > k_max_tokens ||
-            hdr->drafter_context_count > k_max_drafter_context) {
-            return std::nullopt;
+        const DecodedHeader decoded = decode_header(raw_hdr);
+        if (decoded.status == HeaderStatus::newer_version) {
+            return {InspectStatus::foreign, std::nullopt};
+        }
+        if (decoded.status != HeaderStatus::ok) {
+            return {InspectStatus::corrupt, std::nullopt};
+        }
+        const FileHeader& hdr = decoded.header;
+        if (hdr.token_count > k_max_tokens ||
+            hdr.drafter_context_count > k_max_drafter_context) {
+            return {InspectStatus::corrupt, std::nullopt};
         }
 
-        const uint64_t tok_bytes = hdr->token_count * sizeof(int32_t);
-        const uint64_t draft_bytes = hdr->drafter_context_count * sizeof(int32_t);
+        const uint64_t tok_bytes = hdr.token_count * sizeof(int32_t);
+        const uint64_t draft_bytes = hdr.drafter_context_count * sizeof(int32_t);
         const uint64_t payload_offset = k_header_bytes + tok_bytes + draft_bytes;
-        if (payload_offset > file_bytes || hdr->payload_bytes != file_bytes - payload_offset) {
-            return std::nullopt;
+        if (payload_offset > file_bytes || hdr.payload_bytes != file_bytes - payload_offset) {
+            return {InspectStatus::corrupt, std::nullopt};
         }
-        if (hdr->payload_bytes >
+        if (hdr.payload_bytes >
             static_cast<uint64_t>(std::numeric_limits<std::size_t>::max())) {
-            return std::nullopt;
+            return {InspectStatus::corrupt, std::nullopt};
         }
 
         Entry entry{};
-        entry.tokens.resize(static_cast<std::size_t>(hdr->token_count));
+        entry.tokens.resize(static_cast<std::size_t>(hdr.token_count));
         if (tok_bytes > 0) {
             in.read(reinterpret_cast<char*>(entry.tokens.data()),
                     static_cast<std::streamsize>(tok_bytes));
-            if (!in.good()) return std::nullopt;
+            if (!in.good()) return {InspectStatus::corrupt, std::nullopt};
         }
-        entry.drafter_context.resize(static_cast<std::size_t>(hdr->drafter_context_count));
+        entry.drafter_context.resize(static_cast<std::size_t>(hdr.drafter_context_count));
         if (draft_bytes > 0) {
             in.read(reinterpret_cast<char*>(entry.drafter_context.data()),
                     static_cast<std::streamsize>(draft_bytes));
-            if (!in.good()) return std::nullopt;
+            if (!in.good()) return {InspectStatus::corrupt, std::nullopt};
+        }
+        if (compute_meta_checksum(raw_hdr.data(), entry) != hdr.meta_checksum) {
+            return {InspectStatus::corrupt, std::nullopt};
+        }
+        if (hdr.fingerprint != fingerprint_) {
+            return {InspectStatus::foreign, std::nullopt};
         }
 
         const auto mtime = std::filesystem::last_write_time(p, ec);
         const int64_t mtime_ticks =
             ec ? 0 : static_cast<int64_t>(mtime.time_since_epoch().count());
 
-        return LoadedEntry{
-            p,
-            payload_offset,
-            static_cast<std::size_t>(hdr->payload_bytes),
-            hdr->last_used_tick,
-            mtime_ticks,
-            std::move(entry),
+        return {
+            InspectStatus::ok,
+            LoadedEntry{
+                p,
+                payload_offset,
+                hdr.payload_checksum,
+                static_cast<std::size_t>(hdr.payload_bytes),
+                hdr.last_used_tick,
+                mtime_ticks,
+                std::move(entry),
+            },
         };
     }
 
@@ -1041,7 +1295,15 @@ class DiskStore final : public Store {
                 continue;
             }
             if (p.extension() != ".kv") continue;
-            if (auto item = inspect_file(p)) found.push_back(std::move(*item));
+            auto [status, item] = inspect_file(p);
+            if (status == InspectStatus::corrupt) {
+                std::error_code rm_ec;
+                std::filesystem::remove(p, rm_ec);
+                continue;
+            }
+            if (status == InspectStatus::ok && item.has_value()) {
+                found.push_back(std::move(*item));
+            }
         }
 
         std::sort(found.begin(), found.end(), [](const LoadedEntry& a, const LoadedEntry& b) {
@@ -1061,8 +1323,8 @@ class DiskStore final : public Store {
                 Location::disk,
             });
             used_bytes_ += item.payload_bytes;
-            slots_.push_back(Slot{id, std::move(item.file_path), item.payload_offset_bytes, tick,
-                                  scan_now, std::move(m)});
+            slots_.push_back(Slot{id, std::move(item.file_path), item.payload_offset_bytes,
+                                  item.payload_checksum, tick, scan_now, std::move(m)});
         }
 
         while (used_bytes_ > budget_bytes_) {
@@ -1105,25 +1367,33 @@ std::unique_ptr<Store> open(const std::filesystem::path& dir, std::size_t budget
                                        min_park_tokens);
 }
 
-std::optional<uint64_t> put(Store& store, Entry entry, std::span<const std::byte> blob) {
+std::optional<uint64_t> put(Store& store, Entry entry, std::span<const std::byte> blob,
+                            uint64_t protected_id) {
+    if (protected_id != 0) {
+        return store.park_bytes_protected(std::move(entry), blob, protected_id);
+    }
     return store.park_bytes(std::move(entry), blob);
 }
 
 std::optional<uint64_t> put_spans(Store& store, Entry entry,
-                                  std::span<const std::span<const std::byte>> spans) {
+                                  std::span<const std::span<const std::byte>> spans,
+                                  uint64_t protected_id) {
     const std::size_t total = sum_span_bytes(spans, "tier::disk::put_spans");
     std::size_t idx = 0;
-    return put_stream(store, std::move(entry), total, [&]() -> std::span<const std::byte> {
-        while (idx < spans.size() && spans[idx].empty()) ++idx;
-        if (idx >= spans.size()) return {};
-        return spans[idx++];
-    });
+    return put_stream(
+        store, std::move(entry), total,
+        [&]() -> std::span<const std::byte> {
+            while (idx < spans.size() && spans[idx].empty()) ++idx;
+            if (idx >= spans.size()) return {};
+            return spans[idx++];
+        },
+        protected_id);
 }
 
 std::optional<uint64_t> put_stream(Store& store, Entry entry, std::size_t payload_bytes,
-                                   const ProduceChunkFn& produce) {
+                                   const ProduceChunkFn& produce, uint64_t protected_id) {
     return require_disk_store(store, "tier::disk::put_stream")
-        .park_stream(std::move(entry), payload_bytes, produce);
+        .park_stream(std::move(entry), payload_bytes, produce, protected_id);
 }
 
 bool get(Store& store, uint64_t id, std::span<std::byte> out_blob) {

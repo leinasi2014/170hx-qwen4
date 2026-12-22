@@ -4,12 +4,19 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
 #include <vector>
 
 namespace seppia::tier {
+
+inline constexpr uint64_t k_spill_id_bit = uint64_t{1} << 63;
+
+constexpr bool is_spill_id(uint64_t id) noexcept { return (id & k_spill_id_bit) != 0; }
+constexpr uint64_t wrap_spill_id(uint64_t id) noexcept { return id | k_spill_id_bit; }
+constexpr uint64_t unwrap_spill_id(uint64_t id) noexcept { return id & ~k_spill_id_bit; }
 
 struct SlabAllocation {
     uint64_t id = 0;
@@ -33,13 +40,15 @@ class Slab {
     explicit Slab(std::size_t budget_bytes, std::size_t align_bytes = 256);
 
     std::optional<SlabAllocation> alloc(Entry& entry, std::size_t payload_bytes,
-                                        std::vector<SlabEvicted>* evicted_out = nullptr);
+                                        std::vector<SlabEvicted>* evicted_out = nullptr,
+                                        uint64_t protected_id = 0);
     std::optional<SlabAllocation> alloc(Entry&& entry, std::size_t payload_bytes,
-                                        std::vector<SlabEvicted>* evicted_out = nullptr) {
-        return alloc(entry, payload_bytes, evicted_out);
+                                        std::vector<SlabEvicted>* evicted_out = nullptr,
+                                        uint64_t protected_id = 0) {
+        return alloc(entry, payload_bytes, evicted_out, protected_id);
     }
     std::optional<SlabEvicted> free(uint64_t id);
-    std::optional<SlabEvicted> evict_lru();
+    std::optional<SlabEvicted> evict_lru(uint64_t protected_id = 0);
     std::vector<SlabEvicted> clear();
 
     std::optional<PrefixMatch> find_prefix(std::span<const int32_t> prompt, int min_tokens) const;
@@ -78,4 +87,59 @@ class Slab {
     std::vector<Slot> slots_;
 };
 
-}  // namespace seppia::tier
+enum class PromoteStatus : uint8_t {
+    promoted,
+    too_large,
+    failed,
+};
+
+struct PromoteResult {
+    PromoteStatus status = PromoteStatus::failed;
+    std::optional<SlabAllocation> alloc;
+};
+
+class TieredSlab {
+  public:
+    using DrainEventFn = std::function<void(uint64_t)>;
+
+    TieredSlab(std::size_t budget_bytes, std::unique_ptr<Store> spill_tier,
+               std::size_t align_bytes = 256);
+
+    Kind kind() const noexcept { return spill_tier_ ? Kind::host_and_disk : Kind::host_ram; }
+    std::optional<PrefixMatch> find_prefix(std::span<const int32_t> prompt, int min_tokens) const;
+    std::shared_ptr<const Meta> meta(uint64_t id) const;
+
+    std::optional<SlabAllocation> reserve_for_park(Entry& entry, std::size_t payload_bytes,
+                                                   const std::byte* backing, uint64_t protected_id,
+                                                   const DrainEventFn& drain_event = {});
+
+    std::optional<uint64_t> park_bytes(Entry entry, std::span<const std::byte> blob,
+                                       std::byte* backing, uint64_t protected_id = 0,
+                                       const DrainEventFn& drain_event = {});
+
+    PromoteResult promote_disk_entry(uint64_t disk_id, std::size_t expected_bytes,
+                                     std::byte* backing, const char* mismatch_msg,
+                                     const DrainEventFn& drain_event = {});
+
+    bool restore_bytes(uint64_t id, std::span<std::byte> out_blob, std::byte* backing,
+                       const DrainEventFn& drain_event = {});
+
+    void drain_and_spill(std::span<const SlabEvicted> evicted, const std::byte* backing,
+                         uint64_t disk_protected = 0, const DrainEventFn& drain_event = {});
+
+    Slab& slab() noexcept { return slab_; }
+    const Slab& slab() const noexcept { return slab_; }
+    Store* spill_tier() noexcept { return spill_tier_.get(); }
+    const Store* spill_tier() const noexcept { return spill_tier_.get(); }
+
+    void note_skipped_park() noexcept { slab_.note_skipped_park(); }
+    void remove(uint64_t id, const DrainEventFn& drain_event = {});
+    void clear();
+    Stats stats() const;
+
+  private:
+    Slab slab_;
+    std::unique_ptr<Store> spill_tier_;
+};
+
+}

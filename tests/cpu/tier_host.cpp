@@ -226,7 +226,7 @@ void test_disk_multispan_awkward_sizes() {
 
         const Entry entry = make_entry({100, 200, 300, static_cast<int32_t>(400 + idx)}, {});
         const uint64_t expected_file_bytes =
-            80ULL + entry.tokens.size() * sizeof(int32_t) +
+            disk::k_header_bytes + entry.tokens.size() * sizeof(int32_t) +
             entry.drafter_context.size() * sizeof(int32_t) + payload_sz;
 
         {
@@ -301,8 +301,8 @@ void test_disk_corruption_rejection_and_lru() {
         std::filesystem::path p3;
         for (const auto& p : list_kv_files(tmp.path())) {
             const auto sz = std::filesystem::file_size(p);
-            if (sz == 80 + 3 * sizeof(int32_t) + b1.size()) p1 = p;
-            if (sz == 80 + 3 * sizeof(int32_t) + b3.size()) p3 = p;
+            if (sz == disk::k_header_bytes + 3 * sizeof(int32_t) + b1.size()) p1 = p;
+            if (sz == disk::k_header_bytes + 3 * sizeof(int32_t) + b3.size()) p3 = p;
         }
         SEPPIA_TEST_CHECK(!p1.empty() && !p3.empty());
 
@@ -499,11 +499,182 @@ void test_aligned_buffer_and_inward_evict_cache() {
     }
 }
 
-}  // namespace
+void test_slab_protected_id_and_tiered_spill_promotion() {
+    using namespace seppia::tier;
+
+    {
+        Slab prot_slab(1024, 256);
+        const auto s1 = prot_slab.alloc(make_entry({1, 2}), 256);
+        const auto s2 = prot_slab.alloc(make_entry({3, 4}), 256);
+        const auto s3 = prot_slab.alloc(make_entry({5, 6}), 256);
+        SEPPIA_TEST_CHECK(s1.has_value() && s2.has_value() && s3.has_value());
+
+        std::vector<SlabEvicted> ev;
+        const auto s4 = prot_slab.alloc(make_entry({7, 8}), 512, &ev, s1->id);
+        SEPPIA_TEST_CHECK(s4.has_value());
+        SEPPIA_TEST_CHECK(prot_slab.meta(s1->id) != nullptr);
+        SEPPIA_TEST_CHECK(prot_slab.meta(s2->id) == nullptr);
+
+        ev.clear();
+        const auto sup = prot_slab.alloc(make_entry({1, 2, 3, 4}), 256, &ev, s1->id);
+        SEPPIA_TEST_CHECK(sup.has_value());
+        SEPPIA_TEST_CHECK(prot_slab.meta(s1->id) != nullptr);
+
+        Slab frag_slab(1024, 256);
+        const auto f1 = frag_slab.alloc(make_entry({10, 11}), 256);
+        const auto f2 = frag_slab.alloc(make_entry({20, 21}), 256);
+        const auto f3 = frag_slab.alloc(make_entry({30, 31}), 256);
+        SEPPIA_TEST_CHECK(f1.has_value() && f2.has_value() && f3.has_value());
+        ev.clear();
+        const auto too_wide = frag_slab.alloc(make_entry({40, 41}), 768, &ev, f2->id);
+        SEPPIA_TEST_CHECK(!too_wide.has_value());
+        SEPPIA_TEST_CHECK(ev.empty());
+        SEPPIA_TEST_CHECK(frag_slab.meta(f1->id) != nullptr);
+        SEPPIA_TEST_CHECK(frag_slab.meta(f2->id) != nullptr);
+        SEPPIA_TEST_CHECK(frag_slab.meta(f3->id) != nullptr);
+    }
+
+    {
+        seppia::test::TempDir tmp("tiered_slab_contract");
+        const Fingerprint fp = make_fp(0x55aa66bb77cc88ddULL);
+        auto disk_store = disk::open(tmp.path(), 4096, fp);
+        std::vector<std::byte> backing(1024, std::byte{0});
+        TieredSlab tier(1024, std::move(disk_store), 256);
+
+        std::vector<std::byte> b1(256), b2(256), b3(256), b4(512), b_frag(768);
+        fill_pattern(b1, 1);
+        fill_pattern(b2, 2);
+        fill_pattern(b3, 3);
+        fill_pattern(b4, 4);
+        fill_pattern(b_frag, 5);
+
+        const auto id1 = tier.park_bytes(make_entry({1, 2}), b1, backing.data());
+        const auto id2 = tier.park_bytes(make_entry({3, 4}), b2, backing.data());
+        const auto id3 = tier.park_bytes(make_entry({5, 6}), b3, backing.data());
+        SEPPIA_TEST_CHECK(id1.has_value() && id2.has_value() && id3.has_value());
+        SEPPIA_TEST_CHECK(!is_spill_id(*id1) && !is_spill_id(*id2) && !is_spill_id(*id3));
+
+        std::vector<uint64_t> drained_ids;
+        auto drain_cb = [&](uint64_t ev_id) { drained_ids.push_back(ev_id); };
+
+        const auto id4 = tier.park_bytes(make_entry({7, 8}), b4, backing.data(), *id1, drain_cb);
+        SEPPIA_TEST_CHECK(id4.has_value() && !is_spill_id(*id4));
+        SEPPIA_TEST_CHECK(tier.meta(*id1) != nullptr);
+        SEPPIA_TEST_CHECK(!drained_ids.empty());
+        SEPPIA_TEST_CHECK(std::find(drained_ids.begin(), drained_ids.end(), *id2) !=
+                          drained_ids.end());
+
+        std::vector<std::byte> out1(b1.size());
+        SEPPIA_TEST_CHECK(tier.restore_bytes(*id1, out1, backing.data()));
+        SEPPIA_TEST_CHECK(out1 == b1);
+
+        const std::vector<int32_t> q2 = {3, 4, 99};
+        const auto disk_hit = tier.find_prefix(q2, 2);
+        SEPPIA_TEST_CHECK(disk_hit.has_value());
+        SEPPIA_TEST_CHECK(disk_hit->resident == Location::disk);
+        SEPPIA_TEST_CHECK(is_spill_id(disk_hit->id));
+
+        std::vector<std::byte> out2(b2.size());
+        SEPPIA_TEST_CHECK(tier.restore_bytes(disk_hit->id, out2, backing.data()));
+        SEPPIA_TEST_CHECK(out2 == b2);
+
+        const auto promoted_hit = tier.find_prefix(q2, 2);
+        SEPPIA_TEST_CHECK(promoted_hit.has_value());
+        SEPPIA_TEST_CHECK(promoted_hit->resident == Location::host_ram);
+        SEPPIA_TEST_CHECK(!is_spill_id(promoted_hit->id));
+
+        const auto id_frag =
+            tier.park_bytes(make_entry({9, 10}), b_frag, backing.data(), *id4, drain_cb);
+        SEPPIA_TEST_CHECK(id_frag.has_value());
+        SEPPIA_TEST_CHECK(is_spill_id(*id_frag));
+        SEPPIA_TEST_CHECK(tier.meta(*id4) != nullptr);
+        std::vector<std::byte> out_frag(b_frag.size());
+        SEPPIA_TEST_CHECK(tier.restore_bytes(*id_frag, out_frag, backing.data()));
+        SEPPIA_TEST_CHECK(out_frag == b_frag);
+    }
+
+    {
+        seppia::test::TempDir tmp("tiered_slab_failed_alloc_spill");
+        const Fingerprint fp = make_fp(0x1122aabb3344ccddULL);
+        auto disk_store = disk::open(tmp.path(), 512, fp);
+        std::vector<std::byte> backing(512, std::byte{0});
+        TieredSlab tier(512, std::move(disk_store), 256);
+
+        std::vector<std::byte> b_hot(256), b_cold(256), b_oversize(1024);
+        fill_pattern(b_hot, 71);
+        fill_pattern(b_cold, 72);
+        fill_pattern(b_oversize, 73);
+
+        const auto id_cold = tier.park_bytes(make_entry({10, 11}), b_cold, backing.data());
+        const auto id_hot = tier.park_bytes(make_entry({20, 21}), b_hot, backing.data());
+        SEPPIA_TEST_CHECK(id_cold.has_value() && id_hot.has_value());
+
+        const auto manual_ev = tier.slab().evict_lru(*id_hot);
+        SEPPIA_TEST_CHECK(manual_ev.has_value() && manual_ev->id == *id_cold);
+        std::vector<SlabEvicted> evicted_vec{*manual_ev};
+        std::vector<uint64_t> drained;
+        tier.drain_and_spill(evicted_vec, backing.data(), 0,
+                             [&](uint64_t ev_id) { drained.push_back(ev_id); });
+        SEPPIA_TEST_EQ(drained.size(), std::size_t{1});
+        SEPPIA_TEST_EQ(drained[0], *id_cold);
+
+        const std::vector<int32_t> q_cold = {10, 11, 12};
+        const auto hit_disk = tier.find_prefix(q_cold, 2);
+        SEPPIA_TEST_CHECK(hit_disk.has_value() && hit_disk->resident == Location::disk);
+
+        Entry big_entry = make_entry({30, 31});
+        const auto failed_reserve =
+            tier.reserve_for_park(big_entry, b_oversize.size(), backing.data(), hit_disk->id);
+        SEPPIA_TEST_CHECK(!failed_reserve.has_value());
+        SEPPIA_TEST_EQ(big_entry.tokens.size(), std::size_t{2});
+
+        const auto files = list_kv_files(tmp.path());
+        SEPPIA_TEST_EQ(files.size(), std::size_t{1});
+        {
+            std::fstream f(files[0], std::ios::in | std::ios::out | std::ios::binary);
+            f.seekg(0, std::ios::end);
+            const auto sz = f.tellg();
+            SEPPIA_TEST_CHECK(sz > 0);
+            char c = 0;
+            f.seekg(sz - std::streamoff{1});
+            f.read(&c, 1);
+            c ^= 0x01;
+            f.seekp(sz - std::streamoff{1});
+            f.write(&c, 1);
+        }
+
+        const int slots_before = tier.slab().usage().slots_used;
+        std::vector<std::byte> corrupt_out(b_cold.size());
+        SEPPIA_TEST_CHECK(!tier.restore_bytes(hit_disk->id, corrupt_out, backing.data()));
+        SEPPIA_TEST_EQ(tier.slab().usage().slots_used, slots_before);
+        SEPPIA_TEST_EQ(list_kv_files(tmp.path()).size(), std::size_t{0});
+    }
+
+    {
+        seppia::test::TempDir tmp("tiered_slab_disk_too_large_promote");
+        const Fingerprint fp = make_fp(0x445566778899aabbULL);
+        auto disk_store = disk::open(tmp.path(), 4096, fp);
+        std::vector<std::byte> backing(512, std::byte{0});
+        TieredSlab tier(512, std::move(disk_store), 256);
+
+        std::vector<std::byte> b_large(768);
+        fill_pattern(b_large, 91);
+        const auto disk_id = tier.park_bytes(make_entry({50, 51, 52}), b_large, backing.data());
+        SEPPIA_TEST_CHECK(disk_id.has_value() && is_spill_id(*disk_id));
+
+        std::vector<std::byte> out_large(b_large.size());
+        SEPPIA_TEST_CHECK(tier.restore_bytes(*disk_id, out_large, backing.data()));
+        SEPPIA_TEST_CHECK(out_large == b_large);
+        SEPPIA_TEST_EQ(tier.slab().usage().slots_used, 0);
+    }
+}
+
+}
 
 int main() {
     return seppia::test::run("tier_host", [] {
         test_slab_and_basic_spill();
+        test_slab_protected_id_and_tiered_spill_promotion();
         test_disk_multispan_awkward_sizes();
         test_disk_corruption_rejection_and_lru();
         test_aligned_buffer_and_inward_evict_cache();

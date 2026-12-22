@@ -56,6 +56,37 @@ struct SrpfKey {
     auto operator<=>(const SrpfKey&) const noexcept = default;
 };
 
+void park_checkpoint_if_dirty(tier::Store* store, models::ModelRuntime& runtime,
+                              draft::Drafter* drafter, int min_park_tokens, int slot,
+                              bool has_checkpoint, bool& checkpoint_dirty,
+                              std::span<const int32_t> checkpoint_ids, uint64_t protected_id) {
+    if (store == nullptr || !has_checkpoint) return;
+    const int n = static_cast<int>(checkpoint_ids.size());
+    if (n < min_park_tokens || !checkpoint_dirty) {
+        store->note_skipped_park();
+        return;
+    }
+
+    tier::Entry entry;
+    entry.tokens.assign(checkpoint_ids.begin(), checkpoint_ids.end());
+    if (drafter != nullptr) {
+        const std::span<const int32_t> ctx = drafter->context_tokens_slot(slot);
+        entry.drafter_context.assign(ctx.begin(), ctx.end());
+    }
+
+    std::vector<ConstDeviceSpan> src = runtime.slot_checkpoint_read_spans(slot, n);
+    if (drafter != nullptr) {
+        const std::vector<ConstDeviceSpan> draft_spans = drafter->checkpoint_read_spans_slot(slot);
+        src.insert(src.end(), draft_spans.begin(), draft_spans.end());
+    }
+    if (protected_id != 0) {
+        (void)store->park_protected(std::move(entry), src, runtime.stream(), protected_id);
+    } else {
+        (void)store->park(std::move(entry), src, runtime.stream());
+    }
+    checkpoint_dirty = false;
+}
+
 }
 
 int shared_fork_prefix_tokens(std::span<const int32_t> a, std::span<const int32_t> b) noexcept {
@@ -362,27 +393,8 @@ std::span<const int32_t> SlotPool::slot_checkpoint_tokens(int slot) const {
 
 void SlotPool::park_slot_if_dirty(int slot) {
     SlotEntry& s = slots_[static_cast<std::size_t>(slot)];
-    if (store_ == nullptr || !s.has_checkpoint) return;
-    const int n = static_cast<int>(s.checkpoint_ids.size());
-    if (n < min_park_tokens_ || !s.checkpoint_dirty) {
-        store_->note_skipped_park();
-        return;
-    }
-
-    tier::Entry entry;
-    entry.tokens = s.checkpoint_ids;
-    if (drafter_ != nullptr) {
-        const std::span<const int32_t> ctx = drafter_->context_tokens_slot(slot);
-        entry.drafter_context.assign(ctx.begin(), ctx.end());
-    }
-
-    std::vector<ConstDeviceSpan> src = runtime_.slot_checkpoint_read_spans(slot, n);
-    if (drafter_ != nullptr) {
-        const std::vector<ConstDeviceSpan> draft_spans = drafter_->checkpoint_read_spans_slot(slot);
-        src.insert(src.end(), draft_spans.begin(), draft_spans.end());
-    }
-    (void)store_->park(std::move(entry), src, runtime_.stream());
-    s.checkpoint_dirty = false;
+    park_checkpoint_if_dirty(store_, runtime_, drafter_, min_park_tokens_, slot, s.has_checkpoint,
+                             s.checkpoint_dirty, s.checkpoint_ids, 0);
 }
 
 void SlotPool::reset_slot_cold(int slot) {
@@ -504,7 +516,10 @@ SlotPool::AcquiredSlot SlotPool::acquire(std::span<const int32_t> prompt_ids) {
         const int dst_slot = lru_idle_slot;
         const uint64_t restore_id = parked_match->id;
         const std::shared_ptr<const tier::Meta> meta = store_->meta(restore_id);
-        park_slot_if_dirty(dst_slot);
+        SlotEntry& victim = slots_[static_cast<std::size_t>(dst_slot)];
+        park_checkpoint_if_dirty(store_, runtime_, drafter_, min_park_tokens_, dst_slot,
+                                 victim.has_checkpoint, victim.checkpoint_dirty,
+                                 victim.checkpoint_ids, restore_id);
 
         if (meta != nullptr && !meta->entry.tokens.empty() && meta->entry.tokens.size() < n) {
             const int matched = static_cast<int>(meta->entry.tokens.size());

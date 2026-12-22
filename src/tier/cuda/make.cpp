@@ -168,10 +168,15 @@ class CudaDisk final : public Store {
 
     std::optional<uint64_t> park(Entry entry, std::span<const ConstDeviceSpan> src,
                                  Stream stream) override {
+        return park_protected(std::move(entry), src, stream, 0);
+    }
+
+    std::optional<uint64_t> park_protected(Entry entry, std::span<const ConstDeviceSpan> src,
+                                           Stream stream, uint64_t protected_id) override {
         const std::size_t total_bytes = validate_spans(src, "CudaDisk", "park");
         std::lock_guard lock(mu_);
         if (total_bytes == 0) {
-            return inner_->park_bytes(std::move(entry), {});
+            return inner_->park_bytes_protected(std::move(entry), {}, protected_id);
         }
         ensure_staging_locked();
 
@@ -220,7 +225,8 @@ class CudaDisk final : public Store {
                         slots_[cu].in_flight = false;
                     }
                     return {slots_[cu].data(), slot_len[cu]};
-                });
+                },
+                protected_id);
             drain_inflight_locked(stream);
             return id;
         } catch (...) {
@@ -284,7 +290,12 @@ class CudaDisk final : public Store {
     }
 
     std::optional<uint64_t> park_bytes(Entry entry, std::span<const std::byte> blob) override {
-        return inner_->park_bytes(std::move(entry), blob);
+        return park_bytes_protected(std::move(entry), blob, 0);
+    }
+
+    std::optional<uint64_t> park_bytes_protected(Entry entry, std::span<const std::byte> blob,
+                                                 uint64_t protected_id) override {
+        return inner_->park_bytes_protected(std::move(entry), blob, protected_id);
     }
 
     bool restore_bytes(uint64_t id, std::span<std::byte> out_blob) override {

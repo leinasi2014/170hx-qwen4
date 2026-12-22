@@ -9,6 +9,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <utility>
 #include <vector>
 
 namespace seppia::tier {
@@ -95,9 +96,21 @@ class Store {
 
     virtual std::optional<uint64_t> park(Entry entry, std::span<const ConstDeviceSpan> src,
                                          Stream stream) = 0;
+    virtual std::optional<uint64_t> park_protected(Entry entry,
+                                                   std::span<const ConstDeviceSpan> src,
+                                                   Stream stream, uint64_t protected_id) {
+        (void)protected_id;
+        return park(std::move(entry), src, stream);
+    }
     virtual bool restore(uint64_t id, std::span<const DeviceSpan> dst, Stream stream) = 0;
 
     virtual std::optional<uint64_t> park_bytes(Entry entry, std::span<const std::byte> blob) = 0;
+    virtual std::optional<uint64_t> park_bytes_protected(Entry entry,
+                                                         std::span<const std::byte> blob,
+                                                         uint64_t protected_id) {
+        (void)protected_id;
+        return park_bytes(std::move(entry), blob);
+    }
     virtual bool restore_bytes(uint64_t id, std::span<std::byte> out_blob) = 0;
 
     virtual void note_skipped_park() noexcept {}

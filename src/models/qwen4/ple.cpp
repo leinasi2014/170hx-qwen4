@@ -587,27 +587,32 @@ void PleHostTable::gather_rows_raw(std::span<const int32_t> row_ids, std::byte* 
         std::vector<std::thread>& ws;
         ~JoinGuard() noexcept {
             for (auto& w : ws) {
-                if (w.joinable()) w.join();
+                if (w.joinable()) {
+                    try {
+                        w.join();
+                    } catch (...) {
+                    }
+                }
             }
         }
     } join_guard{workers};
 
-    for (std::size_t t = 1; t < threads; ++t) {
-        const std::size_t b = t * chunk;
-        const std::size_t e = std::min(n, b + chunk);
-        if (b < e) {
-            const std::size_t wi = t - 1;
-            workers.emplace_back([&, b, e, wi] {
-                try {
-                    gather_range(b, e);
-                } catch (...) {
-                    worker_errors[wi] = std::current_exception();
-                }
-            });
-        }
-    }
     std::exception_ptr main_err;
     try {
+        for (std::size_t t = 1; t < threads; ++t) {
+            const std::size_t b = t * chunk;
+            const std::size_t e = std::min(n, b + chunk);
+            if (b < e) {
+                const std::size_t wi = t - 1;
+                workers.emplace_back([&gather_range, &worker_errors, b, e, wi] {
+                    try {
+                        gather_range(b, e);
+                    } catch (...) {
+                        worker_errors[wi] = std::current_exception();
+                    }
+                });
+            }
+        }
         gather_range(0, std::min(n, chunk));
     } catch (...) {
         main_err = std::current_exception();

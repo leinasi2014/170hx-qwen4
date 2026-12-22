@@ -8,6 +8,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -180,6 +181,62 @@ void test_invalidation_cases() {
         trunc.resize(trunc.size() - 16);
         const auto p = tmp.child("trunc.qcache");
         write_corrupt(p, std::move(trunc));
+        SEPPIA_TEST_CHECK(!qcache::load(p, k).has_value());
+    }
+    {
+        auto bad_rec_off = original;
+        qcache::EntryRecord rec{};
+        std::memcpy(&rec, bad_rec_off.data() + sizeof(qcache::Header), sizeof(rec));
+        rec.data_offset_bytes = original.size() + 64u;
+        std::memcpy(bad_rec_off.data() + sizeof(qcache::Header), &rec, sizeof(rec));
+        const auto p = tmp.child("bad_rec_off.qcache");
+        write_corrupt(p, std::move(bad_rec_off));
+        SEPPIA_TEST_CHECK(!qcache::load(p, k).has_value());
+    }
+    {
+        auto bad_rec_sz = original;
+        qcache::EntryRecord rec{};
+        std::memcpy(&rec, bad_rec_sz.data() + sizeof(qcache::Header), sizeof(rec));
+        rec.data_bytes = std::numeric_limits<uint64_t>::max() - 32u;
+        std::memcpy(bad_rec_sz.data() + sizeof(qcache::Header), &rec, sizeof(rec));
+        const auto p = tmp.child("bad_rec_sz.qcache");
+        write_corrupt(p, std::move(bad_rec_sz));
+        SEPPIA_TEST_CHECK(!qcache::load(p, k).has_value());
+    }
+    {
+        const auto loaded = qcache::load(file_path, k);
+        SEPPIA_TEST_CHECK(loaded.has_value());
+        const auto* e = loaded->find(static_cast<uint32_t>(model::TensorRole::attn_wo), 1);
+        SEPPIA_TEST_CHECK(e != nullptr);
+
+        auto data_bitflip = original;
+        data_bitflip[static_cast<std::size_t>(e->data_offset_bytes)] ^= std::byte{0x01};
+        const auto p_data = tmp.child("data_bitflip.qcache");
+        write_corrupt(p_data, std::move(data_bitflip));
+        SEPPIA_TEST_CHECK(!qcache::load(p_data, k).has_value());
+
+        auto scales_bitflip = original;
+        scales_bitflip[static_cast<std::size_t>(e->scales_offset_bytes)] ^= std::byte{0x80};
+        const auto p_scales = tmp.child("scales_bitflip.qcache");
+        write_corrupt(p_scales, std::move(scales_bitflip));
+        SEPPIA_TEST_CHECK(!qcache::load(p_scales, k).has_value());
+
+        auto footer_bitflip = original;
+        footer_bitflip.back() ^= std::byte{0x01};
+        const auto p_footer = tmp.child("footer_bitflip.qcache");
+        write_corrupt(p_footer, std::move(footer_bitflip));
+        SEPPIA_TEST_CHECK(!qcache::load(p_footer, k).has_value());
+    }
+    {
+        auto legacy_v1 = original;
+        legacy_v1.resize(legacy_v1.size() - 16);
+        qcache::Header hdr{};
+        std::memcpy(&hdr, legacy_v1.data(), sizeof(hdr));
+        hdr.total_file_bytes = legacy_v1.size();
+        hdr.flags = 0;
+        std::memcpy(legacy_v1.data(), &hdr, sizeof(hdr));
+        const auto p = tmp.child("legacy_v1_no_checksum.qcache");
+        write_corrupt(p, std::move(legacy_v1));
         SEPPIA_TEST_CHECK(!qcache::load(p, k).has_value());
     }
 }

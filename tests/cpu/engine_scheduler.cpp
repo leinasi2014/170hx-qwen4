@@ -14,6 +14,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -934,6 +935,67 @@ void test_sequential_run_job_rebase_parity() {
     }
 }
 
+void test_concurrent_close_race_free() {
+    class StartGate {
+      public:
+        explicit StartGate(int target) : target_(target) {}
+        void arrive_and_wait() {
+            std::unique_lock lk(mu_);
+            if (++arrived_ >= target_) {
+                cv_.notify_all();
+                return;
+            }
+            cv_.wait(lk, [&] { return arrived_ >= target_; });
+        }
+
+      private:
+        const int target_;
+        int arrived_ = 0;
+        std::mutex mu_;
+        std::condition_variable cv_;
+    };
+
+    for (const bool continuous : {false, true}) {
+        for (int round = 0; round < 8; ++round) {
+            FakeConfig cfg;
+            cfg.max_batch = continuous ? 4 : 1;
+            cfg.continuous_batch = continuous;
+            cfg.chunk_tokens = 1;
+            cfg.token_delay_s = 0.002;
+            cfg.default_tokens.assign(30, 77);
+            FakeEngine engine(std::move(cfg));
+            Scheduler sched(engine, {}, 8);
+
+            std::vector<std::shared_ptr<Job>> jobs;
+            jobs.reserve(6);
+            for (int i = 0; i < 6; ++i) {
+                auto job = std::make_shared<Job>(std::vector<int32_t>{i + 1, round + 1}, 30,
+                                                 Sampling{});
+                SEPPIA_TEST_CHECK(sched.submit(job));
+                jobs.push_back(std::move(job));
+            }
+
+            constexpr int k_closers = 4;
+            StartGate gate(k_closers);
+            std::vector<std::thread> closers;
+            closers.reserve(k_closers);
+            for (int c = 0; c < k_closers; ++c) {
+                closers.emplace_back([&] {
+                    gate.arrive_and_wait();
+                    sched.close();
+                });
+            }
+            for (std::thread& th : closers) th.join();
+
+            for (const auto& job : jobs) {
+                (void)drain_job(*job);
+            }
+            SEPPIA_TEST_EQ(engine.active_slot_count(), 0);
+            SEPPIA_TEST_EQ(engine.release_contract_violations(), 0);
+        }
+    }
+}
+
 }
 
 int main() {
@@ -949,5 +1011,6 @@ int main() {
         test_continuous_batch_mid_run_withdraw_and_failure_isolation();
         test_rebase_epoch_fence_full_queue_cancel_and_budget();
         test_sequential_run_job_rebase_parity();
+        test_concurrent_close_race_free();
     });
 }
