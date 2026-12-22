@@ -197,6 +197,7 @@ struct Router {
     bool use_softmax = false;
     const void* extra_row_w_bf16 = nullptr;
     void* extra_row_out_bf16 = nullptr;
+    const int32_t* active_rows_dev = nullptr;
 };
 
 void router(const Router& args, const gpu::Facts& facts, const gpu::Paths& paths, Stream stream);

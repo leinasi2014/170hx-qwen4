@@ -320,6 +320,12 @@ __global__ void dequant_nvfp4_kernel(const uint8_t* __restrict__ codes,
     const int64_t slot = b / blocks_per_expert;
     const int64_t within = b % blocks_per_expert;
     const int64_t e = experts[slot];
+    auto* dst = reinterpret_cast<uint4*>(out + (slot * blocks_per_expert + within) * 16);
+    if (e < 0) {
+        dst[0] = make_uint4(0u, 0u, 0u, 0u);
+        dst[1] = make_uint4(0u, 0u, 0u, 0u);
+        return;
+    }
     const int64_t src = e * blocks_per_expert + within;
     const float scale = static_cast<float>(scales[src]);
     const float f = factor[e];
@@ -332,7 +338,6 @@ __global__ void dequant_nvfp4_kernel(const uint8_t* __restrict__ codes,
         v[2 * i] = f32_to_bf16_bits((k_e2m1_const[byte & 0xFu] * scale) * f);
         v[2 * i + 1] = f32_to_bf16_bits((k_e2m1_const[byte >> 4] * scale) * f);
     }
-    auto* dst = reinterpret_cast<uint4*>(out + (slot * blocks_per_expert + within) * 16);
     dst[0] = reinterpret_cast<const uint4*>(v)[0];
     dst[1] = reinterpret_cast<const uint4*>(v)[1];
 }
@@ -346,10 +351,16 @@ __global__ void dequant_mxfp8_kernel(const __nv_fp8_e4m3* __restrict__ codes,
     if (b >= total) return;
     const int64_t slot = b / blocks_per_expert;
     const int64_t within = b % blocks_per_expert;
-    const int64_t src = static_cast<int64_t>(experts[slot]) * blocks_per_expert + within;
+    const int64_t e = static_cast<int64_t>(experts[slot]);
+    auto* dst = reinterpret_cast<uint4*>(out + (slot * blocks_per_expert + within) * 32);
+    if (e < 0) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) dst[i] = make_uint4(0u, 0u, 0u, 0u);
+        return;
+    }
+    const int64_t src = e * blocks_per_expert + within;
     const float s = exp2f(static_cast<float>(scales[src]) - 127.0f);
     const auto* c = reinterpret_cast<const uint4*>(codes + src * 32);
-    auto* dst = reinterpret_cast<uint4*>(out + (slot * blocks_per_expert + within) * 32);
 #pragma unroll
     for (int q = 0; q < 2; ++q) {
         const uint4 raw = c[q];
@@ -377,13 +388,18 @@ __global__ void dequant_chunk32_kernel(const uint8_t* __restrict__ codes,
     const int row = static_cast<int>(rem / chunks_per_row);
     const int chunk = static_cast<int>(rem % chunks_per_row);
     const int e = experts[slot];
+    auto* dst = reinterpret_cast<uint4*>(out + idx * 32);
+    if (e < 0) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) dst[i] = make_uint4(0u, 0u, 0u, 0u);
+        return;
+    }
     const std::size_t global_row = static_cast<std::size_t>(e) * rows + row;
     const std::size_t rb = expert_row_bytes(k_fmt, cols, scales);
 
     uint32_t packed[16];
     decode_row_chunk32<k_fmt>(codes + global_row * rb, scales, factor, e, global_row, cols, chunk,
                               packed);
-    auto* dst = reinterpret_cast<uint4*>(out + idx * 32);
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
         dst[i] = make_uint4(packed[4 * i], packed[4 * i + 1], packed[4 * i + 2], packed[4 * i + 3]);
