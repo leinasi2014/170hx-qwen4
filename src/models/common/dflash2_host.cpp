@@ -36,6 +36,23 @@ T json_opt(const nlohmann::json& obj, const char* key, T fallback) {
     return it->get<T>();
 }
 
+constexpr std::size_t dense_matrix_bytes(int rows, int cols, weights::DenseFormat fmt,
+                                         int int4_group_elems = 128) noexcept {
+    if (rows <= 0 || cols <= 0) return 0u;
+    const std::size_t r = static_cast<std::size_t>(rows);
+    const std::size_t c = static_cast<std::size_t>(cols);
+    if (fmt == weights::DenseFormat::bf16) {
+        return align_slot_bytes(r * c * sizeof(uint16_t));
+    }
+    if (fmt == weights::DenseFormat::int4) {
+        const std::size_t grp = (int4_group_elems == 32) ? 32u : 128u;
+        const std::size_t q_bytes = align_slot_bytes(r * (c / 2u));
+        const std::size_t s_bytes = align_slot_bytes(r * (c / grp) * sizeof(uint16_t));
+        return q_bytes + s_bytes;
+    }
+    return align_slot_bytes(r * c) + align_slot_bytes(r * sizeof(float));
+}
+
 }
 
 int Config::effective_ring_slots(int max_ctx_tokens) const noexcept {
@@ -53,6 +70,84 @@ int Config::effective_ring_slots(int max_ctx_tokens, int num_slots) const noexce
     return std::max(block_size, std::min(base, cap));
 }
 
+CodebookLayout plan_codebook_layout(int vocab_size, int selector_rank,
+                                    weights::DenseFormat fmt) noexcept {
+    CodebookLayout out{};
+    if (vocab_size <= 0 || selector_rank <= 0) return out;
+    const std::size_t r = static_cast<std::size_t>(vocab_size);
+    const std::size_t c = static_cast<std::size_t>(selector_rank);
+    if (fmt == weights::DenseFormat::bf16) {
+        out.data_bytes = r * c * sizeof(uint16_t);
+        out.scale_bytes = 0u;
+    } else if (fmt == weights::DenseFormat::int4 && (selector_rank % 128) == 0) {
+        out.data_bytes = r * (c / 2u);
+        out.scale_bytes = r * (c / 128u) * sizeof(uint16_t);
+    } else {
+        out.data_bytes = r * c;
+        out.scale_bytes = r * sizeof(float);
+    }
+    std::size_t off = 0u;
+    out.pred_data_off_bytes = off;
+    off += align_slot_bytes(out.data_bytes);
+    if (out.scale_bytes > 0u) {
+        out.pred_scale_off_bytes = off;
+        off += align_slot_bytes(out.scale_bytes);
+    }
+    out.succ_data_off_bytes = off;
+    off += align_slot_bytes(out.data_bytes);
+    if (out.scale_bytes > 0u) {
+        out.succ_scale_off_bytes = off;
+        off += align_slot_bytes(out.scale_bytes);
+    }
+    out.total_bytes = off;
+    return out;
+}
+
+std::size_t estimate_dflash2_vram_bytes(const Config& cfg, weights::DenseFormat weight_format,
+                                        int max_ctx_tokens, bool exclude_codebooks,
+                                        int num_slots) noexcept {
+    const int slots = std::max(1, num_slots);
+    const int hidden = cfg.hidden_size;
+    const int inter = cfg.intermediate_size;
+    const int q_dim = cfg.q_dim();
+    const int kv_dim = cfg.kv_dim();
+    const int tap_cols = cfg.num_taps() * hidden;
+    const int conv_taps = cfg.conv_kernel_size;
+    const int conv_proj = cfg.conv_proj_out();
+    const int heavy_grp = (weight_format == weights::DenseFormat::int4) ? 32 : 128;
+
+    std::size_t total = 0u;
+    total += dense_matrix_bytes(hidden, tap_cols, weight_format, 128);
+    total += align_slot_bytes(static_cast<std::size_t>(hidden) * sizeof(uint16_t)) * 2u;
+    total += dense_matrix_bytes(cfg.selector_rank, hidden, weight_format, 128);
+
+    if (!exclude_codebooks) {
+        const weights::DenseFormat cb_fmt =
+            (weight_format == weights::DenseFormat::int4 && (cfg.selector_rank % 128) == 0)
+                ? weights::DenseFormat::int4
+                : (weight_format == weights::DenseFormat::bf16 ? weights::DenseFormat::bf16
+                                                               : weights::DenseFormat::int8);
+        total += plan_codebook_layout(cfg.vocab_size, cfg.selector_rank, cb_fmt).total_bytes;
+    }
+
+    std::size_t per_layer = 0u;
+    per_layer += align_slot_bytes(static_cast<std::size_t>(hidden) * sizeof(uint16_t)) * 2u;
+    per_layer += align_slot_bytes(static_cast<std::size_t>(cfg.head_dim) * sizeof(uint16_t)) * 2u;
+    per_layer += dense_matrix_bytes(q_dim + 2 * kv_dim, hidden, weight_format, 128);
+    per_layer += dense_matrix_bytes(hidden, q_dim, weight_format, heavy_grp);
+    per_layer += dense_matrix_bytes(2 * inter, hidden, weight_format, heavy_grp);
+    per_layer += dense_matrix_bytes(hidden, inter, weight_format, heavy_grp);
+    if (conv_taps > 0) {
+        per_layer += align_slot_bytes(static_cast<std::size_t>(2 * conv_taps) *
+                                      static_cast<std::size_t>(hidden) * sizeof(uint16_t)) *
+                     2u;
+        per_layer += dense_matrix_bytes(conv_proj, hidden, weight_format, 128) * 2u;
+    }
+    total += static_cast<std::size_t>(cfg.num_layers) * per_layer;
+    total += static_cast<std::size_t>(slots) * per_slot_state_bytes(cfg, max_ctx_tokens, slots);
+    return total;
+}
+
 std::size_t per_slot_kv_ring_bytes(const Config& cfg, int max_ctx_tokens, int num_slots) noexcept {
     const int ring_slots = cfg.effective_ring_slots(max_ctx_tokens, num_slots);
     const std::size_t layer_kv_bytes = static_cast<std::size_t>(ring_slots) *
@@ -66,7 +161,8 @@ std::size_t per_slot_state_bytes(const Config& cfg, int max_ctx_tokens, int num_
     const std::size_t kv_aligned = align_slot_bytes(kv_bytes);
     const std::size_t ckpt_aligned = align_slot_bytes(kv_bytes);
     const std::size_t params_aligned = align_slot_bytes(sizeof(DeviceParams));
-    const std::size_t commit_taps_bytes = static_cast<std::size_t>(cfg.block_size) *
+    const int stage_rows = std::max(cfg.block_size, k_max_dflash_tree_nodes);
+    const std::size_t commit_taps_bytes = static_cast<std::size_t>(stage_rows) *
                                           static_cast<std::size_t>(cfg.num_taps()) *
                                           static_cast<std::size_t>(cfg.hidden_size) *
                                           sizeof(uint16_t);
@@ -77,6 +173,50 @@ std::size_t per_slot_state_bytes(const Config& cfg, int max_ctx_tokens, int num_
                       : 0u;
     const std::size_t embed_aligned = align_slot_bytes(embed_bytes);
     return kv_aligned + ckpt_aligned + params_aligned + commit_taps_aligned + embed_aligned;
+}
+
+TreeSpec make_linear_tree_spec(int num_nodes, std::span<const int32_t> tokens) noexcept {
+    TreeSpec ts{};
+    const int n = std::clamp(num_nodes, 1, k_max_tree_nodes);
+    ts.count = n;
+    ts.max_depth = n - 1;
+    for (int i = 0; i < k_max_tree_nodes; ++i) {
+        if (i < n) {
+            const int par = (i == 0) ? -1 : (i - 1);
+            ts.parent[i] = static_cast<int8_t>(par);
+            ts.depth[i] = static_cast<int8_t>(i);
+            ts.attn_mask[i] = prefix_bitmask_u64(i + 1);
+            ts.tokens[i] =
+                (static_cast<std::size_t>(i) < tokens.size()) ? tokens[static_cast<std::size_t>(i)] : 0;
+        } else {
+            ts.parent[i] = -1;
+            ts.depth[i] = 0;
+            ts.attn_mask[i] = 0ULL;
+            ts.tokens[i] = 0;
+        }
+    }
+    return ts;
+}
+
+bool validate_tree_spec(const TreeSpec& spec) noexcept {
+    if (spec.count < 1 || spec.count > k_max_tree_nodes) return false;
+    if (spec.parent[0] != -1 || spec.depth[0] != 0 || spec.attn_mask[0] != 1ULL) return false;
+
+    int max_dep = 0;
+    for (int i = 1; i < spec.count; ++i) {
+        const int p = static_cast<int>(spec.parent[i]);
+        const int d = static_cast<int>(spec.depth[i]);
+        if (p < 0 || p >= i) return false;
+        if (d != static_cast<int>(spec.depth[p]) + 1) return false;
+        const uint64_t want_mask = spec.attn_mask[p] | (uint64_t{1} << i);
+        if (spec.attn_mask[i] != want_mask) return false;
+        if (d > max_dep) max_dep = d;
+    }
+    if (spec.max_depth != max_dep) return false;
+    for (int i = spec.count; i < k_max_tree_nodes; ++i) {
+        if (spec.parent[i] != -1 || spec.depth[i] != 0 || spec.attn_mask[i] != 0ULL) return false;
+    }
+    return true;
 }
 
 void Config::validate() const {

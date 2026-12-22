@@ -11,6 +11,8 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <limits>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -357,7 +359,7 @@ void test_nn_ctx_measure_sizing() {
 
     SEPPIA_TEST_CHECK(draft_bf16 > (256u << 10) && draft_bf16 < (8u << 20));
     SEPPIA_TEST_CHECK(draft_int8 == draft_bf16);
-    SEPPIA_TEST_CHECK(draft_int4 == draft_bf16);
+    SEPPIA_TEST_CHECK(draft_int4 <= draft_bf16);
     SEPPIA_TEST_CHECK(commit_int4 >= commit_bf16 && commit_int4 < (128u << 20));
     SEPPIA_TEST_CHECK(commit_bf16 > (4u << 20) && commit_bf16 < (64u << 20));
     SEPPIA_TEST_CHECK(commit_int8 >= commit_bf16 && commit_int8 < (128u << 20));
@@ -407,10 +409,47 @@ void test_nn_ctx_measure_sizing() {
     SEPPIA_TEST_CHECK(seppia::kernels::dense::supports_gemv(w_q6k, 7));
     const weights::Dense w_i4{nullptr, nullptr, nullptr, nullptr, 2048, 10240, 128,
                               weights::DenseFormat::int4};
+    const weights::Dense w_i4_g32{nullptr, nullptr, nullptr, nullptr, 12288, 2048, 32,
+                                  weights::DenseFormat::int4};
+    const weights::Dense w_i4_odd{nullptr, nullptr, nullptr, nullptr, 1025, 2048, 32,
+                                  weights::DenseFormat::int4};
     SEPPIA_TEST_CHECK(dflash2::kernels::supports_int4_gemv(w_i4, 8));
     SEPPIA_TEST_CHECK(dflash2::kernels::supports_int4_gemv(w_i4, 64));
     SEPPIA_TEST_CHECK(!dflash2::kernels::supports_int4_gemv(w_i4, 65));
+    SEPPIA_TEST_CHECK(dflash2::kernels::supports_int4_gemv(w_i4_g32, 8));
+    SEPPIA_TEST_CHECK(dflash2::kernels::supports_int4_gemv(w_i4_g32, 64));
+    SEPPIA_TEST_CHECK(dflash2::kernels::supports_int4_gemv_swiglu(w_i4_g32, 8));
+    SEPPIA_TEST_CHECK(dflash2::kernels::supports_int4_gemv_swiglu(w_i4_g32, 64));
+    SEPPIA_TEST_CHECK(!dflash2::kernels::supports_int4_gemv_swiglu(w_i4_odd, 8));
 
+    const std::size_t small_bf16 =
+        measure_draft_scratch_bytes(q4_cfg, weights::DenseFormat::bf16, 256);
+    const std::size_t small_int4 =
+        measure_draft_scratch_bytes(q4_cfg, weights::DenseFormat::int4, 256);
+    SEPPIA_TEST_CHECK(small_int4 < small_bf16);
+
+    for (weights::DenseFormat fmt : {weights::DenseFormat::bf16, weights::DenseFormat::int8,
+                                     weights::DenseFormat::q8_0, weights::DenseFormat::q6_k,
+                                     weights::DenseFormat::q4_k, weights::DenseFormat::mxfp4}) {
+        const int grp = (fmt == weights::DenseFormat::q8_0) ? 32 : 0;
+        const weights::Dense wh{nullptr, nullptr, nullptr, nullptr, 248320, 2048, grp, fmt};
+        SEPPIA_TEST_CHECK(dflash2::kernels::supports_compact_q4_head(wh));
+        SEPPIA_TEST_CHECK(dflash2::kernels::supports_q4_lm_head_topk(wh, 7, 16));
+        SEPPIA_TEST_CHECK(dflash2::kernels::supports_q4_lm_head_topk(wh, 28, 16));
+        SEPPIA_TEST_CHECK(!dflash2::kernels::supports_q4_lm_head_topk(wh, 65, 16));
+        SEPPIA_TEST_CHECK(!dflash2::kernels::supports_q4_lm_head_topk(wh, 7, 33));
+    }
+    const int32_t dummy_map = 0;
+    const weights::Dense wh_mapped{nullptr, nullptr, nullptr, &dummy_map, 248320, 2048, 0,
+                                   weights::DenseFormat::bf16};
+    SEPPIA_TEST_CHECK(!dflash2::kernels::supports_compact_q4_head(wh_mapped));
+    SEPPIA_TEST_CHECK(dflash2::kernels::supports_q4_lm_head_topk(wh_mapped, 7, 16));
+
+    const std::size_t q4_draft_compact = measure_draft_scratch_bytes(
+        q4_cfg, weights::DenseFormat::int4, 248320, weights::DenseFormat::q8_0, true);
+    const std::size_t q4_bat_draft_compact = measure_batched_draft_scratch_bytes(
+        q4_cfg, weights::DenseFormat::int4, 248320, weights::DenseFormat::q8_0,
+        k_max_draft_wave_slots, 0, true);
     const std::size_t q4_bat_draft_q6k = measure_batched_draft_scratch_bytes(
         q4_cfg, weights::DenseFormat::int4, 248320, weights::DenseFormat::q6_k,
         k_max_draft_wave_slots);
@@ -419,6 +458,11 @@ void test_nn_ctx_measure_sizing() {
     const std::size_t q4_bat_draft_bf16 = measure_batched_draft_scratch_bytes(
         q4_cfg, weights::DenseFormat::bf16, 248320, weights::DenseFormat::bf16,
         k_max_draft_wave_slots);
+    SEPPIA_TEST_CHECK(q4_draft_compact > (256u << 10) && q4_draft_compact < (4u << 20));
+    SEPPIA_TEST_CHECK(q4_bat_draft_compact > (512u << 10) &&
+                      q4_bat_draft_compact < q4_bat_draft_q6k);
+    SEPPIA_TEST_EQ(q4_draft_compact % 256u, std::size_t{0});
+    SEPPIA_TEST_EQ(q4_bat_draft_compact % 256u, std::size_t{0});
     SEPPIA_TEST_CHECK(q4_bat_draft_q6k > (20u << 20) && q4_bat_draft_q6k < (48u << 20));
     SEPPIA_TEST_CHECK(q4_bat_draft_bf16 >= q4_draft_bf16 && q4_bat_draft_bf16 < (48u << 20));
     SEPPIA_TEST_CHECK(q4_bat_commit_int4 > (1u << 20) && q4_bat_commit_int4 < (32u << 20));
@@ -428,6 +472,174 @@ void test_nn_ctx_measure_sizing() {
 }
 #endif
 
+void test_shortlist_and_q4_planning() {
+    const ShortlistTierPlan q4_plan = plan_shortlist_tiers(248320, 16);
+    SEPPIA_TEST_EQ(q4_plan.count, 4);
+    SEPPIA_TEST_EQ(q4_plan.vocabs[0], 32768);
+    SEPPIA_TEST_EQ(q4_plan.vocabs[1], 65536);
+    SEPPIA_TEST_EQ(q4_plan.vocabs[2], 155648);
+    SEPPIA_TEST_EQ(q4_plan.vocabs[3], 248320);
+
+    const ShortlistTierPlan ink_plan = plan_shortlist_tiers(201024, 16);
+    SEPPIA_TEST_EQ(ink_plan.count, 4);
+    SEPPIA_TEST_EQ(ink_plan.vocabs[0], 32768);
+    SEPPIA_TEST_EQ(ink_plan.vocabs[1], 65536);
+    SEPPIA_TEST_EQ(ink_plan.vocabs[2], 131072);
+    SEPPIA_TEST_EQ(ink_plan.vocabs[3], 201024);
+
+    const ShortlistTierPlan exact_plan = plan_shortlist_tiers(32768, 16);
+    SEPPIA_TEST_EQ(exact_plan.count, 1);
+    SEPPIA_TEST_EQ(exact_plan.vocabs[0], 32768);
+
+    const ShortlistTierPlan small_plan = plan_shortlist_tiers(256, 16);
+    SEPPIA_TEST_EQ(small_plan.count, 1);
+    SEPPIA_TEST_EQ(small_plan.vocabs[0], 256);
+
+    const ShortlistTierPlan empty_plan = plan_shortlist_tiers(0, 16);
+    SEPPIA_TEST_EQ(empty_plan.count, 0);
+
+    SEPPIA_TEST_EQ(q4_lm_head_bytes(32768, 2048), std::size_t{2048} * 64u * k_q4_tile_bytes);
+    SEPPIA_TEST_EQ(q4_lm_head_bytes(17, 2048), std::size_t{2} * 64u * k_q4_tile_bytes);
+    SEPPIA_TEST_EQ(q4_lm_head_bytes(0, 2048), std::size_t{0});
+    SEPPIA_TEST_EQ(q4_lm_head_bytes(32, 30), std::size_t{0});
+
+    SEPPIA_TEST_EQ(q4_topk_blocks(0), 0);
+    SEPPIA_TEST_EQ(q4_topk_blocks(16), 1);
+    SEPPIA_TEST_EQ(q4_topk_blocks(17), 2);
+    SEPPIA_TEST_EQ(q4_topk_blocks(32768), k_q4_topk_max_blocks);
+
+    SEPPIA_TEST_EQ(q4_hot_tail_blocks(0), 0);
+    SEPPIA_TEST_EQ(q4_hot_tail_blocks(4), 1);
+    SEPPIA_TEST_EQ(q4_hot_tail_blocks(5), 2);
+    SEPPIA_TEST_EQ(q4_hot_tail_blocks(512), 128);
+    SEPPIA_TEST_EQ(q4_hot_tail_blocks(1024), 128);
+
+    constexpr std::size_t k_gib = std::size_t{1} << 30;
+    const std::size_t t0_bytes = q4_lm_head_bytes(32768, 2048);
+    SEPPIA_TEST_CHECK(should_build_compact_q4(64u * k_gib, 4u * k_gib, t0_bytes));
+    const std::size_t exact_fit = k_gib + t0_bytes + k_compact_q4_vram_headroom_bytes;
+    SEPPIA_TEST_CHECK(should_build_compact_q4(exact_fit, k_gib, t0_bytes));
+    SEPPIA_TEST_CHECK(!should_build_compact_q4(exact_fit - 1u, k_gib, t0_bytes));
+    SEPPIA_TEST_CHECK(!should_build_compact_q4(64u * k_gib, 4u * k_gib, 0u));
+    SEPPIA_TEST_CHECK(!should_build_compact_q4(k_gib, 2u * k_gib, t0_bytes));
+}
+
+void test_codebook_auto_vram_policy() {
+    const CodebookLayout bf16 = plan_codebook_layout(248320, 256, weights::DenseFormat::bf16);
+    const CodebookLayout i8 = plan_codebook_layout(248320, 256, weights::DenseFormat::int8);
+    const CodebookLayout i4 = plan_codebook_layout(248320, 256, weights::DenseFormat::int4);
+    SEPPIA_TEST_EQ(bf16.scale_bytes, std::size_t{0});
+    SEPPIA_TEST_EQ(bf16.data_bytes, std::size_t{248320} * 256u * 2u);
+    SEPPIA_TEST_EQ(bf16.pred_data_off_bytes, std::size_t{0});
+    SEPPIA_TEST_EQ(bf16.succ_data_off_bytes % k_slot_align, std::size_t{0});
+    SEPPIA_TEST_CHECK(bf16.succ_data_off_bytes >= bf16.data_bytes);
+
+    SEPPIA_TEST_EQ(i8.data_bytes, std::size_t{248320} * 256u);
+    SEPPIA_TEST_EQ(i8.scale_bytes, std::size_t{248320} * sizeof(float));
+    SEPPIA_TEST_EQ(i8.pred_scale_off_bytes % k_slot_align, std::size_t{0});
+    SEPPIA_TEST_EQ(i8.succ_scale_off_bytes % k_slot_align, std::size_t{0});
+
+    SEPPIA_TEST_EQ(i4.data_bytes, std::size_t{248320} * 128u);
+    SEPPIA_TEST_EQ(i4.scale_bytes, std::size_t{248320} * 2u * sizeof(uint16_t));
+    SEPPIA_TEST_CHECK(i4.total_bytes < i8.total_bytes && i8.total_bytes < bf16.total_bytes);
+
+    constexpr std::size_t k_gib = std::size_t{1} << 30;
+    const std::size_t base = 400u << 20;
+    const std::size_t cb = i4.total_bytes;
+    SEPPIA_TEST_CHECK(should_use_host_codebooks(true, 64u * k_gib, 0u, base, cb));
+    SEPPIA_TEST_CHECK(!should_use_host_codebooks(false, 0u, k_gib, base, cb));
+    SEPPIA_TEST_CHECK(!should_use_host_codebooks(std::nullopt, 20u * k_gib, k_gib, base, cb));
+    const std::size_t exact = k_gib + base + cb + k_codebook_vram_headroom_bytes;
+    SEPPIA_TEST_CHECK(!should_use_host_codebooks(std::nullopt, exact, k_gib, base, cb));
+    SEPPIA_TEST_CHECK(should_use_host_codebooks(std::nullopt, exact - 1u, k_gib, base, cb));
+    SEPPIA_TEST_CHECK(should_use_host_codebooks(std::nullopt, k_gib / 2u, k_gib, base, cb));
+    SEPPIA_TEST_CHECK(!should_use_host_codebooks(std::nullopt, 0u, k_gib, base, 0u));
+
+    const Config q4_cfg = parse_config_json(k_qwen4_dflash2_json);
+    const std::size_t with_cb =
+        estimate_dflash2_vram_bytes(q4_cfg, weights::DenseFormat::int4, 8192, false, 1);
+    const std::size_t without_cb =
+        estimate_dflash2_vram_bytes(q4_cfg, weights::DenseFormat::int4, 8192, true, 1);
+    SEPPIA_TEST_EQ(with_cb - without_cb, i4.total_bytes);
+}
+
+void test_tree_spec_host_invariants() {
+    static_assert(sizeof(TreeSpec) == 912u);
+    static_assert(alignof(TreeSpec) == 16u);
+    SEPPIA_TEST_EQ(offsetof(TreeSpec, attn_mask), std::size_t{0});
+    SEPPIA_TEST_EQ(offsetof(TreeSpec, tokens), std::size_t{512});
+    SEPPIA_TEST_EQ(offsetof(TreeSpec, parent), std::size_t{768});
+    SEPPIA_TEST_EQ(offsetof(TreeSpec, depth), std::size_t{832});
+    SEPPIA_TEST_EQ(offsetof(TreeSpec, count), std::size_t{896});
+    SEPPIA_TEST_EQ(offsetof(TreeSpec, max_depth), std::size_t{900});
+
+    for (int n : {1, 5, 8, 16}) {
+        std::vector<int32_t> toks(static_cast<std::size_t>(n));
+        for (int i = 0; i < n; ++i) toks[static_cast<std::size_t>(i)] = 100 + i * 7;
+        const TreeSpec ts = make_linear_tree_spec(n, toks);
+        SEPPIA_TEST_CHECK(validate_tree_spec(ts));
+        SEPPIA_TEST_EQ(ts.count, n);
+        SEPPIA_TEST_EQ(ts.max_depth, n - 1);
+        SEPPIA_TEST_EQ(ts.parent[0], int8_t{-1});
+        SEPPIA_TEST_EQ(ts.depth[0], int8_t{0});
+        for (int i = 0; i < n; ++i) {
+            SEPPIA_TEST_EQ(ts.tokens[i], toks[static_cast<std::size_t>(i)]);
+            SEPPIA_TEST_EQ(ts.attn_mask[i], prefix_bitmask_u64(i + 1));
+        }
+        for (int i = n; i < k_max_tree_nodes; ++i) {
+            SEPPIA_TEST_EQ(ts.parent[i], int8_t{-1});
+            SEPPIA_TEST_EQ(ts.attn_mask[i], uint64_t{0});
+        }
+    }
+
+    const TreeSpec base = make_linear_tree_spec(8);
+    {
+        TreeSpec bad = base;
+        bad.count = 0;
+        SEPPIA_TEST_CHECK(!validate_tree_spec(bad));
+    }
+    {
+        TreeSpec bad = base;
+        bad.count = k_max_tree_nodes + 1;
+        SEPPIA_TEST_CHECK(!validate_tree_spec(bad));
+    }
+    {
+        TreeSpec bad = base;
+        bad.parent[0] = 0;
+        SEPPIA_TEST_CHECK(!validate_tree_spec(bad));
+    }
+    {
+        TreeSpec bad = base;
+        bad.parent[3] = 3;
+        SEPPIA_TEST_CHECK(!validate_tree_spec(bad));
+    }
+    {
+        TreeSpec bad = base;
+        bad.depth[3] = 5;
+        SEPPIA_TEST_CHECK(!validate_tree_spec(bad));
+    }
+    {
+        TreeSpec bad = base;
+        bad.attn_mask[3] ^= 1ULL;
+        SEPPIA_TEST_CHECK(!validate_tree_spec(bad));
+    }
+    {
+        TreeSpec bad = base;
+        bad.max_depth = 2;
+        SEPPIA_TEST_CHECK(!validate_tree_spec(bad));
+    }
+    {
+        TreeSpec bad = base;
+        bad.parent[8] = 0;
+        SEPPIA_TEST_CHECK(!validate_tree_spec(bad));
+    }
+    {
+        TreeSpec bad = base;
+        bad.attn_mask[8] = 1ULL;
+        SEPPIA_TEST_CHECK(!validate_tree_spec(bad));
+    }
+}
+
 }
 
 int main() {
@@ -436,6 +648,9 @@ int main() {
         test_settings_resolution();
         test_checkpoint_detection();
         test_batch_advance_default_fallback();
+        test_shortlist_and_q4_planning();
+        test_codebook_auto_vram_policy();
+        test_tree_spec_host_invariants();
 #ifdef SEPPIA_HAS_CUDA
         test_nn_ctx_measure_sizing();
 #endif
